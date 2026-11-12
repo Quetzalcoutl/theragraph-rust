@@ -264,3 +264,41 @@ fn messagepack_written_before_037_with_an_integer_id_still_decodes() {
     let bytes = rmp_serde::to_vec_named(&OldRow { token_id: -1 }).unwrap();
     assert!(rmp_serde::from_slice::<NewRow>(&bytes).is_err());
 }
+
+// ── the shared vectors (therawallet/protocol/token-id-vectors-v1.json) ──────────────────────────
+// The same file the app, the indexer and the bundler run: a rule that drifts on one side is a red test here, not a rounded id.
+
+fn vectors() -> serde_json::Value {
+    serde_json::from_str(include_str!("../../tests/fixtures/token-id-vectors-v1.json")).expect("the vectors file is JSON")
+}
+
+#[test]
+fn the_shared_vectors_canonical_ids_parse_and_print_unchanged() {
+    for c in vectors()["canonical"].as_array().unwrap() {
+        let id = c["id"].as_str().unwrap();
+        let parsed = TokenId::parse(id).unwrap_or_else(|e| panic!("{id} must parse: {e}"));
+        assert_eq!(parsed.as_str(), id);
+        assert_eq!(TokenId::from_json(&json!(id)), Some(parsed));
+    }
+}
+
+#[test]
+fn the_shared_vectors_refused_strings_are_refused() {
+    for r in vectors()["refused_strings"].as_array().unwrap() {
+        let input = r["input"].as_str().unwrap();
+        assert!(TokenId::parse(input).is_err(), "{input:?} ({}) must be refused", r["why"]);
+        assert_eq!(TokenId::from_json(&json!(input)), None, "{input:?}");
+    }
+}
+
+#[test]
+fn the_shared_vectors_json_numbers_are_a_transition_up_to_2_pow_53_minus_1() {
+    let v = vectors();
+    for a in v["json_numbers"]["accepted"].as_array().unwrap() {
+        let got = TokenId::from_json(&a["number"]).unwrap_or_else(|| panic!("{} must be accepted", a["number"]));
+        assert_eq!(got.as_str(), a["id"].as_str().unwrap());
+    }
+    for n in v["json_numbers"]["refused"].as_array().unwrap() {
+        assert_eq!(TokenId::from_json(n), None, "{n} must be refused");
+    }
+}

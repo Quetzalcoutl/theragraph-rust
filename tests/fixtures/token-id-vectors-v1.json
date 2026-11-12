@@ -1,0 +1,153 @@
+{
+  "version": 1,
+  "about": "What a marketplace token id is on the wire, as data (ticket 037, .wayfinder/research/037-wire-contract.md). Hand-written in therawallet/protocol; vendored to the app, the indexer, theragraph-rust and the bundler by scripts/sync-vendored-fixtures.ts; each side runs it in its own tests.",
+  "grammar": "^(0|[1-9][0-9]{0,77})$ and a value of at most 2^256 - 1: ASCII digits only, no sign, no leading zero, no exponent, no whitespace",
+  "canonical": [
+    {
+      "id": "0"
+    },
+    {
+      "id": "1"
+    },
+    {
+      "id": "7"
+    },
+    {
+      "id": "42"
+    },
+    {
+      "id": "9007199254740991",
+      "note": "2^53 - 1: the last JSON number a JavaScript sender holds exactly"
+    },
+    {
+      "id": "9007199254740993",
+      "note": "2^53 + 1: a JavaScript number rounds it to its neighbour, a string does not"
+    },
+    {
+      "id": "18446744073709551615",
+      "note": "2^64 - 1"
+    },
+    {
+      "id": "18446744073709551616",
+      "note": "2^64: past a u64 and a bigint column"
+    },
+    {
+      "id": "1180591620717411303424",
+      "note": "2^70"
+    },
+    {
+      "id": "129127208515966861315",
+      "note": "a derived copy id: original 7, serial 3, (7 << 64) | 3"
+    },
+    {
+      "id": "100000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "note": "78 digits and still below 2^256: the longest valid length"
+    },
+    {
+      "id": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+      "note": "2^256 - 1: the largest id a contract can mint"
+    }
+  ],
+  "refused_strings": [
+    {
+      "input": "",
+      "why": "empty"
+    },
+    {
+      "input": "007",
+      "why": "leading zero"
+    },
+    {
+      "input": "00",
+      "why": "leading zero"
+    },
+    {
+      "input": "-1",
+      "why": "sign"
+    },
+    {
+      "input": "-0",
+      "why": "sign"
+    },
+    {
+      "input": "+1",
+      "why": "sign"
+    },
+    {
+      "input": "1e3",
+      "why": "exponent"
+    },
+    {
+      "input": " 5",
+      "why": "leading space"
+    },
+    {
+      "input": "5 ",
+      "why": "trailing space"
+    },
+    {
+      "input": "5\n",
+      "why": "trailing newline"
+    },
+    {
+      "input": "1.0",
+      "why": "decimal point"
+    },
+    {
+      "input": "0x10",
+      "why": "hex prefix"
+    },
+    {
+      "input": "١٢٣",
+      "why": "non-ASCII digits"
+    },
+    {
+      "input": "1000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "why": "79 digits"
+    },
+    {
+      "input": "999999999999999999999999999999999999999999999999999999999999999999999999999999",
+      "why": "78 digits but above 2^256 - 1"
+    },
+    {
+      "input": "115792089237316195423570985008687907853269984665640564039457584007913129639936",
+      "why": "2^256: one past the top"
+    }
+  ],
+  "app_normalizes": {
+    "note": "ONLY the app (therafriendz src/lib/ids/tokenId.ts, parseTokenId) is lenient about leading zeros: it turns the input into the id before anything is sent. The strict wire parsers (indexer, theragraph-rust, bundler) refuse these inputs, as refused_strings says.",
+    "cases": [
+      {
+        "input": "007",
+        "id": "7"
+      },
+      {
+        "input": "00",
+        "id": "0"
+      }
+    ]
+  },
+  "json_numbers": {
+    "note": "A JSON NUMBER (not a string). The app, theragraph-rust and the indexer (parse_wire) accept a non-negative integer up to 2^53 - 1: a transition for old clients. The bundler settler accepts none, a settler id is always a string.",
+    "accepted": [
+      {
+        "number": 0,
+        "id": "0"
+      },
+      {
+        "number": 7,
+        "id": "7"
+      },
+      {
+        "number": 9007199254740991,
+        "id": "9007199254740991"
+      }
+    ],
+    "refused": [
+      9007199254740992,
+      -1,
+      1.5
+    ],
+    "bundler": "refuses every JSON number"
+  }
+}
