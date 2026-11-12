@@ -1,0 +1,71 @@
+{
+  "chainId": 100,
+  "contracts": {
+    "adminSafe": null,
+    "deliveryFloat": null,
+    "moderator": null,
+    "ownerPolicy": null,
+    "ownerPolicySetup": null,
+    "referralSigner": null,
+    "thera": null,
+    "theraDispenser": null,
+    "theraDispenserStartBlock": null,
+    "theraFriendzV2": null,
+    "theraFriendzV2StartBlock": null,
+    "theraLookSale": null,
+    "theraParks": null,
+    "theraParksStartBlock": null,
+    "theraPetz": null,
+    "theraPetzAccessoryPack": null,
+    "theraPetzStartBlock": null,
+    "theraReserve": null,
+    "timelock": null,
+    "treasury": null,
+    "verifyingPaymaster": null
+  },
+  "deployGuardProblems": [],
+  "entryPoint": {
+    "address": "0x0000000071727De22E5E9d8BAf0edAc6f37da032",
+    "version": "0.7"
+  },
+  "explorer": "https://gnosisscan.io",
+  "format": "thera-chain-manifest-v1",
+  "gas": {
+    "deployVerificationAllowance": 2000000,
+    "firstPurchaseCallGas": 3000000,
+    "handleOpsGasLimit": 8000000,
+    "relayGasCeiling": 3000000
+  },
+  "marketplace": null,
+  "name": "Gnosis",
+  "nativeCurrency": "xDAI",
+  "network": "gnosis",
+  "publicRpcUrl": "https://rpc.gnosischain.com",
+  "recovery": {
+    "delayLabel": "7 days",
+    "delaySeconds": 604800,
+    "module": "0x088f6cfD8BB1dDb1BB069CCb3fc1A98927D233f2",
+    "variant": "Candide SocialRecoveryModule v0.0.1 (7-day)"
+  },
+  "safe": {
+    "multiSend": "0x38869bf66a61cF6bDB996A6aE40D5853Fd43B526",
+    "multiSendCallOnly": "0x9641d764fc13c8B624c04430C7356C1C7C8102e2",
+    "p256Verifiers": "0x01000000000000000000000000000000000000000000",
+    "proxyFactory": "0x4e1DCf7AD4e460CfD30791CCC4F9c8a4f820ec67",
+    "safe4337Module": "0x75cf11467937ce3F2f357CE24ffc3DBF8fD5c226",
+    "safe4337ModuleVersion": "0.3.0",
+    "safeModuleSetup": "0x2dd68b007B46fBe91B9A7c3EDa5A7a1063cB5b47",
+    "singletonL2": "0x29fcB43b46531BcA003ddC8FCB67FFE91900C762",
+    "version": "1.4.1",
+    "webAuthnSharedSigner": "0x94a4F6affBd8975951142c3999aEAB7ecee555c2",
+    "webAuthnSignerFactory": "0x1d31F259eE307358a26dFb23EB365939E8641195",
+    "webAuthnVersion": "0.2.1"
+  },
+  "sources": {
+    "deployments": [],
+    "generator": "therawallet/scripts/gen-chain-manifest.ts",
+    "recovery": "therawallet scripts/gen-chain-manifest.ts (CHAINS table; Candide SocialRecoveryModule v0.0.1)",
+    "safeDeployments": "@safe-global/safe-deployments@1.37.63",
+    "safeModulesDeployments": "@safe-global/safe-modules-deployments@3.0.10"
+  }
+}

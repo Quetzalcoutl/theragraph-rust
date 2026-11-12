@@ -1,0 +1,85 @@
+{
+  "chainId": 11155111,
+  "contracts": {
+    "adminSafe": "0xcc8755Cc335d144605Ed138Aaf91De47ba6629F4",
+    "deliveryFloat": null,
+    "moderator": "0xcc8755Cc335d144605Ed138Aaf91De47ba6629F4",
+    "ownerPolicy": "0xFDDd787511f6a9D39Ffa67887D5F46dD92376820",
+    "ownerPolicySetup": "0x7742385ef991A3F06BECa6eB475aBa87300338f3",
+    "referralSigner": "0x15E18E949d3819dA4Afd312Ad6b308fDBCEA6f33",
+    "thera": "0xcaA92E01ee181cD62E55EF620B386c7149F127F9",
+    "theraDispenser": "0xcDa385fbd71991B1286e55Ac2858DB05892715f9",
+    "theraDispenserStartBlock": 12106922,
+    "theraFriendzV2": "0x054d1880A9CA9DBc4005289CE0ac76FcAb2Ed7f1",
+    "theraFriendzV2StartBlock": 12110473,
+    "theraLookSale": "0x72327c81f564cDEbB9D28Db135A86D6e14336466",
+    "theraParks": null,
+    "theraParksStartBlock": null,
+    "theraPetz": "0xc16E8c98294b7c499157E437b91cB3117583fCA4",
+    "theraPetzAccessoryPack": "0x447Ca33A05f328e7107cd36BC5E6509231fFcC9e",
+    "theraPetzStartBlock": 12106967,
+    "theraReserve": "0xB9B7C302Ae4209a55c1873d191F1c6C85a6E6722",
+    "timelock": "0xAa4C6ca482157D9585c19EaB49fe213F982e336c",
+    "treasury": "0xcc8755Cc335d144605Ed138Aaf91De47ba6629F4",
+    "verifyingPaymaster": "0x6Bc86169DC5b98900f089c75f99D70f86c186E91"
+  },
+  "deployGuardProblems": [
+    "admin Safe threshold 1 < required 2",
+    "deployer 0x15E18E949d3819dA4Afd312Ad6b308fDBCEA6f33 is an admin Safe owner"
+  ],
+  "entryPoint": {
+    "address": "0x0000000071727De22E5E9d8BAf0edAc6f37da032",
+    "version": "0.7"
+  },
+  "explorer": "https://sepolia.etherscan.io",
+  "format": "thera-chain-manifest-v1",
+  "gas": {
+    "deployVerificationAllowance": 2000000,
+    "firstPurchaseCallGas": 3000000,
+    "handleOpsGasLimit": 8000000,
+    "relayGasCeiling": 3000000
+  },
+  "marketplace": {
+    "curatorFeeBps": 1000,
+    "dailyBuyCapWei": "1000000000000000000000",
+    "minPriceWei": "5000000000000000000",
+    "platformFeeBps": 2000
+  },
+  "name": "Sepolia",
+  "nativeCurrency": "ETH",
+  "network": "sepolia",
+  "publicRpcUrl": "https://0xrpc.io/sep",
+  "recovery": {
+    "delayLabel": "3 minutes",
+    "delaySeconds": 180,
+    "module": "0x949d01d424bE050D09C16025dd007CB59b3A8c66",
+    "variant": "Candide SocialRecoveryModule v0.0.1 (3-minute test variant)"
+  },
+  "safe": {
+    "multiSend": "0x218543288004CD07832472D464648173c77D7eB7",
+    "multiSendCallOnly": "0xA83c336B20401Af773B6219BA5027174338D1836",
+    "p256Verifiers": "0x01000000000000000000000000000000000000000000",
+    "proxyFactory": "0x14F2982D601c9458F93bd70B218933A6f8165e7b",
+    "safe4337Module": "0x75cf11467937ce3F2f357CE24ffc3DBF8fD5c226",
+    "safe4337ModuleVersion": "0.3.0",
+    "safeModuleSetup": "0x7742385ef991A3F06BECa6eB475aBa87300338f3",
+    "singletonL2": "0xEdd160fEBBD92E350D4D398fb636302fccd67C7e",
+    "version": "1.5.0",
+    "webAuthnSharedSigner": "0x94a4F6affBd8975951142c3999aEAB7ecee555c2",
+    "webAuthnSignerFactory": "0x1d31F259eE307358a26dFb23EB365939E8641195",
+    "webAuthnVersion": "0.2.1"
+  },
+  "sources": {
+    "deployments": [
+      "deployments/owner-policy-sepolia-1793582811913.json",
+      "deployments/petz-sepolia-1794342091843.json",
+      "deployments/treasury-sepolia-1794341638994.json",
+      "deployments/v10-sepolia-1794384645462.json",
+      "deployments/verifying-paymaster-sepolia-1793582895034.json"
+    ],
+    "generator": "therawallet/scripts/gen-chain-manifest.ts",
+    "recovery": "therawallet scripts/gen-chain-manifest.ts (CHAINS table; Candide SocialRecoveryModule v0.0.1)",
+    "safeDeployments": "@safe-global/safe-deployments@1.37.63",
+    "safeModulesDeployments": "@safe-global/safe-modules-deployments@3.0.10"
+  }
+}

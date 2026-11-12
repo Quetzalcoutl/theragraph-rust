@@ -183,21 +183,11 @@ pub struct ContractAddresses {
 /// TheraAccount.sol's isValidSignature. See therawallet/contracts/TheraFriendz.sol.
 pub const THERA_FRIENDZ: &str = "0x11d0e8f0ed3e7bbbf2fd4ca33ad9cd9aa798b0e8";
 
-/// TheraFriendzV2 (v10) contract address on Sepolia testnet — the contract the
-/// app actually mints content against (therafriendz/tokens.ts). Deployed from
-/// therawallet's `feat/v10-thera-and-therafriendz-v2` branch
-/// (`contracts/TheraFriendzV2.sol`).
-///
-/// 2026-11-11: now the v3 market (`TheraFriendzV3`, same event ABI as V2),
-/// deployed at Sepolia block 12106924. It mints copy ids
-/// `(originalId << 64) | serial`, which is why ticket 037 made every marketplace
-/// id a decimal string (`crate::token_id`). The previous default was
-/// `0x0d43e13f2b7ab58b4239a74842b2f4568b7ebd35` (the old v10 market; its real
-/// transactions are still the fixtures in `indexer/thera_friendz_v2/tests.rs`).
-/// `THERA_FRIENDZ_V2_ADDRESS` in the environment still wins over this default.
-/// A fresh cursor starts at `START_BLOCK`; set `START_BLOCK=12106924` to begin
-/// at the deployment instead of replaying older blocks.
-pub const THERA_FRIENDZ_V2: &str = "0x054d1880a9ca9dbc4005289ce0ac76fcab2ed7f1";
+// The v3 market (`TheraFriendzV3`, same event ABI as `TheraFriendzV2`) is not a constant any more: it mints copy ids `(originalId << 64) | serial`
+// (ticket 037, `crate::token_id`) and a redeploy replaces it, so its address comes from the chain manifest (`chain_manifest::marketplace`, the same
+// file the app, the indexer and the bundler read). `THERA_FRIENDZ_V2_ADDRESS` in the environment still wins; a stale override beats the manifest,
+// so do not leave one set after a redeploy. A fresh cursor starts at `START_BLOCK`; set `START_BLOCK` to the manifest's
+// `theraFriendzV2StartBlock` to begin at the deployment instead of replaying older blocks.
 
 /// Starting block for TheraFriendz contract indexing (sepolia — 2026-09-21 redeploy)
 pub const START_BLOCK: u64 = 11748133;
@@ -270,13 +260,15 @@ impl Config {
             dotenvy::dotenv().ok();
         }
 
+        let blockchain = BlockchainConfig::from_env()?;
+        let chain_id = blockchain.chain_id;
         let config = Self {
-            blockchain: BlockchainConfig::from_env()?,
+            blockchain,
             kafka: KafkaConfig::from_env()?,
             database: DatabaseConfig::from_env()?,
             elixir_database: DatabaseConfig::from_env_elixir()?,
             api: ApiConfig::from_env()?,
-            contracts: ContractAddresses::from_env()?,
+            contracts: ContractAddresses::from_env(chain_id)?,
             recommendation: RecommendationConfig::from_env()?,
         };
 
@@ -545,7 +537,7 @@ impl ApiConfig {
 }
 
 impl ContractAddresses {
-    pub fn from_env() -> Result<Self> {
+    pub fn from_env(chain_id: u64) -> Result<Self> {
         // Accept multiple environment variable names for compatibility
         let friends_addr = std::env::var("THERA_FRIEND_ADDRESS")
             .or_else(|_| std::env::var("THERA_FRIENDZ_ADDRESS"))
@@ -556,12 +548,15 @@ impl ContractAddresses {
         let social_addr =
             std::env::var("THERA_SOCIAL_ADDRESS").unwrap_or_else(|_| friends_addr.clone());
 
-        // v10 TheraFriendzV2 — same fallback-chain shape as the v1 address above,
-        // defaulting to the known Sepolia deployment (THERA_FRIENDZ_V2) rather
-        // than failing startup, matching how every other contract address here
-        // is handled.
-        let friendz_v2_addr = std::env::var("THERA_FRIENDZ_V2_ADDRESS")
-            .unwrap_or_else(|_| THERA_FRIENDZ_V2.to_string());
+        // The marketplace: the environment wins, otherwise the chain manifest's address for this chain. A chain whose manifest names
+        // none refuses to start (a market address of ANOTHER chain is worse than none).
+        let friendz_v2_addr = match std::env::var("THERA_FRIENDZ_V2_ADDRESS") {
+            Ok(address) => address,
+            Err(_) => chain_manifest::marketplace(chain_id).ok_or_else(|| Error::InvalidConfig {
+                key: "THERA_FRIENDZ_V2_ADDRESS",
+                message: format!("the chain manifest names no marketplace for CHAIN_ID={chain_id}: set THERA_FRIENDZ_V2_ADDRESS").into(),
+            })?,
+        };
 
         Ok(Self {
             thera_friendz: friends_addr,
@@ -653,6 +648,8 @@ fn mask_url(url: &str) -> String {
 // Tests
 // ============================================================================
 
+
+mod chain_manifest;
 
 #[cfg(test)]
 mod tests;
