@@ -27,6 +27,7 @@ fn make_candidate(id: &str, creator: &str, contract_type: &str) -> CandidateNft 
         contract_type: Some(contract_type.to_string()),
         creator_address: creator.into(),
         created_at: Some(chrono::Utc::now().to_rfc3339()),
+        ai_factor: 1.0,
     }
 }
 
@@ -321,6 +322,7 @@ fn calculate_score_static_output_clamped_to_0_1() {
         features: &Some(f),
         seen_creators: &HashMap::new(),
         seen_tags: &HashMap::new(),
+        ai_factor: 1.0,
     };
 
     let (score, _) = calculate_score_static(&ctx, &weights);
@@ -351,6 +353,7 @@ fn calculate_score_static_zero_input_returns_near_zero() {
         features: &None,
         seen_creators: &HashMap::new(),
         seen_tags: &HashMap::new(),
+        ai_factor: 1.0,
     };
 
     let (score, _) = calculate_score_static(&ctx, &weights);
@@ -371,6 +374,7 @@ fn calculate_score_static_discovery_reason_when_no_signal_wins() {
         features: &None,
         seen_creators: &HashMap::new(),
         seen_tags: &HashMap::new(),
+        ai_factor: 1.0,
     };
 
     let (_, reason) = calculate_score_static(&ctx, &weights);
@@ -397,6 +401,7 @@ fn weighted_scoring_score_method_delegates_correctly() {
         features: &None,
         seen_creators: &HashMap::new(),
         seen_tags: &HashMap::new(),
+        ai_factor: 1.0,
     };
 
     let (score, _) = strategy.score(&ctx);
@@ -424,6 +429,7 @@ fn weighted_scoring_custom_weights_affect_output() {
         features: &None,
         seen_creators: &HashMap::new(),
         seen_tags: &HashMap::new(),
+        ai_factor: 1.0,
     };
 
     let (score, _) = strategy.score(&ctx);
@@ -446,6 +452,7 @@ fn following_scoring_always_returns_following_reason() {
         features: &None,
         seen_creators: &HashMap::new(),
         seen_tags: &HashMap::new(),
+        ai_factor: 1.0,
     };
 
     let (_, reason) = strategy.score(&ctx);
@@ -477,6 +484,7 @@ fn following_scoring_recent_content_scores_higher_than_old() {
         features: &Some(features.clone()),
         seen_creators: &HashMap::new(),
         seen_tags: &HashMap::new(),
+        ai_factor: 1.0,
     };
     let ctx_old = ScoringContext {
         prefs: &prefs,
@@ -487,6 +495,7 @@ fn following_scoring_recent_content_scores_higher_than_old() {
         features: &Some(features),
         seen_creators: &HashMap::new(),
         seen_tags: &HashMap::new(),
+        ai_factor: 1.0,
     };
 
     let (recent_score, _) = strategy.score(&ctx_recent);
@@ -517,6 +526,7 @@ fn following_scoring_high_engagement_raises_score() {
         features: &Some(low_eng),
         seen_creators: &HashMap::new(),
         seen_tags: &HashMap::new(),
+        ai_factor: 1.0,
     };
     let ctx_high = ScoringContext {
         prefs: &prefs,
@@ -527,6 +537,7 @@ fn following_scoring_high_engagement_raises_score() {
         features: &Some(high_eng),
         seen_creators: &HashMap::new(),
         seen_tags: &HashMap::new(),
+        ai_factor: 1.0,
     };
 
     let (score_low, _) = strategy.score(&ctx_low);
@@ -743,4 +754,43 @@ fn diversity_shuffle_truncates_to_limit() {
     let items: Vec<_> = (0..100).map(make_scored).collect();
     let result = apply_diversity_shuffle_static(items, 20);
     assert_eq!(result.len(), 20, "result should be capped at limit");
+}
+
+// ── AI label (ai-content-012) ─────────────────────────────────────────────
+
+fn score_with_ai_factor(ai_factor: f32) -> f32 {
+    let weights = ScoringWeights::default();
+    let mut prefs = UserPreferences::default();
+    prefs.art_affinity = 0.5;
+    let f = make_features(vec!["abstract"], 0.4, 0.4, 0.4);
+    let ctx = ScoringContext {
+        prefs: &prefs,
+        contract_type: "art",
+        creator_address: "0xcreator",
+        created_at: &chrono::Utc::now().to_rfc3339(),
+        now_unix: chrono::Utc::now().timestamp(),
+        features: &Some(f),
+        seen_creators: &HashMap::new(),
+        seen_tags: &HashMap::new(),
+        ai_factor,
+    };
+    calculate_score_static(&ctx, &weights).0
+}
+
+#[test]
+fn ai_factor_multiplies_the_final_score() {
+    let human = score_with_ai_factor(1.0);
+    let disclosed = score_with_ai_factor(0.85);
+    let hidden = score_with_ai_factor(0.4);
+    assert!(human > 0.0);
+    assert!((disclosed - human * 0.85).abs() < 1e-5, "disclosed {disclosed} vs {}", human * 0.85);
+    assert!((hidden - human * 0.4).abs() < 1e-5);
+    assert!(human > disclosed && disclosed > hidden);
+}
+
+#[test]
+fn ai_factor_out_of_range_is_held_to_zero_one() {
+    let human = score_with_ai_factor(1.0);
+    assert_eq!(score_with_ai_factor(7.0), human, "a bad row cannot BOOST a work");
+    assert_eq!(score_with_ai_factor(-1.0), 0.0);
 }

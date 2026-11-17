@@ -262,7 +262,9 @@ pub(crate) fn calculate_score_static(
         );
         0.0f32
     } else {
-        total.clamp(0.0, 1.0)
+        // The AI label is applied AFTER the clamp so it is a true multiplier on the score the person would otherwise have seen: an AI work at x0.85
+        // can never outrank the same work without the label. Out-of-range values (a bad row) are held to (0, 1].
+        total.clamp(0.0, 1.0) * ctx.ai_factor.clamp(0.0, 1.0)
     };
 
     // Hugh Blair-Smith / Raph Levien: lock down the invariant at the source.
@@ -420,7 +422,7 @@ pub(crate) fn score_batch(
         // EFF-003: destructure CandidateNft to enable moves instead of clones.
         // contract_address and creator_address are moved directly into ScoredNft;
         // id, contract_type, created_at are moved out of their Options via unwrap_or_default.
-        let CandidateNft { id, token_id, contract_address, contract_type, creator_address, created_at } = nft;
+        let CandidateNft { id, token_id, contract_address, contract_type, creator_address, created_at, ai_factor } = nft;
         let nft_id = match id {
             Some(id) => id,
             None => continue,
@@ -441,6 +443,7 @@ pub(crate) fn score_batch(
             features: &features,
             seen_creators,
             seen_tags,
+            ai_factor,
         };
 
         let (score, reason) = strategy.score(&ctx);

@@ -686,6 +686,7 @@ use super::*;
                 contract_type: Some("art".into()),
                 creator_address: "0xdef".into(),
                 created_at: None,
+                ai_factor: 1.0,
             },
             CandidateNft {
                 id: Some("b".into()),
@@ -694,6 +695,7 @@ use super::*;
                 contract_type: Some("art".into()),
                 creator_address: "0xdef".into(),
                 created_at: None,
+                ai_factor: 1.0,
             },
         ];
         let json = serde_json::to_value(&pool).unwrap();

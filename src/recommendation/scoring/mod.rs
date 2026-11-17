@@ -124,6 +124,8 @@ pub struct ScoringContext<'a> {
     pub features: &'a Option<ScoringFeatures>,
     pub seen_creators: &'a HashMap<Box<str>, usize>,
     pub seen_tags: &'a HashMap<Arc<str>, usize>,
+    /// The AI label's multiplier on the final score (1.0 = none); see `CandidateNft::ai_factor`.
+    pub ai_factor: f32,
 }
 
 // ── Strategy seam ─────────────────────────────────────────────────────────────

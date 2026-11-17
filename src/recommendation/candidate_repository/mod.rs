@@ -56,6 +56,16 @@ pub struct CandidateNft {
     pub contract_type: Option<String>,
     pub creator_address: String,
     pub created_at: Option<String>,
+    /// How the AI label weighs this work (ai-content-012): `nfts.ai_weight` x the creator's `social_users.ai_creator_factor`, in (0, 1]. The
+    /// weights themselves live in the indexer's `AiWeights`; this engine only multiplies. 1.0 for a human or unlabeled work, and for a cached
+    /// candidate written before the label existed.
+    #[serde(default = "no_ai_weight")]
+    #[sqlx(default)]
+    pub ai_factor: f32,
+}
+
+fn no_ai_weight() -> f32 {
+    1.0
 }
 
 // ── Candidate sets ────────────────────────────────────────────────────────────
@@ -85,14 +95,16 @@ pub async fn list_candidates(
     // Using a single query with a nullable bind avoids duplicating 7 SQL lines.
     Ok(sqlx::query_as::<_, CandidateNft>(
         r#"
-        SELECT id::text, token_id::text AS token_id, contract_address, contract_type::text,
-               LOWER(creator_address) AS creator_address,
-               COALESCE(creation_time, inserted_at)::text as created_at
-        FROM nfts
-        WHERE is_deleted = false AND is_original = true AND is_blocked = false
-          AND ($1::text IS NULL OR contract_type::text = $1)
-          AND COALESCE(creation_time, inserted_at) > NOW() - INTERVAL '30 days'
-        ORDER BY COALESCE(creation_time, inserted_at) DESC, nfts.token_id % 997
+        SELECT n.id::text, n.token_id::text AS token_id, n.contract_address, n.contract_type::text,
+               LOWER(n.creator_address) AS creator_address,
+               COALESCE(n.creation_time, n.inserted_at)::text as created_at,
+               (n.ai_weight * COALESCE(su.ai_creator_factor, 1.0))::real AS ai_factor
+        FROM nfts n
+        LEFT JOIN social_users su ON su.address = LOWER(n.creator_address)
+        WHERE n.is_deleted = false AND n.is_original = true AND n.is_blocked = false
+          AND ($1::text IS NULL OR n.contract_type::text = $1)
+          AND COALESCE(n.creation_time, n.inserted_at) > NOW() - INTERVAL '30 days'
+        ORDER BY COALESCE(n.creation_time, n.inserted_at) DESC, n.token_id % 997
         LIMIT $2 OFFSET $3
         "#,
     )
@@ -229,9 +241,11 @@ pub async fn list_affinity_candidates(
         r#"
         SELECT n.id::text, n.token_id::text AS token_id, n.contract_address, n.contract_type::text,
                LOWER(n.creator_address) AS creator_address,
-               COALESCE(n.creation_time, n.inserted_at)::text as created_at
+               COALESCE(n.creation_time, n.inserted_at)::text as created_at,
+               (n.ai_weight * COALESCE(su.ai_creator_factor, 1.0))::real AS ai_factor
         FROM nfts n
         JOIN nft_features f ON f.nft_id = n.id
+        LEFT JOIN social_users su ON su.address = LOWER(n.creator_address)
         WHERE n.is_deleted = false AND n.is_original = true AND n.is_blocked = false
           AND (f.tags && $1 OR LOWER(n.creator_address) = ANY($2))
         ORDER BY COALESCE(n.creation_time, n.inserted_at) DESC
@@ -563,13 +577,15 @@ pub async fn get_nfts_from_creators(
 
     Ok(sqlx::query_as::<_, CandidateNft>(
         r#"
-        SELECT id::text, token_id::text AS token_id, contract_address, contract_type::text,
-               LOWER(creator_address) AS creator_address,
-               COALESCE(creation_time, inserted_at)::text as created_at
-        FROM nfts
-        WHERE is_deleted = false AND is_original = true AND is_blocked = false
-          AND LOWER(creator_address) = ANY($1)
-        ORDER BY COALESCE(creation_time, inserted_at) DESC
+        SELECT n.id::text, n.token_id::text AS token_id, n.contract_address, n.contract_type::text,
+               LOWER(n.creator_address) AS creator_address,
+               COALESCE(n.creation_time, n.inserted_at)::text as created_at,
+               (n.ai_weight * COALESCE(su.ai_creator_factor, 1.0))::real AS ai_factor
+        FROM nfts n
+        LEFT JOIN social_users su ON su.address = LOWER(n.creator_address)
+        WHERE n.is_deleted = false AND n.is_original = true AND n.is_blocked = false
+          AND LOWER(n.creator_address) = ANY($1)
+        ORDER BY COALESCE(n.creation_time, n.inserted_at) DESC
         LIMIT $2 OFFSET $3
         "#,
     )
