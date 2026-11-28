@@ -8,8 +8,8 @@
     "ownerPolicySetup": "0x7742385ef991A3F06BECa6eB475aBa87300338f3",
     "referralSigner": "0x15E18E949d3819dA4Afd312Ad6b308fDBCEA6f33",
     "thera": "0xcaA92E01ee181cD62E55EF620B386c7149F127F9",
-    "theraDispenser": "0xcDa385fbd71991B1286e55Ac2858DB05892715f9",
-    "theraDispenserStartBlock": 12106922,
+    "theraDispenser": "0x01557799CA2F17BE012F6C281bf282D9B8ffcf2E",
+    "theraDispenserStartBlock": 12229057,
     "theraFriendzV2": "0x054d1880A9CA9DBc4005289CE0ac76FcAb2Ed7f1",
     "theraFriendzV2StartBlock": 12110473,
     "theraLookSale": "0x72327c81f564cDEbB9D28Db135A86D6e14336466",
@@ -73,7 +73,7 @@
     "deployments": [
       "deployments/owner-policy-sepolia-1793582811913.json",
       "deployments/petz-sepolia-1794342091843.json",
-      "deployments/treasury-sepolia-1794341638994.json",
+      "deployments/treasury-sepolia-1795856225031.json",
       "deployments/v10-sepolia-1794384645462.json",
       "deployments/verifying-paymaster-sepolia-1793582895034.json"
     ],
