@@ -48,7 +48,7 @@
   "name": "Sepolia",
   "nativeCurrency": "ETH",
   "network": "sepolia",
-  "publicRpcUrl": "https://0xrpc.io/sep",
+  "publicRpcUrl": "https://ethereum-sepolia-rpc.publicnode.com",
   "recovery": {
     "delayLabel": "3 minutes",
     "delaySeconds": 180,
