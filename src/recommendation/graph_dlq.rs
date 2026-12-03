@@ -131,6 +131,10 @@ pub fn record_failure(
     });
 }
 
+/// How many characters of a statement the DLQ row keeps. Statements longer than this cannot be
+/// replayed, so builders of replayable writes must chunk to fit.
+pub(crate) const DLQ_STORED_CHARS: usize = 1000;
+
 async fn insert_record(
     pool: &PgPool,
     operation_type: &str,
@@ -139,7 +143,7 @@ async fn insert_record(
     query: &str,
     error_message: &str,
 ) -> anyhow::Result<()> {
-    let query_preview: String = query.chars().take(1000).collect();
+    let query_preview: String = query.chars().take(DLQ_STORED_CHARS).collect();
 
     sqlx::query(
         r#"

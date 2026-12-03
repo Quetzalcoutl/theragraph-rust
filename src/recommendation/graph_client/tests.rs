@@ -340,7 +340,7 @@ mod declared_genres {
     #[test]
     fn delete_statement_some_removed() {
         let a = ValidAddr::strict(ADDR_A).unwrap();
-        let got = delete_declared_genres(&a, &slugs(&["deep-house", "trance"])).unwrap();
+        let got = delete_declared_genres(&a, &slugs(&["deep-house", "trance"])).remove(0);
         assert_eq!(
             got,
             format!(
@@ -352,15 +352,15 @@ mod declared_genres {
 
     #[test]
     fn delete_statement_none_removed_is_no_statement() {
-        assert_eq!(delete_declared_genres(&ValidAddr::strict(ADDR_A).unwrap(), &[]), None);
+        assert!(delete_declared_genres(&ValidAddr::strict(ADDR_A).unwrap(), &[]).is_empty());
     }
 
     #[test]
     fn delete_statement_all_removed_names_every_edge() {
         let all: Vec<GenreSlug> = (0..30).filter_map(|i| GenreSlug::sanitize(&format!("g{i}"))).collect();
-        let got = delete_declared_genres(&ValidAddr::strict(ADDR_A).unwrap(), &all).unwrap();
-        assert_eq!(got.matches("-> \"genre:").count(), 30);
-        assert!(got.ends_with(';'));
+        let got = delete_declared_genres(&ValidAddr::strict(ADDR_A).unwrap(), &all);
+        assert_eq!(got.iter().map(|q| q.matches("-> \"genre:").count()).sum::<usize>(), 30);
+        assert!(got.iter().all(|q| q.ends_with(';')));
     }
 
     #[test]
@@ -370,10 +370,10 @@ mod declared_genres {
             &ValidAddr::strict(ADDR_A).unwrap(),
             &slugs(&["Deep House\"; DROP", "!!!"]),
         )
-        .unwrap();
+        .remove(0);
         assert!(!got.contains("\"; DROP"), "{got}");
         assert_eq!(got.matches("-> \"genre:").count(), 1, "{got}");
-        assert_eq!(delete_declared_genres(&ValidAddr::strict(ADDR_A).unwrap(), &slugs(&["!!!"])), None);
+        assert!(delete_declared_genres(&ValidAddr::strict(ADDR_A).unwrap(), &slugs(&["!!!"])).is_empty());
     }
 
     /// A tiny in-memory stand-in for the genre_preference edges of ONE user: understands exactly the three statements the genre code emits.

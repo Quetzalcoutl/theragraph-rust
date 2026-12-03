@@ -347,7 +347,7 @@ impl<T: GraphTransport> GraphClient<T> {
                         .filter(|s| !kept.contains(s))
                         .filter_map(|s| GenreSlug::sanitize(&s))
                         .collect();
-                    if let Some(query) = nql::delete_declared_genres(&user, &removed) {
+                    for query in nql::delete_declared_genres(&user, &removed) {
                         self.execute_write_or_dlq("genre_preference_edge_delete", user.as_str(), "declared_genres", &query).await;
                     }
                 }

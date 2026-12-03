@@ -182,7 +182,7 @@ mod tests {
             nql::view_event((&a, false), (&post, false), &ev, 3),
             nql::creator_affinity((&a, false), (&b, false), 3),
             nql::declared_genre_preference((&a, false), &slugs[0]),
-            nql::delete_declared_genres(&a, &slugs).unwrap(),
+            nql::delete_declared_genres(&a, &slugs).remove(0),
         ];
         for q in all {
             assert!(Stmt::from_dlq_row(&q).is_ok(), "rejected our own statement: {q}");
@@ -227,17 +227,26 @@ mod tests {
         no_unknown(&format!("{PRE}{ensure}"));
     }
 
-    /// The DLQ keeps only the first 1000 characters. A 30-slug declared-genre delete is longer,
-    /// so its stored text is cut mid-statement: it never replayed successfully before this check
-    /// either (Nebula rejects the syntax); now it is refused without a wire call.
+    /// What the DLQ keeps of a statement (`graph_dlq::insert_record`).
+    fn stored(q: &Stmt) -> String {
+        q.chars().take(crate::recommendation::graph_dlq::DLQ_STORED_CHARS).collect()
+    }
+
+    /// A 30-slug declared-genre delete is longer than the DLQ keeps. If its transport fails the
+    /// stored text must still replay, so every stored statement must be one `from_dlq_row` accepts
+    /// (a cut statement is refused as truncated and the removed favourite would stay forever).
     #[test]
-    fn a_long_declared_genre_delete_is_truncated_in_the_dlq_and_refused() {
+    fn a_long_declared_genre_delete_is_stored_whole_in_the_dlq() {
         let a = ValidAddr::strict(A).unwrap();
         let slugs: Vec<GenreSlug> = (0..30).map(|i| GenreSlug::sanitize(&format!("genre-number-{i:02}")).unwrap()).collect();
-        let full = nql::delete_declared_genres(&a, &slugs).unwrap();
-        assert!(Stmt::from_dlq_row(&full).is_ok());
-        assert!(full.len() > 1000, "premise: {}", full.len());
-        let stored: String = full.chars().take(1000).collect();
-        assert_eq!(Stmt::from_dlq_row(&stored).map(|_| ()), Err(DlqRejected::Truncated));
+        let stmts = nql::delete_declared_genres(&a, &slugs);
+        assert!(stmts.len() > 1, "premise: 30 slugs need several statements");
+        let mut edges = 0;
+        for q in &stmts {
+            assert_eq!(Stmt::from_dlq_row(&stored(q)).map(|_| ()), Ok(()), "stored form refused: {}", stored(q));
+            assert_eq!(stored(q), q.as_str(), "stored text is cut");
+            edges += q.matches("-> \"genre:").count();
+        }
+        assert_eq!(edges, 30);
     }
 }

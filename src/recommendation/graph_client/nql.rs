@@ -412,14 +412,31 @@ pub(crate) fn declared_genre_preference(user: UserRef<'_>, slug: &GenreSlug) -> 
     ))
 }
 
-/// One `DELETE EDGE` for the named declared genres of a user, or None when `slugs` is empty.
-pub(crate) fn delete_declared_genres(user: &ValidAddr, slugs: &[GenreSlug]) -> Option<Stmt> {
-    if slugs.is_empty() {
-        return None;
-    }
+/// `DELETE EDGE` statements for the named declared genres of a user (empty when `slugs` is
+/// empty). The edges are split greedily so each whole statement fits what the DLQ stores
+/// (`DLQ_STORED_CHARS`): a failed delete then replays instead of being stored cut off. A short
+/// list is ONE statement, byte-identical to the unchunked form.
+pub(crate) fn delete_declared_genres(user: &ValidAddr, slugs: &[GenreSlug]) -> Vec<Stmt> {
     let usr_vid = user.vid();
     let edges: Vec<String> = slugs.iter().map(|s| format!("\"{usr_vid}\" -> \"{}\"", s.vid())).collect();
-    Some(in_space(&format!("DELETE EDGE {EDGE_GENRE_PREFERENCE} {};", edges.join(", "))))
+    let head_len = in_space(&format!("DELETE EDGE {EDGE_GENRE_PREFERENCE} ;")).len();
+    let mut out = Vec::new();
+    let mut chunk: Vec<&str> = Vec::new();
+    let mut len = head_len;
+    for e in &edges {
+        let add = e.len() + if chunk.is_empty() { 0 } else { 2 };
+        if !chunk.is_empty() && len + add > crate::recommendation::graph_dlq::DLQ_STORED_CHARS {
+            out.push(in_space(&format!("DELETE EDGE {EDGE_GENRE_PREFERENCE} {};", chunk.join(", "))));
+            chunk.clear();
+            len = head_len;
+        }
+        len += e.len() + if chunk.is_empty() { 0 } else { 2 };
+        chunk.push(e);
+    }
+    if !chunk.is_empty() {
+        out.push(in_space(&format!("DELETE EDGE {EDGE_GENRE_PREFERENCE} {};", chunk.join(", "))));
+    }
+    out
 }
 
 // ── Statements as `Stmt` (stage 3) ────────────────────────────────────────────
@@ -506,7 +523,7 @@ mod tests {
 
     #[test]
     fn delete_declared_genres_is_none_for_an_empty_list() {
-        assert_eq!(delete_declared_genres(&user(A), &[]), None);
+        assert!(delete_declared_genres(&user(A), &[]).is_empty());
     }
 
     /// The rule for the migrated files: no raw `&str` reaches a VID or a vertex-ensure
