@@ -470,3 +470,130 @@ async fn companion_hostile_time_context_emits_no_statement() {
         assert!(transport.queries.lock().unwrap().is_empty(), "{bad:?} must emit nothing");
     }
 }
+
+// ── Stage-1 nGQL safety net: exact text of every statement shape the typed-builder
+// migration touches (UPSERT-with-aggregate family + preference upserts). Literal
+// text on purpose — these must stay green, byte for byte, across the migration.
+
+fn golden_uv(addr: &str) -> String {
+    format!(
+        "INSERT VERTEX IF NOT EXISTS user(id, username, followers_count, following_count, total_likes_given, total_posts) VALUES \"user:{addr}\":(\"{addr}\", \"\", 0, 0, 0, 0);"
+    )
+}
+
+fn golden_pv(id: &str) -> String {
+    format!(
+        "INSERT VERTEX IF NOT EXISTS post(id, content, author_id, views, likes, hashtags, content_type) VALUES \"post:{id}\":(\"{id}\", \"\", \"\", 0, 0, \"\", \"\");"
+    )
+}
+
+#[tokio::test]
+async fn golden_write_view_event() {
+    let gc = GraphClient::with_transport(CapturingTransport::new());
+    let transport = Arc::clone(&gc.transport);
+    gc.write_view_event(ADDR_A, POST_ID, EVENT_ID, 30).await;
+    let expected = format!(
+        "USE theragraph;\n{}\n{}\nUPSERT EDGE ON view_event \"user:{ADDR_A}\" -> \"post:{POST_ID}\"\nSET event_id = \"{EVENT_ID}\",\n    event_time = now(),\n    duration_seconds = duration_seconds + 30;",
+        golden_uv(ADDR_A), golden_pv(POST_ID),
+    );
+    assert_eq!(transport.last_query(), expected);
+}
+
+#[tokio::test]
+async fn golden_write_creator_affinity() {
+    let gc = GraphClient::with_transport(CapturingTransport::new());
+    let transport = Arc::clone(&gc.transport);
+    gc.write_creator_affinity(ADDR_A, ADDR_B, 30).await;
+    let expected = format!(
+        "USE theragraph;\n{}\n{}\nUPSERT EDGE ON creator_affinity \"user:{ADDR_A}\" -> \"user:{ADDR_B}\"\nSET total_views = total_views + 1,\n    total_duration_secs = total_duration_secs + 30,\n    affinity_score = 10.0 * (1.0 - exp(-(toFloat(total_duration_secs + 30) / 1800.0))),\n    last_interaction_at = now();",
+        golden_uv(ADDR_A), golden_uv(ADDR_B),
+    );
+    assert_eq!(transport.last_query(), expected);
+}
+
+#[tokio::test]
+async fn golden_write_music_listen_edge() {
+    let gc = GraphClient::with_transport(CapturingTransport::new());
+    let transport = Arc::clone(&gc.transport);
+    gc.write_music_listen_edge(ADDR_A, POST_ID, EVENT_ID, 45, 0.5).await;
+    let expected = format!(
+        "USE theragraph;\n{}\n{}\nUPSERT EDGE ON music_listen \"user:{ADDR_A}\" -> \"post:{POST_ID}\"\nSET event_id = \"{EVENT_ID}\",\n    listened_at = now(),\n    duration_seconds = duration_seconds + 45,\n    pct_played = sqrt(pct_played * 0.5000),\n    weight = 1.0;",
+        golden_uv(ADDR_A), golden_pv(POST_ID),
+    );
+    assert_eq!(transport.last_query(), expected);
+}
+
+#[tokio::test]
+async fn golden_write_vid_watch_edge() {
+    let gc = GraphClient::with_transport(CapturingTransport::new());
+    let transport = Arc::clone(&gc.transport);
+    gc.write_vid_watch_edge(ADDR_A, POST_ID, EVENT_ID, 60, 0.75).await;
+    let expected = format!(
+        "USE theragraph;\n{}\n{}\nUPSERT EDGE ON vid_watch \"user:{ADDR_A}\" -> \"post:{POST_ID}\"\nSET event_id = \"{EVENT_ID}\",\n    watched_at = now(),\n    duration_seconds = duration_seconds + 60,\n    pct_played = sqrt(pct_played * 0.7500),\n    rewatch_count = rewatch_count + 1,\n    weight = 1.0;",
+        golden_uv(ADDR_A), golden_pv(POST_ID),
+    );
+    assert_eq!(transport.last_query(), expected);
+}
+
+#[tokio::test]
+async fn golden_write_music_creator_affinity() {
+    let gc = GraphClient::with_transport(CapturingTransport::new());
+    let transport = Arc::clone(&gc.transport);
+    // quality seconds = 100 * 0.5 = 50
+    gc.write_music_creator_affinity(ADDR_A, ADDR_B, 100, 0.5).await;
+    let expected = format!(
+        "USE theragraph;\n{}\n{}\nUPSERT EDGE ON creator_affinity \"user:{ADDR_A}\" -> \"user:{ADDR_B}\"\nSET total_views = total_views + 1,\n    total_duration_secs = total_duration_secs + 50,\n    affinity_score = 10.0 * (1.0 - exp(-(toFloat(total_duration_secs + 50) / 1800.0))),\n    last_interaction_at = now();",
+        golden_uv(ADDR_A), golden_uv(ADDR_B),
+    );
+    assert_eq!(transport.last_query(), expected);
+}
+
+#[tokio::test]
+async fn golden_companion_genre_edge() {
+    let gc = GraphClient::with_transport(CapturingTransport::new());
+    let transport = Arc::clone(&gc.transport);
+    gc.write_companion_preference_edges(ADDR_A, &[], &[7], 0.5, "night").await;
+    let expected = format!(
+        "USE theragraph;\n{}UPSERT EDGE ON genre_preference \"user:{ADDR_A}\" -> \"genre:7\" SET source = \"companion\", confidence = CASE WHEN exists(confidence) THEN confidence * 0.7 + 0.5000 * 0.3 ELSE 0.5000 END, updated_at = now();",
+        golden_uv(ADDR_A),
+    );
+    assert_eq!(transport.last_query(), expected);
+}
+
+#[tokio::test]
+async fn golden_declared_genre_edges() {
+    let gc = GraphClient::with_transport(CapturingTransport::new());
+    let transport = Arc::clone(&gc.transport);
+    gc.write_genre_preference_edges(ADDR_A, &["Deep House".to_string(), "!!!".to_string(), "techno".to_string()]).await;
+    let q = transport.queries.lock().unwrap().clone();
+    assert_eq!(q.len(), 2, "the all-punctuation slug is skipped");
+    for (i, slug) in ["deep-house", "techno"].iter().enumerate() {
+        let expected = format!(
+            "USE theragraph;\n{}UPSERT EDGE ON genre_preference \"user:{ADDR_A}\" -> \"genre:{slug}\" SET source = \"declared\", confidence = CASE WHEN exists(confidence) THEN confidence * 0.7 + 1.0 * 0.3 ELSE 1.0 END, updated_at = now();",
+            golden_uv(ADDR_A),
+        );
+        assert_eq!(q[i], expected);
+    }
+}
+
+#[tokio::test]
+async fn golden_hostile_inputs_emit_nothing() {
+    // Every writer on the migrated path drops (emits no statement for) a hostile address or id.
+    let bad_post = "p\"; DROP SPACE theragraph; --";
+    let bad_addr = "0xAAAA\"; DROP";
+    let gc = GraphClient::with_transport(CapturingTransport::new());
+    let t = Arc::clone(&gc.transport);
+    gc.write_view_event(bad_addr, POST_ID, EVENT_ID, 30).await;
+    gc.write_view_event(ADDR_A, bad_post, EVENT_ID, 30).await;
+    gc.write_view_event(ADDR_A, POST_ID, bad_post, 30).await;
+    gc.write_creator_affinity(bad_addr, ADDR_B, 30).await;
+    gc.write_creator_affinity(ADDR_A, bad_addr, 30).await;
+    gc.write_music_listen_edge(ADDR_A, bad_post, EVENT_ID, 30, 0.5).await;
+    gc.write_music_listen_edge(bad_addr, POST_ID, EVENT_ID, 30, 0.5).await;
+    gc.write_vid_watch_edge(ADDR_A, bad_post, EVENT_ID, 30, 0.5).await;
+    gc.write_vid_watch_edge(bad_addr, POST_ID, EVENT_ID, 30, 0.5).await;
+    gc.write_music_creator_affinity(bad_addr, ADDR_B, 30, 0.5).await;
+    gc.write_companion_preference_edges(bad_addr, &[], &[1], 0.5, "night").await;
+    gc.write_genre_preference_edges(bad_addr, &["techno".to_string()]).await;
+    assert!(t.queries.lock().unwrap().is_empty(), "{:?}", t.queries.lock().unwrap());
+}

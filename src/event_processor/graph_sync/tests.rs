@@ -222,3 +222,161 @@ use super::*;
         assert!(result.is_ok(), "expected Ok after retries succeeded: {:?}", result);
         assert_eq!(call_count.load(Ordering::Relaxed), 3);
     }
+
+
+    // ── Stage-1 nGQL safety net: exact statement text of every graph_sync op ──
+    // Literal text on purpose; these must stay byte-identical across the
+    // typed-builder migration.
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<String>>>);
+
+    impl Capture {
+        fn only(&self) -> String {
+            let q = self.0.lock().unwrap();
+            assert_eq!(q.len(), 1, "expected exactly one statement, got {q:?}");
+            q[0].clone()
+        }
+    }
+
+    impl GraphTransport for Capture {
+        fn execute(&self, query: &str) -> impl std::future::Future<Output = AnyhowResult<String>> + Send {
+            self.0.lock().unwrap().push(query.to_string());
+            async { Ok(String::new()) }
+        }
+    }
+
+    fn capture_sync() -> (GraphSync<Capture>, Capture) {
+        let c = Capture::default();
+        (GraphSync::with_client(GraphClient::with_transport(c.clone())), c)
+    }
+
+    fn g_uv(addr: &str) -> String {
+        format!(
+            "INSERT VERTEX IF NOT EXISTS user(id, username, followers_count, following_count, total_likes_given, total_posts) VALUES \"user:{addr}\":(\"{addr}\", \"\", 0, 0, 0, 0);"
+        )
+    }
+
+    fn g_pv(id: &str) -> String {
+        format!(
+            "INSERT VERTEX IF NOT EXISTS post(id, content, author_id, views, likes, hashtags, content_type) VALUES \"post:{id}\":(\"{id}\", \"\", \"\", 0, 0, \"\", \"\");"
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn golden_sync_follow() {
+        let (s, c) = capture_sync();
+        s.sync_follow(FOLLOWER, TARGET, TX).await.unwrap();
+        assert_eq!(c.only(), format!(
+            "USE theragraph;\n{}\n{}\nINSERT EDGE IF NOT EXISTS follows(event_id, followed_at, weight) VALUES \"user:{FOLLOWER}\" -> \"user:{TARGET}\":(\"{TX}\", now(), 1.0);",
+            g_uv(FOLLOWER), g_uv(TARGET)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn golden_sync_unfollow() {
+        let (s, c) = capture_sync();
+        s.sync_unfollow(FOLLOWER, TARGET).await.unwrap();
+        assert_eq!(c.only(), format!("USE theragraph;\nDELETE EDGE follows \"user:{FOLLOWER}\" -> \"user:{TARGET}\";"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn golden_sync_like() {
+        let (s, c) = capture_sync();
+        s.sync_like("0xc0ffee", POST_UUID, FOLLOWER, TX).await.unwrap();
+        assert_eq!(c.only(), format!(
+            "USE theragraph;\n{}\n{}\nINSERT EDGE IF NOT EXISTS likes(event_id, liked_at, reaction_type, weight) VALUES \"user:{FOLLOWER}\" -> \"post:{POST_UUID}\":(\"{TX}\", now(), \"like\", 1);",
+            g_uv(FOLLOWER), g_pv(POST_UUID)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn golden_sync_unlike() {
+        let (s, c) = capture_sync();
+        s.sync_unlike("0xc0ffee", POST_UUID, FOLLOWER).await.unwrap();
+        assert_eq!(c.only(), format!("USE theragraph;\nDELETE EDGE likes \"user:{FOLLOWER}\" -> \"post:{POST_UUID}\";"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn golden_sync_comment() {
+        let (s, c) = capture_sync();
+        s.sync_comment(POST_UUID, FOLLOWER, "0xdeadbeefcafe1234567", "nice post!").await.unwrap();
+        // rank = comment_rank = first 15 hex digits "deadbeefcafe123" = 1002855686531440931; "!" is stripped from the preview.
+        assert_eq!(c.only(), format!(
+            "USE theragraph;\n{}\n{}\nINSERT EDGE IF NOT EXISTS comments_on(event_id, comment_text, commented_at) VALUES \"user:{FOLLOWER}\" -> \"post:{POST_UUID}\"@1002855686531440931:(\"0xdeadbeefcafe1234567\", \"nice post\", now());",
+            g_uv(FOLLOWER), g_pv(POST_UUID)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn golden_sync_purchase() {
+        let (s, c) = capture_sync();
+        s.sync_purchase("0xc0ffee", POST_UUID, FOLLOWER, TX).await.unwrap();
+        assert_eq!(c.only(), format!(
+            "USE theragraph;\n{}\n{}\nINSERT EDGE IF NOT EXISTS likes(event_id, liked_at, reaction_type, weight) VALUES \"user:{FOLLOWER}\" -> \"post:{POST_UUID}\":(\"{TX}\", now(), \"purchase\", 2);\nINSERT EDGE IF NOT EXISTS purchases(event_id, purchased_at, weight) VALUES \"user:{FOLLOWER}\" -> \"post:{POST_UUID}\":(\"{TX}\", now(), 2);\nUPDATE VERTEX ON post \"post:{POST_UUID}\" SET copies_minted = copies_minted + 1;",
+            g_uv(FOLLOWER), g_pv(POST_UUID)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn golden_sync_bookmark() {
+        let (s, c) = capture_sync();
+        s.sync_bookmark(POST_UUID, FOLLOWER, TX).await.unwrap();
+        assert_eq!(c.only(), format!(
+            "USE theragraph;\n{}\n{}\nINSERT EDGE IF NOT EXISTS bookmarked(event_id, bookmarked_at) VALUES \"user:{FOLLOWER}\" -> \"post:{POST_UUID}\":(\"{TX}\", now());",
+            g_uv(FOLLOWER), g_pv(POST_UUID)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn golden_sync_unbookmark() {
+        let (s, c) = capture_sync();
+        s.sync_unbookmark(POST_UUID, FOLLOWER).await.unwrap();
+        assert_eq!(c.only(), format!("USE theragraph;\nDELETE EDGE bookmarked \"user:{FOLLOWER}\" -> \"post:{POST_UUID}\";"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn golden_sync_share() {
+        let (s, c) = capture_sync();
+        s.sync_share(POST_UUID, FOLLOWER, TX).await.unwrap();
+        assert_eq!(c.only(), format!(
+            "USE theragraph;\n{}\n{}\nINSERT EDGE IF NOT EXISTS shared(event_id, shared_at, weight) VALUES \"user:{FOLLOWER}\" -> \"post:{POST_UUID}\":(\"{TX}\", now(), 1.5);",
+            g_uv(FOLLOWER), g_pv(POST_UUID)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn golden_sync_music_listen() {
+        let (s, c) = capture_sync();
+        s.sync_music_listen(POST_UUID, FOLLOWER, TX, 45, 0.5).await.unwrap();
+        assert_eq!(c.only(), format!(
+            "USE theragraph;\n{}\n{}\nUPSERT EDGE ON music_listen \"user:{FOLLOWER}\" -> \"post:{POST_UUID}\"\nSET event_id = \"{TX}\",\n    listened_at = now(),\n    duration_seconds = duration_seconds + 45,\n    pct_played = sqrt(pct_played * 0.5000),\n    weight = 1.0;",
+            g_uv(FOLLOWER), g_pv(POST_UUID)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn golden_sync_content_minted_and_listing_updated() {
+        let (s, c) = capture_sync();
+        s.sync_content_minted(POST_UUID, 2.5).await.unwrap();
+        assert_eq!(c.only(), format!(
+            "USE theragraph;\n{}\nUPDATE VERTEX ON post \"post:{POST_UUID}\" SET price = 2.5;", g_pv(POST_UUID)));
+        let (s, c) = capture_sync();
+        s.sync_listing_updated(POST_UUID, 5.0, 100).await.unwrap();
+        assert_eq!(c.only(), format!(
+            "USE theragraph;\n{}\nUPDATE VERTEX ON post \"post:{POST_UUID}\" SET price = 5, max_copies = 100;", g_pv(POST_UUID)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn golden_hostile_inputs_reach_no_transport() {
+        let (s, c) = capture_sync();
+        let bad_post = "p\"; DROP SPACE theragraph; --";
+        let bad_addr = "0xAAAA\"; DROP";
+        assert!(s.sync_follow(bad_addr, TARGET, TX).await.is_err());
+        assert!(s.sync_follow(FOLLOWER, TARGET, bad_post).await.is_err());
+        assert!(s.sync_unfollow(FOLLOWER, bad_addr).await.is_err());
+        assert!(s.sync_like("c", bad_post, FOLLOWER, TX).await.is_err());
+        assert!(s.sync_unlike("c", POST_UUID, bad_addr).await.is_err());
+        assert!(s.sync_comment(bad_post, FOLLOWER, TX, "x").await.is_err());
+        assert!(s.sync_purchase("c", POST_UUID, FOLLOWER, bad_post).await.is_err());
+        assert!(s.sync_bookmark(bad_post, FOLLOWER, TX).await.is_err());
+        assert!(s.sync_unbookmark(POST_UUID, bad_addr).await.is_err());
+        assert!(s.sync_share(POST_UUID, FOLLOWER, bad_post).await.is_err());
+        assert!(s.sync_music_listen(bad_post, FOLLOWER, TX, 5, 0.5).await.is_err());
+        assert!(s.sync_content_minted(bad_post, 1.0).await.is_err());
+        assert!(s.sync_listing_updated(bad_post, 1.0, 1).await.is_err());
+        assert!(c.0.lock().unwrap().is_empty());
+    }
