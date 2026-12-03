@@ -48,6 +48,11 @@
       "policy": "internal_only"
     },
     {
+      "method": "DELETE",
+      "path": "/api/v1/companion-signal",
+      "policy": "allowed"
+    },
+    {
       "method": "POST",
       "path": "/api/v1/companion-signal",
       "policy": "allowed"

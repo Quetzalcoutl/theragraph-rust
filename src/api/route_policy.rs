@@ -35,6 +35,7 @@ pub const ROUTES: &[(&str, &str, RoutePolicy)] = &[
     allowed("GET", "/api/v1/preferences/{user_address}"),
     allowed("GET", "/api/v1/boards/topics"),
     allowed("POST", "/api/v1/companion-signal"),
+    allowed("DELETE", "/api/v1/companion-signal"),
     allowed("GET", "/api/v1/genre-preferences/{user_address}"),
     allowed("POST", "/api/v1/genre-preferences/{user_address}"),
     internal("POST", "/api/v1/crypto/dilithium/verify"),
@@ -134,7 +135,7 @@ mod tests {
     use super::*;
     use axum::http::HeaderValue;
 
-    /// Every `.route("path", get|post(` in the sources, as (METHOD, path).
+    /// Every `.route("path", get|post|delete(` in the sources, as (METHOD, path).
     fn registered_routes() -> Vec<(String, String)> {
         let mut out = Vec::new();
         for src in [include_str!("mod.rs"), include_str!("../boards/mod.rs")] {
@@ -147,6 +148,8 @@ mod tests {
                     "GET"
                 } else if rest.starts_with("post(") {
                     "POST"
+                } else if rest.starts_with("delete(") {
+                    "DELETE"
                 } else {
                     panic!("route {path}: unrecognised method in `{rest}`; teach this test and ROUTES about it")
                 };
@@ -226,6 +229,7 @@ mod tests {
             ("src/lib/hot-nft-fetchers.ts", "GET", "/api/v1/trending"),
             ("src/app/api/vid/trending/route.ts", "GET", "/api/v1/trending"),
             ("src/lib/companion/buildCompanionSignalRoute.ts", "POST", "/api/v1/companion-signal"),
+            ("src/app/api/music/companion-signals/route.ts", "DELETE", "/api/v1/companion-signal"),
             ("src/app/api/music/listen/route.ts", "POST", "/api/v1/interactions"),
             ("src/app/api/vid/watch/route.ts", "POST", "/api/v1/interactions"),
             ("src/app/api/health/route.ts", "GET", "/health"),

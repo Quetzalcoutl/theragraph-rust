@@ -15,6 +15,7 @@ mod circuit_breaker;
 use circuit_breaker::{CircuitBreaker, run_circuit_breaker};
 
 mod edges;
+mod taste_erasure;
 pub(crate) mod nql;
 pub(crate) mod nql_read;
 mod stmt;
@@ -201,6 +202,14 @@ pub trait GraphTraversal: Send + Sync {
     /// The slugs the user declared (not companion-inferred), strongest first; None when the graph
     /// could not be read (so callers can tell "none" from "unknown").
     async fn get_declared_genre_slugs(&self, user_address: &str) -> Option<Vec<String>>;
+    /// ERASURE: delete every companion-written taste edge of the user (all `style_preference`, and
+    /// `genre_preference` with `source == "companion"`; declared genres are never touched). `Some(n)` =
+    /// n edges deleted (0 when there were none: idempotent); `None` = the graph could not be read or written,
+    /// so nothing may be reported as erased.
+    async fn erase_companion_taste(&self, user_address: &str) -> Option<usize>;
+    /// ERASURE: delete the user's vertex and all its edges in both directions, and drop the cached
+    /// "vertex seen" flag. `true` = done (also when the user was never in the graph); `false` = graph unreachable.
+    async fn forget_user(&self, user_address: &str) -> bool;
 }
 
 // ── Transport seam: see graph_transport.rs ───────────────────────────────────
@@ -678,6 +687,20 @@ impl<T: GraphTransport + 'static> GraphTraversal for GraphClient<T> {
             Err(e) => { warn!("GraphTraversal::get_declared_genre_slugs failed: {e}"); None }
         }
     }
+
+    async fn erase_companion_taste(&self, user_address: &str) -> Option<usize> {
+        match GraphClient::erase_companion_taste(self, user_address).await {
+            Ok(n) => Some(n),
+            Err(e) => { error!("GraphTraversal::erase_companion_taste failed: {e}"); None }
+        }
+    }
+
+    async fn forget_user(&self, user_address: &str) -> bool {
+        match GraphClient::forget_user_vertex(self, user_address).await {
+            Ok(()) => true,
+            Err(e) => { error!("GraphTraversal::forget_user failed: {e}"); false }
+        }
+    }
 }
 
 // ── Test support and tests ────────────────────────────────────────────────────
@@ -693,3 +716,6 @@ mod traversal_goldens;
 
 #[cfg(test)]
 mod erasure_goldens;
+
+#[cfg(test)]
+mod erasure_tests;

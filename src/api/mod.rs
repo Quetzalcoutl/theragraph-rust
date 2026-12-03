@@ -15,7 +15,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{Json, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
 use axum::extract::Request;
@@ -494,6 +494,8 @@ pub async fn start_server(
         .route("/api/v1/users/{addr}/genesis_seed", post(profile::seed_genesis_preferences))
         .route("/api/v1/preferences/tags", post(profile::write_tag_preferences))
         .route("/api/v1/companion-signal", post(profile::record_companion_signal))
+        // LGPD erasure of companion-inferred taste (the app's music companion-signals DELETE)
+        .route("/api/v1/companion-signal", delete(profile::erase_companion_signal))
         // Declared genre preferences (up to 30 kebab-case slugs)
         .route("/api/v1/genre-preferences/{user_address}", post(profile::write_genre_preferences))
         .route("/api/v1/genre-preferences/{user_address}", get(profile::get_genre_preferences))

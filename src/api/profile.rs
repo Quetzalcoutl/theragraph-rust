@@ -1,9 +1,9 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::Json,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
@@ -446,6 +446,94 @@ pub(super) async fn get_genre_preferences(
         None => Vec::new(),
     };
     Ok(Json(declared_slugs_response(slugs)))
+}
+
+// ── Erasure ──────────────────────────────────────────────────────────────────
+
+/// Query of `DELETE /api/v1/companion-signal`. `companion_id` is accepted and IGNORED: the graph keeps
+/// no companion id on its taste edges, so the erase is user-wide for companion data.
+#[derive(Debug, Deserialize)]
+pub(super) struct CompanionErasureQuery {
+    user_address: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    companion_id: Option<String>,
+}
+
+/// Body of a successful companion erase.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(super) struct ErasedResponse {
+    deleted: usize,
+}
+
+/// The address an erasure applies to, or 400. Same normalisation as every graph writer (a
+/// checksummed address names the lowercase vertex), so nothing hostile reaches a statement.
+pub(super) fn erasure_target(raw: &str) -> Result<ValidAddr, StatusCode> {
+    ValidAddr::normalizing(raw).ok_or(StatusCode::BAD_REQUEST)
+}
+
+/// What the graph said, as an answer: `Some(n)` = n edges verified deleted (0 is fine); `None` = the graph
+/// could not be read or written, so success must NOT be reported (503: the caller retries).
+pub(super) fn erased_response(outcome: Option<usize>) -> Result<ErasedResponse, StatusCode> {
+    outcome.map(|deleted| ErasedResponse { deleted }).ok_or(StatusCode::SERVICE_UNAVAILABLE)
+}
+
+/// DELETE /api/v1/companion-signal?user_address=0x...[&companion_id=...]
+///
+/// LGPD erasure of what the companion inferred about a person's taste: all `style_preference` edges and the
+/// `genre_preference` edges written with source "companion". Declared favourites are never touched.
+/// Auth: internal API key. No graph configured: 200 `{"deleted":0}`. Graph unreachable: 503.
+pub(super) async fn erase_companion_signal(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<CompanionErasureQuery>,
+) -> Result<Json<ErasedResponse>, StatusCode> {
+    require_internal_key(&headers, state.internal_api_key.as_deref())?;
+    let user = erasure_target(&q.user_address)?;
+    let Some(ref graph) = state.graph else {
+        return Ok(Json(ErasedResponse { deleted: 0 }));
+    };
+    let outcome = graph.erase_companion_taste(user.as_str()).await;
+    // Edges may be gone even when the call failed midway: drop what was derived from them either way.
+    if let Some(cache) = state.engine.cache() {
+        cache.delete_genre_preferences(user.as_str()).await;
+    }
+    crate::recommendation::recorder::purge_user_recommendation_caches(&state.pool, state.engine.cache(), user.as_str()).await;
+    erased_response(outcome).map(Json)
+}
+
+#[cfg(test)]
+mod erasure_tests {
+    use super::*;
+
+    #[test]
+    fn the_address_is_validated_and_lowercased_before_anything_runs() {
+        let ok = erasure_target("0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap();
+        assert_eq!(ok.as_str(), "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        for bad in ["", "0x", "0xabc", "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", "x\"; DROP SPACE theragraph; --"] {
+            assert_eq!(erasure_target(bad).unwrap_err(), StatusCode::BAD_REQUEST, "{bad}");
+        }
+    }
+
+    #[test]
+    fn success_is_reported_only_when_the_graph_confirmed_it() {
+        assert_eq!(erased_response(Some(3)).unwrap(), ErasedResponse { deleted: 3 });
+        assert_eq!(erased_response(Some(0)).unwrap(), ErasedResponse { deleted: 0 });
+        assert_eq!(erased_response(None).unwrap_err(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn the_body_is_deleted_n() {
+        assert_eq!(serde_json::to_string(&ErasedResponse { deleted: 2 }).unwrap(), r#"{"deleted":2}"#);
+    }
+
+    #[test]
+    fn companion_id_is_accepted_and_optional() {
+        let q: CompanionErasureQuery = serde_json::from_str(r#"{"user_address":"0xa","companion_id":"mara"}"#).unwrap();
+        assert_eq!(q.user_address, "0xa");
+        let q: CompanionErasureQuery = serde_json::from_str(r#"{"user_address":"0xa"}"#).unwrap();
+        assert!(q.companion_id.is_none());
+    }
 }
 
 #[cfg(test)]
