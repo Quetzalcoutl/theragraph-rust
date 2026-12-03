@@ -20,7 +20,7 @@
 //! only come from `Stmt::constant` (a literal) or `Stmt::from_dlq_row` (a validated replay).
 //! `migrated_files_have_no_raw_vid_calls` enforces that for every file in the crate.
 
-use super::nql_read::StaleEdge;
+use super::nql_read::{StaleEdge, TasteEdge};
 use super::stmt::Stmt;
 use crate::recommendation::schema_consts::{
     comment_rank, ensure_post_vertex_nql, ensure_user_vertex_nql, CommentPreview, EdgeKey, EventId,
@@ -439,6 +439,38 @@ pub(crate) fn delete_declared_genres(user: &ValidAddr, slugs: &[GenreSlug]) -> V
     out
 }
 
+/// `DELETE EDGE` statements for the taste edges a read returned (empty when `rows` is empty).
+/// Split greedily so every whole statement fits `DLQ_STORED_CHARS`; a short list is ONE statement.
+/// Endpoints are `GraphVid`s validated when the rows were parsed.
+pub(crate) fn delete_taste_edges(which: TasteEdge, rows: &[EdgeKey]) -> Vec<Stmt> {
+    let head = format!("USE {SPACE_THERAGRAPH};\nDELETE EDGE {} ", which.edge());
+    let limit = crate::recommendation::graph_dlq::DLQ_STORED_CHARS;
+    let mut out = Vec::new();
+    let mut chunk: Vec<String> = Vec::new();
+    let mut len = head.len() + 1; // the closing `;`
+    for r in rows {
+        let e = format!("\"{}\" -> \"{}\" @ {}", r.src.as_str(), r.dst.as_str(), r.rank);
+        let add = e.len() + if chunk.is_empty() { 0 } else { 2 };
+        if !chunk.is_empty() && len + add > limit {
+            out.push(Stmt::built(format!("{head}{};", chunk.join(", "))));
+            chunk.clear();
+            len = head.len() + 1;
+        }
+        len += e.len() + if chunk.is_empty() { 0 } else { 2 };
+        chunk.push(e);
+    }
+    if !chunk.is_empty() {
+        out.push(Stmt::built(format!("{head}{};", chunk.join(", "))));
+    }
+    out
+}
+
+/// Forget a user: the vertex AND every edge touching it, in both directions. Idempotent in
+/// nGQL (deleting a vertex that is not there succeeds). The one statement that removes a person.
+pub(crate) fn forget_user(user: &ValidAddr) -> Stmt {
+    in_space(&format!("DELETE VERTEX \"{}\" WITH EDGE;", user.vid()))
+}
+
 // ── Statements as `Stmt` (stage 3) ────────────────────────────────────────────
 
 /// `USE {space}; INSERT VERTEX IF NOT EXISTS user(...)`: the single-statement ensure the
@@ -586,7 +618,7 @@ mod tests {
             // only the builders construct a Stmt from built text
             ("Stmt::built(", &["graph_client/nql.rs", "graph_client/nql_read.rs", "graph_client/stmt.rs"]),
             // only the DLQ replay re-admits stored text
-            ("Stmt::from_dlq_row(", &["graph_client/stmt.rs", "recommendation/graph_dlq.rs", "graph_client/nql.rs"]),
+            ("Stmt::from_dlq_row(", &["graph_client/stmt.rs", "recommendation/graph_dlq.rs", "graph_client/nql.rs", "graph_client/erasure_goldens.rs"]),
             // literals: tests and the stmt module only, never production code
             ("Stmt::constant(", &[
                 "graph_client/stmt.rs", "graph_client/nql.rs", "graph_client/tests.rs",

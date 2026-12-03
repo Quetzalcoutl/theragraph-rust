@@ -138,6 +138,10 @@ impl StyleTag {
     pub(crate) fn vid(&self) -> String {
         format!("style:{}", self.0)
     }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// Comment text reduced to alphanumerics and spaces, at most 120 chars: nothing
@@ -219,6 +223,20 @@ impl GraphVid {
     /// One console table cell: the VID wrapped in exactly one pair of double quotes (`"user:0x..."`).
     pub(crate) fn parse_console_cell(cell: &str) -> Option<Self> {
         Self::parse(cell.strip_prefix('"')?.strip_suffix('"')?)
+    }
+
+    /// Like `parse_console_cell`, for the destination of a person's TASTE edge (`style_preference` /
+    /// `genre_preference`) being erased. Same as `parse` except that a `style:` tag may hold any
+    /// alphanumeric character, because that is exactly what `StyleTag::sanitize` lets the companion
+    /// write (a tag like `café` exists in the graph). A tag is accepted only when sanitising it changes
+    /// nothing, so no quote, `;`, space or backslash can pass.
+    pub(crate) fn parse_taste_cell(cell: &str) -> Option<Self> {
+        let vid = cell.strip_prefix('"')?.strip_suffix('"')?;
+        if let Some(tag) = vid.strip_prefix("style:") {
+            let intact = StyleTag::sanitize(tag).is_some_and(|t| t.as_str() == tag);
+            return (intact && vid.len() <= super::VID_MAX_LEN).then(|| Self(vid.to_string()));
+        }
+        Self::parse(vid)
     }
 
     pub(crate) fn as_str(&self) -> &str {

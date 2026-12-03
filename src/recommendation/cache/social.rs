@@ -101,6 +101,12 @@ impl RecCache {
         ).await;
     }
 
+    /// Drop the vertex-seen flag. After a vertex is deleted from the graph (erasure), a surviving flag would
+    /// make the next write skip its `INSERT VERTEX IF NOT EXISTS` for up to 24h.
+    pub async fn forget_vertex_seen(&self, vid: &str) {
+        self.del_key(&CacheKey::vertex_seen(vid)).await;
+    }
+
     // ── "Who to Follow" user suggestions ─────────────────────────────────────
 
     /// Get cached "Who to Follow" user suggestions for a viewer on a creator's profile.

@@ -197,6 +197,46 @@ GO FROM "{addr_vid}" OVER {e_genre}
         ))
 }
 
+/// The taste edges a person can ask to have erased.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TasteEdge {
+    /// Every `style_preference` out-edge (only the companion writes them).
+    Style,
+    /// `genre_preference` out-edges with `source == "companion"`. Declared favourites are never read, so never deleted.
+    CompanionGenre,
+}
+
+impl TasteEdge {
+    pub(crate) fn edge(self) -> &'static str {
+        match self {
+            Self::Style => EDGE_STYLE_PREFERENCE,
+            Self::CompanionGenre => EDGE_GENRE_PREFERENCE,
+        }
+    }
+
+    /// The prefix every destination VID of this edge must carry.
+    pub(crate) fn dst_prefix(self) -> &'static str {
+        match self {
+            Self::Style => "style:",
+            Self::CompanionGenre => "genre:",
+        }
+    }
+}
+
+/// The keys (`src`, `dst`, `rank`) of one kind of a user's taste edges, for deleting them.
+pub(crate) fn taste_edges(which: TasteEdge, user: &ValidAddr) -> Stmt {
+    let usr_vid = user.vid();
+    let filter = match which {
+        TasteEdge::Style => String::new(),
+        TasteEdge::CompanionGenre => format!(" WHERE {EDGE_GENRE_PREFERENCE}.{PROP_SIGNAL_SOURCE} == \"companion\""),
+    };
+    Stmt::built(format!(
+        "USE {SPACE_THERAGRAPH};\nGO FROM \"{usr_vid}\" OVER {e}{filter} \
+         YIELD src(edge) AS src, dst(edge) AS dst, rank(edge) AS rank;",
+        e = which.edge(),
+    ))
+}
+
 /// Flip `served = true` on one `recommended_to` edge (no-op when the edge does not exist).
 pub(crate) fn mark_served(user: &ValidAddr, post: &PostId) -> Stmt {
     let addr_vid = user.vid();

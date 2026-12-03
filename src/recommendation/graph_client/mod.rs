@@ -690,3 +690,6 @@ mod tests;
 
 #[cfg(test)]
 mod traversal_goldens;
+
+#[cfg(test)]
+mod erasure_goldens;
