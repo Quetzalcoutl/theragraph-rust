@@ -193,13 +193,12 @@ impl<T: GraphTransport> GraphClient<T> {
         pct_played: f32,
     ) {
         let post_id = post_id.trim();
-        // The post id keeps the looser `is_safe_id` rule this writer has always used
-        // (`PostId::parse_lenient`). The event id used to be interpolated here without
-        // any validation; the typed builder cannot take a raw string, so it is now
-        // checked with `is_safe_id` like every other writer's event id (its only caller
-        // builds it as `fw:{user}:{nft_id}`, which passes).
+        // The post id is the interaction's `nft_id`, a UUID the API already validated, so it takes
+        // the standard strict rule like every other writer (no `:`, at most 59 chars). The event id
+        // is `fw:{user}:{nft_id}` (`dispatch_graph_interaction`), 3 + 42 + 1 + 36 chars, checked with
+        // `is_safe_id` like every other writer's event id.
         let (Some(viewer), Some(post), Some(event)) =
-            (ValidAddr::normalizing(viewer), PostId::parse_lenient(post_id), EventId::parse(event_id))
+            (ValidAddr::normalizing(viewer), PostId::parse(post_id), EventId::parse(event_id))
         else {
             warn!("write_vid_watch_edge: invalid input — viewer={} post={post_id}", normalize_address(viewer));
             return;

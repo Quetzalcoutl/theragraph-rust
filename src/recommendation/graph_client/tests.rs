@@ -587,6 +587,27 @@ async fn golden_declared_genre_edges() {
 }
 
 #[tokio::test]
+async fn golden_vid_watch_takes_only_the_strict_post_id_its_producer_emits() {
+    let nft = "550e8400-e29b-41d4-a716-446655440000";
+    let event = format!("fw:{ADDR_A}:{nft}");
+    let gc = GraphClient::with_transport(CapturingTransport::new());
+    let t = Arc::clone(&gc.transport);
+    gc.write_vid_watch_edge(ADDR_A, nft, &event, 60, 0.75).await;
+    {
+        let q = t.queries.lock().unwrap();
+        assert_eq!(q.len(), 1);
+        assert!(q[0].contains(&format!("UPSERT EDGE ON vid_watch \"user:{ADDR_A}\" -> \"post:{nft}\"")), "{}", q[0]);
+        assert!(q[0].contains(&format!("event_id = \"{event}\"")), "{}", q[0]);
+    }
+    // what the lenient rule used to let through: a ':' in the post id, and one past 59 chars
+    let before = t.queries.lock().unwrap().len();
+    gc.write_vid_watch_edge(ADDR_A, &format!("fw:{ADDR_A}:{nft}"), &event, 60, 0.75).await;
+    gc.write_vid_watch_edge(ADDR_A, "post:abc", &event, 60, 0.75).await;
+    gc.write_vid_watch_edge(ADDR_A, &"a".repeat(60), &event, 60, 0.75).await;
+    assert_eq!(t.queries.lock().unwrap().len(), before, "a loose post id reached the graph");
+}
+
+#[tokio::test]
 async fn golden_hostile_inputs_emit_nothing() {
     // Every writer on the migrated path drops (emits no statement for) a hostile address or id.
     let bad_post = "p\"; DROP SPACE theragraph; --";

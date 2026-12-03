@@ -60,13 +60,6 @@ impl PostId {
         is_safe_post_vid_id(raw).then(|| Self(raw.to_string()))
     }
 
-    /// The looser rule `write_vid_watch_edge` has always used: `is_safe_id`
-    /// (allows `:` and up to 128 chars). Kept ONLY to leave that writer's
-    /// behaviour byte-identical; it is a candidate for tightening to `parse`.
-    pub(crate) fn parse_lenient(raw: &str) -> Option<Self> {
-        is_safe_id(raw).then(|| Self(raw.to_string()))
-    }
-
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
@@ -306,16 +299,21 @@ mod tests {
         assert!(PostId::parse(&"a".repeat(59)).is_some());
     }
 
+    /// The only post id `write_vid_watch_edge` receives is the interaction's `nft_id`, which the API
+    /// parses as a UUID (`validate_interaction`) before dispatch. Its event id is
+    /// `fw:{user}:{nft_id}` (`dispatch_graph_interaction`): `EventId` already bounds that at 128.
     #[test]
-    fn post_id_lenient_matches_is_safe_id_exactly() {
-        for b in hostile_ids() {
-            assert!(PostId::parse_lenient(&b).is_none(), "accepted {b:?}");
-        }
-        assert!(PostId::parse_lenient(&"a".repeat(129)).is_none());
-        // the documented looseness: ':' and up to 128 chars pass, the vid stays idempotent
-        let p = PostId::parse_lenient("post:abc").unwrap();
-        assert_eq!(p.as_str(), "post:abc");
-        assert_eq!(p.vid(), "post:abc");
+    fn the_vid_watch_post_and_event_ids_our_producer_emits_are_accepted() {
+        let nft = "550e8400-e29b-41d4-a716-446655440000";
+        assert!(PostId::parse(nft).is_some());
+        // a UUID in any other spelling that still parses as one (simple form) passes too
+        assert!(PostId::parse("550e8400e29b41d4a716446655440000").is_some());
+        let event = format!("fw:{GOOD_ADDR}:{nft}");
+        assert_eq!(event.len(), 3 + 42 + 1 + 36);
+        assert!(EventId::parse(&event).is_some());
+        // the longest id the API lets through (`MAX_NFT_ID_LEN` 128 bounds the text, the UUID parse is
+        // stricter) still keeps the event id under the 128 `EventId` cap for every UUID spelling
+        assert!(3 + 42 + 1 + 45 <= 128, "urn:uuid: spelling");
     }
 
     #[test]
