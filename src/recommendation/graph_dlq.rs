@@ -131,9 +131,14 @@ pub fn record_failure(
     });
 }
 
-/// How many characters of a statement the DLQ row keeps. Statements longer than this cannot be
-/// replayed, so builders of replayable writes must chunk to fit.
-pub(crate) const DLQ_STORED_CHARS: usize = 1000;
+/// How many characters of a statement the DLQ row keeps. A statement longer than this is stored
+/// cut and its replay is refused as truncated. `query_preview` is a TEXT column with no other cap
+/// (migration 010), and only FAILED writes are stored, so the cap is generous: the longest
+/// statement any `execute_write_or_dlq` producer can build is under 1000 characters (see
+/// `stmt::tests::the_longest_statement_of_every_dlq_recorded_producer_is_stored_whole`, which also
+/// demands 2x headroom). Builders of a variable-length list (`delete_declared_genres`) still chunk
+/// to fit it.
+pub(crate) const DLQ_STORED_CHARS: usize = 16_000;
 
 async fn insert_record(
     pool: &PgPool,
