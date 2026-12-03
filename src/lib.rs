@@ -3,6 +3,7 @@
 //! Re-exports core modules for integration tests and external use.
 
 pub mod address;
+pub(crate) mod contract;
 pub mod recommendation;
 pub mod kafka;
 pub mod config;

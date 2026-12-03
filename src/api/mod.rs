@@ -151,10 +151,7 @@ const MAX_OFFSET: usize = 10_000;
 /// Cap on genre slugs accepted by both the `?genre_slugs=` feed query param
 /// and the `POST /api/v1/genre-preferences/{addr}` write endpoint — matches
 /// the frontend's per-request cap on its 437-leaf genre taxonomy.
-pub(crate) const MAX_GENRE_SLUGS: usize = 30;
-/// Max length of a single genre slug (kebab-case), same cap
-/// `sanitize_genre_slug` truncates to.
-pub(crate) const MAX_GENRE_SLUG_LEN: usize = 32;
+pub(crate) use crate::contract::{MAX_GENRE_SLUGS, MAX_GENRE_SLUG_LEN};
 
 fn default_limit() -> usize {
     20

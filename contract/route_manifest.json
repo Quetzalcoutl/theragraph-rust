@@ -1,0 +1,146 @@
+{
+  "constants": {
+    "max_genre_slug_len": 32,
+    "max_genre_slugs": 30,
+    "min_listen_ms": 30000,
+    "time_context_charset": "a-z0-9_-",
+    "time_context_max_len": 32
+  },
+  "routes": [
+    {
+      "method": "POST",
+      "path": "/admin/backfill-nft-tags",
+      "policy": "internal_only"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/phase-shadow",
+      "policy": "internal_only"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/rebuild-preferences",
+      "policy": "internal_only"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/rebuild-preferences/{user_address}",
+      "policy": "internal_only"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/boards/posts/{id}",
+      "policy": "internal_only"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/boards/posts/{id}/replies",
+      "policy": "internal_only"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/boards/topics",
+      "policy": "allowed"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/boards/topics/{slug}/posts",
+      "policy": "internal_only"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/companion-signal",
+      "policy": "allowed"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/crypto/dilithium/verify",
+      "policy": "internal_only"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/crypto/eth/verify",
+      "policy": "internal_only"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/enhanced-feed/{user_address}",
+      "policy": "allowed"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/feed/{user_address}",
+      "policy": "allowed"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/genre-preferences/{user_address}",
+      "policy": "allowed"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/genre-preferences/{user_address}",
+      "policy": "allowed"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/interactions",
+      "policy": "allowed"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/interactions/batch",
+      "policy": "allowed"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/preferences/seed",
+      "policy": "internal_only"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/preferences/tags",
+      "policy": "internal_only"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/preferences/{user_address}",
+      "policy": "allowed"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/recommendations/{user_address}",
+      "policy": "allowed"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/trending",
+      "policy": "allowed"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/users/suggestions/{viewer_address}/{creator_address}",
+      "policy": "internal_only"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/users/{addr}/genesis_seed",
+      "policy": "internal_only"
+    },
+    {
+      "method": "GET",
+      "path": "/health",
+      "policy": "allowed"
+    },
+    {
+      "method": "GET",
+      "path": "/metrics",
+      "policy": "internal_only"
+    },
+    {
+      "method": "GET",
+      "path": "/readyz",
+      "policy": "allowed"
+    }
+  ]
+}

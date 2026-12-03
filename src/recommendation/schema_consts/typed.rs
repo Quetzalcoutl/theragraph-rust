@@ -135,7 +135,7 @@ pub(crate) struct StyleTag(String);
 impl StyleTag {
     pub(crate) fn sanitize(raw: &str) -> Option<Self> {
         let safe: String = raw.chars().filter(|c| c.is_alphanumeric() || *c == '-').collect();
-        if safe.is_empty() || safe.len() > 32 {
+        if safe.is_empty() || safe.len() > crate::contract::MAX_GENRE_SLUG_LEN {
             return None;
         }
         Some(Self(safe))

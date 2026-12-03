@@ -6,6 +6,7 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use tracing::{error, warn};
 
+use crate::contract::MIN_LISTEN_MS;
 use crate::recommendation::{
     graph_client::GraphTraversal,
     preferences::{record_interaction, InteractionEvent, InteractionType},
@@ -69,7 +70,6 @@ fn validate_interaction(req: &InteractionRequest) -> Result<InteractionType, Sta
     // Listen-specific validation (David Pedersen: gate in extractor, not business logic).
     if interaction_type == InteractionType::Listen {
         // 30s minimum — Spotify royalty threshold; below this a listen is a skip.
-        const MIN_LISTEN_MS: i64 = 30_000;
         if req.view_duration_ms.unwrap_or(0) < MIN_LISTEN_MS {
             return Err(StatusCode::BAD_REQUEST);
         }

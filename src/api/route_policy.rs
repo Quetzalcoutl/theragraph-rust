@@ -61,6 +61,34 @@ const fn internal(method: &'static str, pattern: &'static str) -> (&'static str,
     (method, pattern, RoutePolicy::InternalOnly)
 }
 
+/// The manifest the app tests against: every route with its policy (sorted by path, then method) and the contract constants, as pretty JSON with a trailing newline. Built only
+/// from `ROUTES` and `crate::contract`, so there is nothing to retype. Written to `contract/route_manifest.json` by the test that pins it.
+#[cfg(test)]
+pub(crate) fn route_manifest() -> String {
+    use crate::contract::{MAX_GENRE_SLUGS, MAX_GENRE_SLUG_LEN, MIN_LISTEN_MS, TIME_CONTEXT_MAX_LEN};
+    use serde_json::json;
+    let mut routes: Vec<(&str, &str, &str)> = ROUTES
+        .iter()
+        .map(|(method, path, policy)| (*method, *path, match policy {
+            RoutePolicy::Allowed => "allowed",
+            RoutePolicy::InternalOnly => "internal_only",
+            RoutePolicy::Unknown => "unknown",
+        }))
+        .collect();
+    routes.sort_by_key(|(method, path, _)| (*path, *method));
+    let manifest = json!({
+        "routes": routes.iter().map(|(method, path, policy)| json!({ "method": method, "path": path, "policy": policy })).collect::<Vec<_>>(),
+        "constants": {
+            "max_genre_slugs": MAX_GENRE_SLUGS,
+            "max_genre_slug_len": MAX_GENRE_SLUG_LEN,
+            "min_listen_ms": MIN_LISTEN_MS,
+            "time_context_max_len": TIME_CONTEXT_MAX_LEN,
+            "time_context_charset": "a-z0-9_-",
+        },
+    });
+    serde_json::to_string_pretty(&manifest).expect("a json! value serialises") + "\n"
+}
+
 fn matches(pattern: &str, path: &str) -> bool {
     let mut p = pattern.split('/');
     let mut q = path.split('/');
@@ -130,6 +158,20 @@ mod tests {
 
     fn concrete(pattern: &str) -> String {
         pattern.split('/').map(|s| if s.starts_with('{') { "x" } else { s }).collect::<Vec<_>>().join("/")
+    }
+
+    /// The committed `contract/route_manifest.json` is what `route_manifest()` produces from `ROUTES` and the contract constants. The app keeps a byte copy of it and tests
+    /// its own proxy allowlist and constants against that copy. Regenerate: `UPDATE_ROUTE_MANIFEST=1 cargo test --all-targets route_manifest`.
+    #[test]
+    fn route_manifest_file_is_what_the_table_and_constants_produce() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("contract/route_manifest.json");
+        let fresh = route_manifest();
+        if std::env::var_os("UPDATE_ROUTE_MANIFEST").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &fresh).unwrap();
+        }
+        let committed = std::fs::read_to_string(&path).unwrap_or_else(|_| "<missing>".to_owned());
+        assert_eq!(committed, fresh, "contract/route_manifest.json is stale or missing: UPDATE_ROUTE_MANIFEST=1 cargo test --all-targets route_manifest, then sync the app's copy");
     }
 
     #[test]

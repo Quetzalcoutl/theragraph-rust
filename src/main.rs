@@ -27,6 +27,7 @@ mod address;
 mod api;
 mod boards;
 mod config;
+mod contract;
 mod crypto;
 mod database;
 mod error;

@@ -254,7 +254,6 @@ pub(crate) fn vid_genre(slug: &GenreSlug) -> String {
 /// write time (defensively re-sanitizing an already-slug frontend value before
 /// it is embedded in a VID string).
 pub(crate) fn sanitize_genre_slug(raw: &str) -> Option<String> {
-    const MAX_SLUG_LEN: usize = 32;
     let mut slug = String::with_capacity(raw.len());
     let mut last_was_sep = false;
     for c in raw.trim().chars() {
@@ -275,7 +274,7 @@ pub(crate) fn sanitize_genre_slug(raw: &str) -> Option<String> {
     if slug.ends_with('-') {
         slug.pop();
     }
-    slug.truncate(MAX_SLUG_LEN);
+    slug.truncate(crate::contract::MAX_GENRE_SLUG_LEN);
     // Truncation could leave a trailing '-' if it landed mid-separator.
     while slug.ends_with('-') {
         slug.pop();
@@ -387,7 +386,7 @@ pub(crate) fn is_safe_id(id: &str) -> bool {
 #[inline]
 pub(crate) fn is_safe_time_context(s: &str) -> bool {
     !s.is_empty()
-        && s.len() <= 32
+        && s.len() <= crate::contract::TIME_CONTEXT_MAX_LEN
         && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
