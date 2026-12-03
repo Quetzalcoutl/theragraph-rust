@@ -35,6 +35,8 @@ pub const ROUTES: &[(&str, &str, RoutePolicy)] = &[
     allowed("GET", "/api/v1/preferences/{user_address}"),
     allowed("GET", "/api/v1/boards/topics"),
     allowed("POST", "/api/v1/companion-signal"),
+    allowed("GET", "/api/v1/genre-preferences/{user_address}"),
+    allowed("POST", "/api/v1/genre-preferences/{user_address}"),
     internal("POST", "/api/v1/crypto/dilithium/verify"),
     internal("POST", "/api/v1/crypto/eth/verify"),
     internal("GET", "/api/v1/users/suggestions/{viewer_address}/{creator_address}"),
@@ -42,7 +44,6 @@ pub const ROUTES: &[(&str, &str, RoutePolicy)] = &[
     internal("POST", "/api/v1/preferences/seed"),
     internal("POST", "/api/v1/users/{addr}/genesis_seed"),
     internal("POST", "/api/v1/preferences/tags"),
-    internal("POST", "/api/v1/genre-preferences/{user_address}"),
     internal("POST", "/admin/phase-shadow"),
     internal("POST", "/admin/rebuild-preferences/{user_address}"),
     internal("POST", "/admin/rebuild-preferences"),
@@ -186,6 +187,8 @@ mod tests {
             ("src/app/api/music/listen/route.ts", "POST", "/api/v1/interactions"),
             ("src/app/api/vid/watch/route.ts", "POST", "/api/v1/interactions"),
             ("src/app/api/health/route.ts", "GET", "/health"),
+            ("src/app/api/profile/favorite-genres/route.ts", "GET", "/api/v1/genre-preferences/0xabc"),
+            ("src/app/api/profile/favorite-genres/route.ts", "POST", "/api/v1/genre-preferences/0xabc"),
             ("src/hooks/useBoardTopics.ts (browser, via the proxy)", "GET", "/api/v1/boards/topics"),
         ];
         for (caller, m, p) in callers {
@@ -198,7 +201,6 @@ mod tests {
         let cases = [
             ("POST", "/api/v1/preferences/seed"),
             ("POST", "/api/v1/preferences/tags"),
-            ("POST", "/api/v1/genre-preferences/0xabc"),
             ("POST", "/api/v1/users/0xabc/genesis_seed"),
             ("POST", "/api/v1/crypto/dilithium/verify"),
             ("POST", "/api/v1/crypto/eth/verify"),

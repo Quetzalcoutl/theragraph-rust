@@ -14,7 +14,7 @@ use crate::recommendation::{
 };
 use super::{
     AppState, UserSuggestionsResponse, UserSuggestion, OnboardingSeedRequest,
-    TagPreferencesDeltaRequest, GenrePreferencesRequest, require_internal_key,
+    TagPreferencesDeltaRequest, GenrePreferencesRequest, GenrePreferencesResponse, require_internal_key,
     is_valid_eth_address, MAX_GENRE_SLUGS, MAX_GENRE_SLUG_LEN,
 };
 
@@ -358,6 +358,73 @@ pub(super) async fn write_genre_preferences(
     }
 
     Ok(StatusCode::CREATED)
+}
+
+/// Turn the graph's slug -> confidence map into the response: strongest first,
+/// ties by slug so the order is stable, capped at `MAX_GENRE_SLUGS`.
+pub(super) fn genre_slugs_response(prefs: std::collections::HashMap<Box<str>, f32>) -> GenrePreferencesResponse {
+    let mut pairs: Vec<(Box<str>, f32)> = prefs.into_iter().collect();
+    pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
+    GenrePreferencesResponse { genre_slugs: pairs.into_iter().take(MAX_GENRE_SLUGS).map(|(s, _)| s.into_string()).collect() }
+}
+
+/// GET /api/v1/genre-preferences/{user_address}
+///
+/// Reads back the favorite genres `write_genre_preferences` stored, so the app can
+/// restore them onto a new device. Auth: internal API key. Without a graph
+/// (or when it fails) the list is empty, as for the other graph reads.
+pub(super) async fn get_genre_preferences(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(user_address): Path<String>,
+) -> Result<Json<GenrePreferencesResponse>, StatusCode> {
+    require_internal_key(&headers, state.internal_api_key.as_deref())?;
+    if !is_valid_eth_address(&user_address) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let address = user_address.to_lowercase();
+    let prefs = match state.graph {
+        Some(ref graph) => graph.get_genre_preferences(&address).await,
+        None => Default::default(),
+    };
+    Ok(Json(genre_slugs_response(prefs)))
+}
+
+#[cfg(test)]
+mod genre_preferences_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn prefs(pairs: &[(&str, f32)]) -> HashMap<Box<str>, f32> {
+        pairs.iter().map(|(s, c)| (Box::<str>::from(*s), *c)).collect()
+    }
+
+    #[test]
+    fn strongest_first_then_slug() {
+        let r = genre_slugs_response(prefs(&[("b-house", 0.5), ("a-house", 0.5), ("trance", 0.9)]));
+        assert_eq!(r.genre_slugs, ["trance", "a-house", "b-house"]);
+    }
+
+    #[test]
+    fn empty_is_empty() {
+        assert!(genre_slugs_response(HashMap::new()).genre_slugs.is_empty());
+    }
+
+    #[test]
+    fn capped_at_thirty_keeping_the_strongest() {
+        let many: Vec<(String, f32)> = (0..45).map(|i| (format!("g{i:02}"), i as f32)).collect();
+        let m: HashMap<Box<str>, f32> = many.iter().map(|(s, c)| (Box::<str>::from(s.as_str()), *c)).collect();
+        let r = genre_slugs_response(m);
+        assert_eq!(r.genre_slugs.len(), 30);
+        assert_eq!(r.genre_slugs[0], "g44");
+        assert_eq!(r.genre_slugs[29], "g15");
+    }
+
+    #[test]
+    fn response_shape_is_genre_slugs() {
+        let r = genre_slugs_response(prefs(&[("x", 1.0)]));
+        assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"genre_slugs":["x"]}"#);
+    }
 }
 
 /// Phase shadow mode trigger — Elixir PhasePromoterWorker calls this when

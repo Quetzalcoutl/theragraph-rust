@@ -244,6 +244,13 @@ pub struct TagPreferencesDeltaRequest {
     pub tag_preferences: std::collections::HashMap<String, f32>,
 }
 
+/// Response body for `GET /api/v1/genre-preferences/{user_address}`: the person's
+/// declared favorite genre slugs, strongest first, at most `MAX_GENRE_SLUGS`.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct GenrePreferencesResponse {
+    pub genre_slugs: Vec<String>,
+}
+
 /// Request body for `POST /api/v1/genre-preferences/{user_address}`.
 ///
 /// Writes the user's explicitly declared favorite genres (up to
@@ -499,6 +506,7 @@ pub async fn start_server(
         .route("/api/v1/companion-signal", post(profile::record_companion_signal))
         // Declared genre preferences (up to 30 kebab-case slugs)
         .route("/api/v1/genre-preferences/{user_address}", post(profile::write_genre_preferences))
+        .route("/api/v1/genre-preferences/{user_address}", get(profile::get_genre_preferences))
         .route("/admin/phase-shadow", post(profile::start_phase_shadow))
         // Rebuild user_preferences by replaying user_interactions (recovery/backfill tool)
         .route("/admin/rebuild-preferences/{user_address}", post(profile::rebuild_preferences))
