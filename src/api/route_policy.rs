@@ -3,7 +3,8 @@
 //! The Next.js app forwards a request to this service with the internal key. That key is also what Elixir (the indexer) presents for its own calls, so the key alone cannot tell
 //! the two apart. The app now serves an allowlist; this table is the same list on this side, so a mistake in the door cannot reach a write, verify or admin route:
 //!
-//! * `Allowed`      the shapes the Next door forwards (and anything else may call them too).
+//! * `Allowed`      what the Next app calls: through the /api/recommendations door AND directly from server routes (lib/backends RUST_API / rustFetch). Node's fetch carries the
+//!                  `sec-fetch-mode` marker, so a route the app calls directly must be Allowed here.
 //! * `InternalOnly` everything the door never forwards: refused when the request carries a marker of having passed through a browser-facing proxy (see `looks_proxied`).
 //! * `Unknown`      not a route of this service: 404.
 //!
@@ -33,6 +34,7 @@ pub const ROUTES: &[(&str, &str, RoutePolicy)] = &[
     allowed("POST", "/api/v1/interactions/batch"),
     allowed("GET", "/api/v1/preferences/{user_address}"),
     allowed("GET", "/api/v1/boards/topics"),
+    allowed("POST", "/api/v1/companion-signal"),
     internal("POST", "/api/v1/crypto/dilithium/verify"),
     internal("POST", "/api/v1/crypto/eth/verify"),
     internal("GET", "/api/v1/users/suggestions/{viewer_address}/{creator_address}"),
@@ -40,7 +42,6 @@ pub const ROUTES: &[(&str, &str, RoutePolicy)] = &[
     internal("POST", "/api/v1/preferences/seed"),
     internal("POST", "/api/v1/users/{addr}/genesis_seed"),
     internal("POST", "/api/v1/preferences/tags"),
-    internal("POST", "/api/v1/companion-signal"),
     internal("POST", "/api/v1/genre-preferences/{user_address}"),
     internal("POST", "/admin/phase-shadow"),
     internal("POST", "/admin/rebuild-preferences/{user_address}"),
@@ -170,6 +171,28 @@ mod tests {
         }
     }
 
+    /// Calls the Next app makes to this service DIRECTLY (server-side fetch through lib/backends RUST_API / rustFetch), not through the /api/recommendations proxy. Node's fetch
+    /// carries `sec-fetch-mode`, so every one of these must be Allowed or the app silently loses the feature. Source: the app's `git grep RUST_API|rustFetch`.
+    #[test]
+    fn what_the_next_app_calls_directly_is_allowed() {
+        let callers = [
+            ("src/app/api/discover/route.ts", "GET", "/api/v1/enhanced-feed/0xabc"),
+            ("src/lib/feed/buildForYouRoute.ts", "GET", "/api/v1/feed/0xabc"),
+            ("src/lib/feed/buildForYouRoute.ts", "GET", "/api/v1/recommendations/0xabc"),
+            ("src/lib/feed/buildForYouRoute.ts", "GET", "/api/v1/trending"),
+            ("src/lib/hot-nft-fetchers.ts", "GET", "/api/v1/trending"),
+            ("src/app/api/vid/trending/route.ts", "GET", "/api/v1/trending"),
+            ("src/lib/companion/buildCompanionSignalRoute.ts", "POST", "/api/v1/companion-signal"),
+            ("src/app/api/music/listen/route.ts", "POST", "/api/v1/interactions"),
+            ("src/app/api/vid/watch/route.ts", "POST", "/api/v1/interactions"),
+            ("src/app/api/health/route.ts", "GET", "/health"),
+            ("src/hooks/useBoardTopics.ts (browser, via the proxy)", "GET", "/api/v1/boards/topics"),
+        ];
+        for (caller, m, p) in callers {
+            assert_eq!(route_policy(&m.parse().unwrap(), p), RoutePolicy::Allowed, "{caller} calls {m} {p}");
+        }
+    }
+
     #[test]
     fn writes_verifies_and_admin_jobs_are_internal_only() {
         let cases = [
@@ -177,7 +200,6 @@ mod tests {
             ("POST", "/api/v1/preferences/tags"),
             ("POST", "/api/v1/genre-preferences/0xabc"),
             ("POST", "/api/v1/users/0xabc/genesis_seed"),
-            ("POST", "/api/v1/companion-signal"),
             ("POST", "/api/v1/crypto/dilithium/verify"),
             ("POST", "/api/v1/crypto/eth/verify"),
             ("GET", "/api/v1/users/suggestions/0xa/0xb"),
