@@ -423,6 +423,7 @@ mod tests {
     fn migrated_files_have_no_raw_vid_calls() {
         let migrated = [
             ("graph_client/edges.rs", include_str!("edges.rs")),
+            ("graph_sync/media_ops.rs", include_str!("../../event_processor/graph_sync/media_ops.rs")),
         ];
         let forbidden = ["vid_user(", "vid_post(", "vid_genre(", "ensure_user_vertex_nql(", "ensure_post_vertex_nql(", "is_safe_"];
         for (name, src) in migrated {
