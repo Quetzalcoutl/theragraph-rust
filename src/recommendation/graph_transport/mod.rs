@@ -8,6 +8,7 @@
 //! without spawning real nebula-console processes.
 
 use anyhow::{Context, Result};
+use super::graph_client::Stmt;
 use std::process::Stdio;
 use std::sync::LazyLock;
 use std::sync::Arc;
@@ -62,7 +63,7 @@ impl NebulaConfig {
 /// while still satisfying `async_trait`'s `Send` requirement on the
 /// `GraphTraversal` impl block.
 pub trait GraphTransport: Send + Sync {
-    fn execute(&self, query: &str) -> impl std::future::Future<Output = Result<String>> + Send;
+    fn execute(&self, query: &Stmt) -> impl std::future::Future<Output = Result<String>> + Send;
 }
 
 // ── NebulaConsoleTransport ────────────────────────────────────────────────────
@@ -83,9 +84,9 @@ impl NebulaConsoleTransport {
 impl GraphTransport for NebulaConsoleTransport {
     // RS-11: RPITIT without lifetime parameters — shorter than the original
     // `fn execute<'a>(&'a self, query: &'a str) -> impl Future... + Send + 'a`.
-    fn execute(&self, query: &str) -> impl std::future::Future<Output = Result<String>> + Send {
+    fn execute(&self, query: &Stmt) -> impl std::future::Future<Output = Result<String>> + Send {
         let config = self.config.clone();
-        let query  = query.to_owned();
+        let query  = query.to_string();
         async move {
             // TAG-S28-05: unbounded acquire() can queue tasks indefinitely when all
             // 8 nebula-console slots are busy. 5s timeout converts queue-pile-up into
@@ -383,11 +384,11 @@ impl NebulaPoolTransport {
 }
 
 impl GraphTransport for NebulaPoolTransport {
-    fn execute(&self, query: &str) -> impl std::future::Future<Output = Result<String>> + Send {
+    fn execute(&self, query: &Stmt) -> impl std::future::Future<Output = Result<String>> + Send {
         let idle      = Arc::clone(&self.idle);
         let available = Arc::clone(&self.available);
         let config    = self.config.clone();
-        let query     = query.to_owned();
+        let query     = query.to_string();
         async move {
             // Wait for a free session. Many callers can await here simultaneously —
             // no mutex held during the wait. Tokio wakes the next waiter as soon as

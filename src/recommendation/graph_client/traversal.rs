@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use tracing::{debug, error, warn};
 
-use super::{nql_read, GraphClient, GraphTransport, FofBucket, normalize_address};
+use super::{nql_read, GraphClient, GraphTransport, FofBucket, Stmt, normalize_address};
 use crate::recommendation::graph_transport::parse_nebula_table;
 use crate::recommendation::schema_consts::{
     PostId, ValidAddr,
@@ -43,14 +43,14 @@ struct FofSimpleConfig {
 /// P3-04: one user-vertex INSERT outside the loop.
 /// P3-05: pre-allocated String with capacity estimate (130 + N×540 bytes).
 /// Min-max normalisation is applied per-user so relative ranking is preserved.
-fn build_recommended_to_body(user_address: &str, served: &[(Box<str>, f32)]) -> Option<String> {
+fn build_recommended_to_body(user_address: &str, served: &[(Box<str>, f32)]) -> Option<nql_read::Script> {
     // VID-CASE-001: normalise before validating (EIP-55 checksummed → accepted).
     let user = ValidAddr::normalizing(user_address)?;
     if served.is_empty() {
         return None;
     }
-    let mut buf = String::with_capacity(130 + served.len() * 540);
-    buf.push_str(&nql_read::recommended_to_user_vertex(&user));
+    let mut buf = nql_read::Script::with_capacity(130 + served.len() * 540);
+    buf.push(nql_read::recommended_to_user_vertex(&user));
 
     // Min-max normalize scores within this batch so the recommended_to edge
     // preserves relative ranking. Clamping to [0,1] would flatten the top ~20-30%
@@ -75,7 +75,7 @@ fn build_recommended_to_body(user_address: &str, served: &[(Box<str>, f32)]) -> 
         // F01: INSERT VERTEX IF NOT EXISTS — never overwrites real user/post data.
         // F02: Split into INSERT (new edges, served=false) + conditional UPDATE
         // (existing edges, score/time only, WHEN served==false).
-        buf.push_str(&nql_read::recommended_to_item(&user, &post, sc));
+        buf.push(nql_read::recommended_to_item(&user, &post, sc));
     }
 
     if has_valid { Some(buf) } else { None }
@@ -102,7 +102,7 @@ impl<T: GraphTransport> GraphClient<T> {
     pub(super) async fn fof_traverse(
         &self,
         user_address: &str,
-        query: &str,
+        query: &Stmt,
         bucket: FofBucket,
     ) -> Result<Vec<(String, f64)>> {
         if let Some(ref cache) = self.cache {
@@ -521,9 +521,7 @@ impl<T: GraphTransport> GraphClient<T> {
             Some(b) => b,
             None => return Ok(()),
         };
-        let mut query = String::with_capacity(32 + body.len());
-        let _ = write!(query, "USE {SPACE_THERAGRAPH};\n");
-        query.push_str(&body);
+        let query = body.into_stmt();
         // S30-15: propagate error so caller can log at the call site.
         self.execute_write(&query).await
             .map(|_| ())
@@ -550,18 +548,16 @@ impl<T: GraphTransport> GraphClient<T> {
         let total_nfts: usize = batch.iter().map(|(_, p)| p.len()).sum();
         // One USE header (32 bytes) + per-user estimates (130 user vertex + 540/NFT).
         let est_cap = 32 + batch.len() * 130 + total_nfts * 540;
-        let mut query = String::with_capacity(est_cap);
-        let _ = write!(query, "USE {SPACE_THERAGRAPH};\n");
-        let mut any_valid = false;
+        let mut script = nql_read::Script::with_capacity(est_cap);
         for (addr, pairs) in batch {
             if let Some(body) = build_recommended_to_body(addr, pairs) {
-                query.push_str(&body);
-                any_valid = true;
+                script.append(body);
             }
         }
-        if !any_valid {
+        if script.is_empty() {
             return Ok(());
         }
+        let query = script.into_stmt();
         self.execute_write(&query).await
             .map(|_| ())
             .map_err(|e| {
@@ -606,20 +602,18 @@ impl<T: GraphTransport> GraphClient<T> {
             warn!("mark_recommendations_served_batch: invalid address={user_address}");
             return;
         };
-        let mut query = format!("USE {SPACE_THERAGRAPH};\n");
-        query.reserve(nft_ids.len() * 250);
-        let mut has_valid = false;
+        let mut script = nql_read::Script::with_capacity(nft_ids.len() * 250);
         for nft_id in nft_ids {
             let Some(post) = PostId::parse(nft_id) else {
                 warn!("mark_recommendations_served_batch: unsafe nft_id={nft_id} — skipping");
                 continue;
             };
-            query.push_str(&nql_read::mark_served_line(&user, &post));
-            has_valid = true;
+            script.push(nql_read::mark_served_line(&user, &post));
         }
-        if !has_valid {
+        if script.is_empty() {
             return;
         }
+        let query = script.into_stmt();
         if let Err(e) = self.execute_write(&query).await {
             error!("Nebula mark_recommendations_served_batch failed ({} items): {e}", nft_ids.len());
         }

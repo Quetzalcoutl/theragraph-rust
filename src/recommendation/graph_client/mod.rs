@@ -117,16 +117,12 @@ pub trait GraphTraversal: Send + Sync {
     #[allow(dead_code)]
     async fn mark_recommendations_served_batch(&self, user_address: &str, nft_ids: &[String]);
 
-    /// Execute a raw nGQL write statement and return the response string.
-    ///
-    /// Exposed on the trait so maintenance operations like
-    /// `prune_stale_recommended_to` can work through `dyn GraphTraversal`
-    /// without requiring a concrete `GraphClient<T>` reference.
-    async fn raw_write(&self, query: &str) -> Result<String>;
-
     /// Execute a statement a builder (or `Stmt::from_dlq_row` / `Stmt::constant`) produced and
-    /// return the response text. Replaces `raw_write` (removed in the same stage): a `&Stmt`
-    /// cannot be made from a hand-built string.
+    /// return the response text.
+    ///
+    /// Exposed on the trait so maintenance operations like `prune_stale_recommended_to` can work
+    /// through `dyn GraphTraversal` without a concrete `GraphClient<T>`. It takes a `&Stmt`, which
+    /// cannot be made from a hand-built string (this replaced the string-taking `raw_write`).
     async fn write_stmt(&self, stmt: &Stmt) -> Result<String>;
 
     /// Returns `true` when the Nebula circuit breaker is open (Nebula unreachable).
@@ -299,7 +295,7 @@ impl GraphClient<NebulaPoolTransport> {
 // ── DynGraphTransport ─────────────────────────────────────────────────────────
 
 /// Adapter that implements `GraphTransport` by delegating to any
-/// `Arc<dyn GraphTraversal>` via `raw_write()`.
+/// `Arc<dyn GraphTraversal>` via `write_stmt()`.
 ///
 /// This makes a real seam: it lets `GraphSync<DynGraphTransport>` be built
 /// from any trait-object-typed graph client (Console OR Pool) without
@@ -309,10 +305,10 @@ impl GraphClient<NebulaPoolTransport> {
 pub struct DynGraphTransport(pub Arc<dyn GraphTraversal>);
 
 impl GraphTransport for DynGraphTransport {
-    fn execute(&self, query: &str) -> impl std::future::Future<Output = Result<String>> + Send {
+    fn execute(&self, query: &Stmt) -> impl std::future::Future<Output = Result<String>> + Send {
         let inner = Arc::clone(&self.0);
-        let query = query.to_string();
-        async move { inner.raw_write(&query).await }
+        let query = query.clone();
+        async move { inner.write_stmt(&query).await }
     }
 }
 
@@ -408,9 +404,9 @@ impl<T: GraphTransport> GraphClient<T> {
     /// Uses `write_cb` — independent from the read circuit breaker so read-path
     /// degradation does not block edge writes from reaching Nebula.
     #[instrument(skip(self, query), fields(query_len = query.len()))]
-    pub async fn execute_write(&self, query: &str) -> Result<String> {
+    pub async fn execute_write(&self, query: &Stmt) -> Result<String> {
         let transport = Arc::clone(&self.transport);
-        let query = query.to_string();
+        let query = query.clone();
         run_circuit_breaker(
             &self.write_cb,
             async move { transport.execute(&query).await },
@@ -430,7 +426,7 @@ impl<T: GraphTransport> GraphClient<T> {
     /// must not probe or close the circuit.
     #[allow(dead_code)] // used in circuit-breaker tests (#[cfg(test)])
     #[instrument(skip(self, query), fields(query_len = query.len()))]
-    pub async fn execute_query(&self, query: &str) -> Result<String> {
+    pub async fn execute_query(&self, query: &Stmt) -> Result<String> {
         // Cache-aside: check Redis before touching the transport or circuit breaker.
         if let Some(ref cache) = self.cache {
             if let Some(cached) = cache.get_nebula_query(query).await {
@@ -441,7 +437,7 @@ impl<T: GraphTransport> GraphClient<T> {
         }
 
         let transport = Arc::clone(&self.transport);
-        let query_owned = query.to_string();
+        let query_owned = query.clone();
         let result = run_circuit_breaker(
             &self.read_cb,
             async move { transport.execute(&query_owned).await },
@@ -464,9 +460,9 @@ impl<T: GraphTransport> GraphClient<T> {
     /// re-promote stale results for up to the nGQL TTL (~5 min). Bypassing
     /// tier-2 ensures a fresh Nebula query fires and the new result overwrites
     /// the per-user slot correctly.
-    pub(crate) async fn execute_query_uncached(&self, query: &str) -> Result<String> {
+    pub(crate) async fn execute_query_uncached(&self, query: &Stmt) -> Result<String> {
         let transport = Arc::clone(&self.transport);
-        let query_owned = query.to_string();
+        let query_owned = query.clone();
         run_circuit_breaker(
             &self.read_cb,
             async move { transport.execute(&query_owned).await },
@@ -484,7 +480,7 @@ impl<T: GraphTransport> GraphClient<T> {
         op: &'static str,
         src: &str,
         dst: &str,
-        query: &str,
+        query: &Stmt,
     ) {
         if let Err(e) = self.execute_write(query).await {
             error!("Nebula {op} failed (best-effort): {e}");
@@ -611,10 +607,6 @@ impl<T: GraphTransport + 'static> GraphTraversal for GraphClient<T> {
 
     async fn mark_recommendations_served_batch(&self, user_address: &str, nft_ids: &[String]) {
         GraphClient::mark_recommendations_served_batch(self, user_address, nft_ids).await;
-    }
-
-    async fn raw_write(&self, query: &str) -> Result<String> {
-        self.execute_write(query).await
     }
 
     async fn write_stmt(&self, stmt: &Stmt) -> Result<String> {

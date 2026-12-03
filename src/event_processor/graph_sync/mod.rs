@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use crate::recommendation::graph_client::{GraphClient, GraphTransport, NebulaConsoleTransport};
+use crate::recommendation::graph_client::{GraphClient, GraphTransport, NebulaConsoleTransport, Stmt};
 use thiserror::Error;
 use tracing::warn;
 
@@ -116,7 +116,7 @@ impl<T: GraphTransport> GraphSync<T> {
     ///
     /// All `inner_sync_*` methods end with `self.run_write(OP, &query)` rather
     /// than duplicating the `execute_write + map_err` block.
-    async fn run_write(&self, op_name: &'static str, query: &str) -> Result<(), GraphSyncError> {
+    async fn run_write(&self, op_name: &'static str, query: &Stmt) -> Result<(), GraphSyncError> {
         self.client
             .execute_write(query)
             .await

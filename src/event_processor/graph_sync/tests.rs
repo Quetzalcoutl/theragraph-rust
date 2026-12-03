@@ -46,7 +46,7 @@ use super::*;
     }
 
     impl GraphTransport for MockTransport {
-        fn execute(&self, _query: &str) -> impl std::future::Future<Output = AnyhowResult<String>> + Send {
+        fn execute(&self, _query: &Stmt) -> impl std::future::Future<Output = AnyhowResult<String>> + Send {
             self.call_count.fetch_add(1, Ordering::Relaxed);
             let response = self
                 .responses
@@ -240,7 +240,7 @@ use super::*;
     }
 
     impl GraphTransport for Capture {
-        fn execute(&self, query: &str) -> impl std::future::Future<Output = AnyhowResult<String>> + Send {
+        fn execute(&self, query: &Stmt) -> impl std::future::Future<Output = AnyhowResult<String>> + Send {
             self.0.lock().unwrap().push(query.to_string());
             async { Ok(String::new()) }
         }

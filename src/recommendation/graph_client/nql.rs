@@ -13,10 +13,12 @@
 //!
 //! Read queries live in the sibling `nql_read` module (same rule, typed inputs only).
 //!
-//! # Not migrated yet (stage 3)
-//! Statements still hand-built outside these modules: `recommendation/updater.rs`
-//! (src/dst/rank values read back from graph output), `api/profile.rs`, `main.rs`,
-//! `graph_dlq.rs`, and the `GraphTransport`-level `GraphTraversal::raw_write` escape hatch.
+//! # Stage 3: nothing executes a raw string
+//! Every builder returns a `Stmt` (see `stmt.rs`), and every executor takes a `&Stmt`:
+//! `GraphClient::execute_*`, `GraphTraversal::write_stmt`, `GraphTransport::execute`.
+//! The string-taking `raw_write` is gone. Outside this module and `nql_read`, a `Stmt` can
+//! only come from `Stmt::constant` (a literal) or `Stmt::from_dlq_row` (a validated replay).
+//! `migrated_files_have_no_raw_vid_calls` enforces that for every file in the crate.
 
 use super::nql_read::StaleEdge;
 use super::stmt::Stmt;
@@ -73,8 +75,8 @@ impl Endpoint<'_> {
 }
 
 /// `USE {space};\n` + `body`. Every statement starts here.
-fn in_space(body: &str) -> String {
-    format!("USE {SPACE_THERAGRAPH};\n{body}")
+fn in_space(body: &str) -> Stmt {
+    Stmt::built(format!("USE {SPACE_THERAGRAPH};\n{body}"))
 }
 
 // ── UPSERT EDGE with accumulators ─────────────────────────────────────────────
@@ -115,7 +117,7 @@ impl Set<'_> {
 
 /// The shared shape of every accumulating edge write:
 /// `USE;\n{src ensure}\n{dst ensure}\nUPSERT EDGE ON {edge} "src" -> "dst"\nSET a,\n    b,...;`
-fn upsert_accumulate(edge: &'static str, src: Endpoint<'_>, dst: Endpoint<'_>, sets: &[Set<'_>]) -> String {
+fn upsert_accumulate(edge: &'static str, src: Endpoint<'_>, dst: Endpoint<'_>, sets: &[Set<'_>]) -> Stmt {
     let clauses: Vec<String> = sets.iter().map(Set::render).collect();
     in_space(&format!(
         "{}\n{}\nUPSERT EDGE ON {edge} \"{}\" -> \"{}\"\nSET {};",
@@ -128,7 +130,7 @@ fn upsert_accumulate(edge: &'static str, src: Endpoint<'_>, dst: Endpoint<'_>, s
 }
 
 /// `view_event` (viewer -> post): dwell time accumulates.
-pub(crate) fn view_event(viewer: UserRef<'_>, post: PostRef<'_>, event: &EventId, duration_secs: u32) -> String {
+pub(crate) fn view_event(viewer: UserRef<'_>, post: PostRef<'_>, event: &EventId, duration_secs: u32) -> Stmt {
     upsert_accumulate(
         EDGE_VIEW_EVENT,
         Endpoint::User(viewer),
@@ -143,7 +145,7 @@ pub(crate) fn view_event(viewer: UserRef<'_>, post: PostRef<'_>, event: &EventId
 
 /// `music_listen` (listener -> post): duration accumulates, `pct_played` is a geometric mean.
 /// `pct` must already be clamped to 0..=1.
-pub(crate) fn music_listen(listener: UserRef<'_>, post: PostRef<'_>, event: &EventId, duration_secs: u32, pct: f32) -> String {
+pub(crate) fn music_listen(listener: UserRef<'_>, post: PostRef<'_>, event: &EventId, duration_secs: u32, pct: f32) -> Stmt {
     upsert_accumulate(
         EDGE_MUSIC_LISTEN,
         Endpoint::User(listener),
@@ -160,7 +162,7 @@ pub(crate) fn music_listen(listener: UserRef<'_>, post: PostRef<'_>, event: &Eve
 
 /// `vid_watch` (viewer -> post): like `music_listen` plus a rewatch counter.
 /// `pct` must already be clamped to 0..=1.
-pub(crate) fn vid_watch(viewer: UserRef<'_>, post: PostRef<'_>, event: &EventId, duration_secs: u32, pct: f32) -> String {
+pub(crate) fn vid_watch(viewer: UserRef<'_>, post: PostRef<'_>, event: &EventId, duration_secs: u32, pct: f32) -> Stmt {
     upsert_accumulate(
         EDGE_VID_WATCH,
         Endpoint::User(viewer),
@@ -178,7 +180,7 @@ pub(crate) fn vid_watch(viewer: UserRef<'_>, post: PostRef<'_>, event: &EventId,
 
 /// `creator_affinity` (viewer -> creator): view count and dwell accumulate; the
 /// affinity score saturates at 10.0 (exponential decay toward the ceiling).
-pub(crate) fn creator_affinity(viewer: UserRef<'_>, creator: UserRef<'_>, duration_secs: u32) -> String {
+pub(crate) fn creator_affinity(viewer: UserRef<'_>, creator: UserRef<'_>, duration_secs: u32) -> Stmt {
     upsert_accumulate(
         EDGE_CREATOR_AFFINITY,
         Endpoint::User(viewer),
@@ -218,7 +220,7 @@ fn insert_edge(
     dst: Endpoint<'_>,
     rank: Option<i64>,
     values: &str,
-) -> String {
+) -> Stmt {
     in_space(&format!(
         "{}\n{}\n{}",
         src.ensure(),
@@ -228,7 +230,7 @@ fn insert_edge(
 }
 
 /// `follows` (follower -> followee), insert-if-absent.
-pub(crate) fn follows(follower: UserRef<'_>, followee: UserRef<'_>, event: &EventId) -> String {
+pub(crate) fn follows(follower: UserRef<'_>, followee: UserRef<'_>, event: &EventId) -> Stmt {
     insert_edge(
         EDGE_FOLLOWS, FOLLOWS_EDGE_PROPS, true,
         Endpoint::User(follower), Endpoint::User(followee), None,
@@ -237,7 +239,7 @@ pub(crate) fn follows(follower: UserRef<'_>, followee: UserRef<'_>, event: &Even
 }
 
 /// `likes` (user -> post) with the caller-supplied reaction and weight.
-pub(crate) fn likes(user: UserRef<'_>, post: PostRef<'_>, event: &EventId, reaction: &ReactionType, weight: f64) -> String {
+pub(crate) fn likes(user: UserRef<'_>, post: PostRef<'_>, event: &EventId, reaction: &ReactionType, weight: f64) -> Stmt {
     insert_edge(
         EDGE_LIKES, LIKES_EDGE_PROPS, true,
         Endpoint::User(user), Endpoint::Post(post), None,
@@ -252,7 +254,7 @@ pub(crate) fn comments_on(
     event: &EventId,
     preview: &CommentPreview,
     if_not_exists: bool,
-) -> String {
+) -> Stmt {
     insert_edge(
         EDGE_COMMENTS_ON, COMMENT_EDGE_PROPS, if_not_exists,
         Endpoint::User(commenter), Endpoint::Post(post), Some(comment_rank(event.as_str())),
@@ -261,7 +263,7 @@ pub(crate) fn comments_on(
 }
 
 /// `purchases` (buyer -> post), weight 2.0.
-pub(crate) fn purchases(buyer: UserRef<'_>, post: PostRef<'_>, event: &EventId) -> String {
+pub(crate) fn purchases(buyer: UserRef<'_>, post: PostRef<'_>, event: &EventId) -> Stmt {
     insert_edge(
         EDGE_PURCHASES, PURCHASES_EDGE_PROPS, false,
         Endpoint::User(buyer), Endpoint::Post(post), None,
@@ -270,7 +272,7 @@ pub(crate) fn purchases(buyer: UserRef<'_>, post: PostRef<'_>, event: &EventId) 
 }
 
 /// `bookmarked` (user -> post), insert-if-absent.
-pub(crate) fn bookmarked(user: UserRef<'_>, post: PostRef<'_>, event: &EventId) -> String {
+pub(crate) fn bookmarked(user: UserRef<'_>, post: PostRef<'_>, event: &EventId) -> Stmt {
     insert_edge(
         EDGE_BOOKMARKED, BOOKMARK_EDGE_PROPS, true,
         Endpoint::User(user), Endpoint::Post(post), None,
@@ -280,7 +282,7 @@ pub(crate) fn bookmarked(user: UserRef<'_>, post: PostRef<'_>, event: &EventId) 
 
 /// `shared` (user -> post), weight 1.5, insert-if-absent so reconciler replays keep `shared_at`.
 #[allow(dead_code)] // used by event_processor::graph_sync, which only the bin crate compiles
-pub(crate) fn shared(user: UserRef<'_>, post: PostRef<'_>, event: &EventId) -> String {
+pub(crate) fn shared(user: UserRef<'_>, post: PostRef<'_>, event: &EventId) -> Stmt {
     insert_edge(
         EDGE_SHARED, SHARED_EDGE_PROPS, true,
         Endpoint::User(user), Endpoint::Post(post), None,
@@ -292,7 +294,7 @@ pub(crate) fn shared(user: UserRef<'_>, post: PostRef<'_>, event: &EventId) -> S
 /// `purchases` edge (both insert-if-absent, weight `weight`), and `copies_minted + 1`
 /// on the original post vertex.
 #[allow(dead_code)] // used by event_processor::graph_sync, which only the bin crate compiles
-pub(crate) fn purchase_batch(buyer: UserRef<'_>, post: PostRef<'_>, event: &EventId, weight: f64) -> String {
+pub(crate) fn purchase_batch(buyer: UserRef<'_>, post: PostRef<'_>, event: &EventId, weight: f64) -> Stmt {
     let (usr, pst) = (Endpoint::User(buyer), Endpoint::Post(post));
     let purchase = ReactionType::purchase();
     let likes_stmt = insert_edge_stmt(
@@ -315,7 +317,7 @@ pub(crate) fn purchase_batch(buyer: UserRef<'_>, post: PostRef<'_>, event: &Even
 
 /// Ensure the post vertex, then set its listing `price` (and `max_copies` when given).
 #[allow(dead_code)] // used by event_processor::graph_sync, which only the bin crate compiles
-pub(crate) fn post_listing(post: &PostId, price: f64, max_copies: Option<i64>) -> String {
+pub(crate) fn post_listing(post: &PostId, price: f64, max_copies: Option<i64>) -> Stmt {
     let pst = Endpoint::Post((post, false));
     let max = max_copies.map(|m| format!(", {PROP_MAX_COPIES} = {m}")).unwrap_or_default();
     in_space(&format!(
@@ -327,23 +329,23 @@ pub(crate) fn post_listing(post: &PostId, price: f64, max_copies: Option<i64>) -
 
 // ── DELETE EDGE ───────────────────────────────────────────────────────────────
 
-fn delete_edge(edge: &'static str, src_vid: &str, dst_vid: &str) -> String {
+fn delete_edge(edge: &'static str, src_vid: &str, dst_vid: &str) -> Stmt {
     in_space(&format!("DELETE EDGE {edge} \"{src_vid}\" -> \"{dst_vid}\";"))
 }
 
 /// Remove the `follows` edge.
-pub(crate) fn delete_follows(follower: &ValidAddr, followee: &ValidAddr) -> String {
+pub(crate) fn delete_follows(follower: &ValidAddr, followee: &ValidAddr) -> Stmt {
     delete_edge(EDGE_FOLLOWS, &follower.vid(), &followee.vid())
 }
 
 /// Remove the `likes` edge.
 #[allow(dead_code)] // used by event_processor::graph_sync, which only the bin crate compiles
-pub(crate) fn delete_likes(user: &ValidAddr, post: &PostId) -> String {
+pub(crate) fn delete_likes(user: &ValidAddr, post: &PostId) -> Stmt {
     delete_edge(EDGE_LIKES, &user.vid(), &post.vid())
 }
 
 /// Remove the `bookmarked` edge.
-pub(crate) fn delete_bookmarked(user: &ValidAddr, post: &PostId) -> String {
+pub(crate) fn delete_bookmarked(user: &ValidAddr, post: &PostId) -> Stmt {
     delete_edge(EDGE_BOOKMARKED, &user.vid(), &post.vid())
 }
 
@@ -351,7 +353,7 @@ pub(crate) fn delete_bookmarked(user: &ValidAddr, post: &PostId) -> String {
 
 /// Companion-signal `style_preference` upsert (EMA confidence, source "companion").
 /// `conf` must already be clamped to 0..=1.
-pub(crate) fn companion_style_preference(user: UserRef<'_>, tag: &StyleTag, conf: f32, ctx: &TimeContext) -> String {
+pub(crate) fn companion_style_preference(user: UserRef<'_>, tag: &StyleTag, conf: f32, ctx: &TimeContext) -> Stmt {
     let usr = Endpoint::User(user);
     in_space(&format!(
         "{upsert}UPSERT EDGE ON {e_style} \"{usr_vid}\" -> \"{tag_vid}\" \
@@ -374,7 +376,7 @@ pub(crate) fn companion_style_preference(user: UserRef<'_>, tag: &StyleTag, conf
 
 /// Companion-signal `genre_preference` upsert on the legacy numeric `genre:{id}` VID.
 /// `conf` must already be clamped to 0..=1.
-pub(crate) fn companion_genre_preference(user: UserRef<'_>, genre_id: i32, conf: f32) -> String {
+pub(crate) fn companion_genre_preference(user: UserRef<'_>, genre_id: i32, conf: f32) -> Stmt {
     let usr = Endpoint::User(user);
     in_space(&format!(
         "{upsert}UPSERT EDGE ON {e_genre} \"{usr_vid}\" -> \"genre:{genre_id}\" \
@@ -392,7 +394,7 @@ pub(crate) fn companion_genre_preference(user: UserRef<'_>, genre_id: i32, conf:
 }
 
 /// User-declared `genre_preference` upsert on the slug VID (source "declared", confidence 1.0).
-pub(crate) fn declared_genre_preference(user: UserRef<'_>, slug: &GenreSlug) -> String {
+pub(crate) fn declared_genre_preference(user: UserRef<'_>, slug: &GenreSlug) -> Stmt {
     let usr = Endpoint::User(user);
     in_space(&format!(
         "{upsert}UPSERT EDGE ON {e_genre} \"{usr_vid}\" -> \"{genre_vid}\" \
@@ -411,7 +413,7 @@ pub(crate) fn declared_genre_preference(user: UserRef<'_>, slug: &GenreSlug) -> 
 }
 
 /// One `DELETE EDGE` for the named declared genres of a user, or None when `slugs` is empty.
-pub(crate) fn delete_declared_genres(user: &ValidAddr, slugs: &[GenreSlug]) -> Option<String> {
+pub(crate) fn delete_declared_genres(user: &ValidAddr, slugs: &[GenreSlug]) -> Option<Stmt> {
     if slugs.is_empty() {
         return None;
     }
@@ -424,6 +426,7 @@ pub(crate) fn delete_declared_genres(user: &ValidAddr, slugs: &[GenreSlug]) -> O
 
 /// `USE {space}; INSERT VERTEX IF NOT EXISTS user(...)`: the single-statement ensure the
 /// onboarding seed runs (note the space after `USE {space};`, unlike `in_space`).
+#[allow(dead_code)] // used by the bin crate only (api/profile.rs, main.rs)
 pub(crate) fn ensure_user_vertex(user: &ValidAddr) -> Stmt {
     Stmt::built(format!("USE {SPACE_THERAGRAPH}; {}", ensure_user_vertex_nql(&user.vid(), user.as_str())))
 }
@@ -519,6 +522,11 @@ mod tests {
             ("graph_sync/social_ops.rs", include_str!("../../event_processor/graph_sync/social_ops.rs")),
             ("graph_sync/engagement_ops.rs", include_str!("../../event_processor/graph_sync/engagement_ops.rs")),
             ("graph_sync/content_ops.rs", include_str!("../../event_processor/graph_sync/content_ops.rs")),
+            // stage 3: the last hand-built sites
+            ("recommendation/updater.rs", include_str!("../updater.rs")),
+            ("recommendation/graph_dlq.rs", include_str!("../graph_dlq.rs")),
+            ("api/profile.rs", include_str!("../../api/profile.rs")),
+            ("main.rs", include_str!("../../main.rs")),
         ];
         let forbidden = ["vid_user(", "vid_post(", "vid_genre(", "ensure_user_vertex_nql(", "ensure_post_vertex_nql(", "is_safe_"];
         for (name, src) in migrated {
@@ -529,6 +537,59 @@ mod tests {
                 }
                 for f in forbidden {
                     assert!(!code.contains(f), "{name}:{} uses `{f}` directly: {line}", n + 1);
+                }
+            }
+        }
+    }
+
+    /// Stage 3: nothing can execute a raw string. The executors take `&Stmt` (the compiler checks
+    /// that); this walks every source file to keep the ways of MAKING a `Stmt` inside their lane.
+    #[test]
+    fn a_stmt_can_only_be_made_where_it_is_meant_to_be() {
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        rust_files(&root.join("src"), &mut files);
+        rust_files(&root.join("tests"), &mut files);
+        assert!(files.len() > 50, "walked {} files: wrong root?", files.len());
+
+        // (needle, files allowed to contain it, by path suffix)
+        let rules: [(&str, &[&str]); 5] = [
+            // the string-taking escape hatch is gone for good
+            ("raw_write", &["graph_client/nql.rs"]),
+            // only the builders construct a Stmt from built text
+            ("Stmt::built(", &["graph_client/nql.rs", "graph_client/nql_read.rs", "graph_client/stmt.rs"]),
+            // only the DLQ replay re-admits stored text
+            ("Stmt::from_dlq_row(", &["graph_client/stmt.rs", "recommendation/graph_dlq.rs", "graph_client/nql.rs"]),
+            // literals: tests and the stmt module only, never production code
+            ("Stmt::constant(", &[
+                "graph_client/stmt.rs", "graph_client/nql.rs", "graph_client/tests.rs",
+                "graph_transport/tests.rs", "tests/pipeline_integration.rs", "tests/nebula_integration.rs",
+            ]),
+            // a statement tuple-constructed by hand
+            ("Stmt(format!", &["graph_client/nql.rs"]),
+        ];
+        for path in files {
+            let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            let src = std::fs::read_to_string(&path).unwrap();
+            for (n, line) in src.lines().enumerate() {
+                let code = line.trim_start();
+                if code.starts_with("//") {
+                    continue;
+                }
+                for (needle, allowed) in rules {
+                    if code.contains(needle) && !allowed.iter().any(|a| rel.ends_with(a)) {
+                        panic!("{rel}:{} uses `{needle}` outside its lane: {line}", n + 1);
+                    }
                 }
             }
         }

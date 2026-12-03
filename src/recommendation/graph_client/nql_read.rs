@@ -14,9 +14,9 @@ use crate::recommendation::schema_consts::{
 };
 
 /// Friends-of-friends via `follows`, then their `likes` (purchase likes excluded).
-pub(crate) fn fof_follow_like(user: &ValidAddr) -> String {
+pub(crate) fn fof_follow_like(user: &ValidAddr) -> Stmt {
     let addr_vid = user.vid();
-    format!(
+    Stmt::built(format!(
             r#"USE {space};
 GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
   YIELD dst(edge) AS f_vid
@@ -50,13 +50,13 @@ GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
             p_weight = PROP_WEIGHT,
             p_liked_at = PROP_LIKED_AT,
             p_rt = PROP_REACTION_TYPE,
-        )
+        ))
 }
 
 /// Friends-of-friends via `follows`, then the `view_event` edges they dwelt on.
-pub(crate) fn fof_view_event(user: &ValidAddr) -> String {
+pub(crate) fn fof_view_event(user: &ValidAddr) -> Stmt {
     let addr_vid = user.vid();
-    format!(
+    Stmt::built(format!(
             r#"USE {space};
 GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
   YIELD dst(edge) AS f_vid
@@ -86,13 +86,13 @@ GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
             p_dur = PROP_DURATION_SECONDS,
             p_event_time = PROP_EVENT_TIME,
             p_weight = PROP_WEIGHT,
-        )
+        ))
 }
 
 /// Pass 1 of the viewer suggestions: the VIDs `viewer` already follows.
-pub(crate) fn follows_of(viewer: &ValidAddr) -> String {
+pub(crate) fn follows_of(viewer: &ValidAddr) -> Stmt {
     let viewer_vid = viewer.vid();
-    format!(
+    Stmt::built(format!(
             r#"USE {space};
 GO 1 STEPS FROM "{viewer_vid}" OVER {e_follows}
   YIELD dst(edge) AS fid
@@ -100,13 +100,13 @@ GO 1 STEPS FROM "{viewer_vid}" OVER {e_follows}
             space = SPACE_THERAGRAPH,
             viewer_vid = viewer_vid,
             e_follows = EDGE_FOLLOWS,
-        )
+        ))
 }
 
 /// Pass 2 of the viewer suggestions: who the creator's audience follows.
-pub(crate) fn creator_audience_follows(creator: &ValidAddr, safe_limit: usize) -> String {
+pub(crate) fn creator_audience_follows(creator: &ValidAddr, safe_limit: usize) -> Stmt {
     let creator_vid = creator.vid();
-    format!(
+    Stmt::built(format!(
             r#"USE {space};
 GO 1 STEPS FROM "{creator_vid}" OVER {e_creator_affinity} REVERSELY
   YIELD src(edge) AS viewer_vid
@@ -123,7 +123,7 @@ GO 1 STEPS FROM "{creator_vid}" OVER {e_creator_affinity} REVERSELY
             e_creator_affinity = EDGE_CREATOR_AFFINITY,
             e_follows = EDGE_FOLLOWS,
             over_limit = safe_limit * 4,
-        )
+        ))
 }
 
 /// Parameterised FoF over one signal edge (comment/purchase/share/bookmark/vid_watch).
@@ -135,9 +135,9 @@ pub(crate) fn fof_simple(
     half_life: f64,
     extra_agg: &str,
     score_expr: &str,
-) -> String {
+) -> Stmt {
     let addr_vid = user.vid();
-    format!(
+    Stmt::built(format!(
             r#"USE {space};
 GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
   YIELD dst(edge) AS f_vid
@@ -162,13 +162,13 @@ GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
             ts_prop   = ts_prop,
             ts_alias  = ts_alias,
             hl        = half_life,
-        )
+        ))
 }
 
 /// `style_preference` edges of a user, strongest first.
-pub(crate) fn style_preferences(user: &ValidAddr) -> String {
+pub(crate) fn style_preferences(user: &ValidAddr) -> Stmt {
     let addr_vid = user.vid();
-    format!(
+    Stmt::built(format!(
             r#"USE {space};
 GO FROM "{addr_vid}" OVER {e_style}
   YIELD dst(edge) AS tag_vid, {e_style}.{p_conf} AS conf
@@ -178,13 +178,13 @@ GO FROM "{addr_vid}" OVER {e_style}
             addr_vid = addr_vid,
             e_style = EDGE_STYLE_PREFERENCE,
             p_conf = PROP_CONFIDENCE,
-        )
+        ))
 }
 
 /// `genre_preference` edges of a user, strongest first.
-pub(crate) fn genre_preferences(user: &ValidAddr) -> String {
+pub(crate) fn genre_preferences(user: &ValidAddr) -> Stmt {
     let addr_vid = user.vid();
-    format!(
+    Stmt::built(format!(
             r#"USE {space};
 GO FROM "{addr_vid}" OVER {e_genre}
   YIELD dst(edge) AS genre_vid, {e_genre}.{p_conf} AS conf
@@ -194,14 +194,14 @@ GO FROM "{addr_vid}" OVER {e_genre}
             addr_vid = addr_vid,
             e_genre = EDGE_GENRE_PREFERENCE,
             p_conf = PROP_CONFIDENCE,
-        )
+        ))
 }
 
 /// Flip `served = true` on one `recommended_to` edge (no-op when the edge does not exist).
-pub(crate) fn mark_served(user: &ValidAddr, post: &PostId) -> String {
+pub(crate) fn mark_served(user: &ValidAddr, post: &PostId) -> Stmt {
     let addr_vid = user.vid();
     let nft_vid = post.vid();
-    format!(
+    Stmt::built(format!(
             r#"USE {space};
 UPDATE EDGE ON {e_rec_to} "{addr_vid}" -> "{nft_vid}"@0
 SET {p_served} = true,
@@ -214,25 +214,25 @@ YIELD {e_rec_to}.{p_served} AS served;"#,
             nft_vid = nft_vid,
             p_served = PROP_SERVED,
             p_computed_at = PROP_COMPUTED_AT,
-        )
+        ))
 }
 
 /// The slugs a user DECLARED (`source == "declared"`), strongest first. Companion-inferred edges are excluded.
-pub(crate) fn declared_genre_slugs(user: &ValidAddr) -> String {
+pub(crate) fn declared_genre_slugs(user: &ValidAddr) -> Stmt {
     let usr_vid = user.vid();
-    format!(
+    Stmt::built(format!(
         "USE {space};\nGO FROM \"{usr_vid}\" OVER {e} WHERE {e}.{src} == \"declared\" \
          YIELD dst(edge) AS genre_vid, {e}.{conf} AS conf\n| ORDER BY conf DESC\n  LIMIT 50;",
         space = SPACE_THERAGRAPH,
         e = EDGE_GENRE_PREFERENCE,
         src = PROP_SIGNAL_SOURCE,
         conf = PROP_CONFIDENCE,
-    )
+    ))
 }
 
 /// One `UPDATE EDGE` line (with trailing newline) for the batched mark-served statement.
-pub(crate) fn mark_served_line(user: &ValidAddr, post: &PostId) -> String {
-    format!(
+pub(crate) fn mark_served_line(user: &ValidAddr, post: &PostId) -> Fragment {
+    Fragment(format!(
         "UPDATE EDGE ON {e_rec_to} \"{addr_vid}\" -> \"{nft_vid}\"@0 \
          SET {p_served} = true, {p_computed_at} = now() \
          WHEN {e_rec_to}.{p_served} == false \
@@ -242,23 +242,23 @@ pub(crate) fn mark_served_line(user: &ValidAddr, post: &PostId) -> String {
         nft_vid = post.vid(),
         p_served = PROP_SERVED,
         p_computed_at = PROP_COMPUTED_AT,
-    )
+    ))
 }
 
 /// The `INSERT VERTEX IF NOT EXISTS user` line (trailing newline) that opens a user's `recommended_to` body.
-pub(crate) fn recommended_to_user_vertex(user: &ValidAddr) -> String {
-    format!(
+pub(crate) fn recommended_to_user_vertex(user: &ValidAddr) -> Fragment {
+    Fragment(format!(
         "INSERT VERTEX IF NOT EXISTS user(id, username, followers_count, following_count, total_likes_given, total_posts) VALUES \"{user_vid}\":(\"{addr}\", \"\", 0, 0, 0, 0);\n",
         user_vid = user.vid(),
         addr = user.as_str(),
-    )
+    ))
 }
 
 /// The post-vertex ensure, `recommended_to` INSERT and conditional UPDATE for one served item
 /// (3 lines, trailing newline). `sc` is the min-max normalised score.
-pub(crate) fn recommended_to_item(user: &ValidAddr, post: &PostId, sc: f32) -> String {
+pub(crate) fn recommended_to_item(user: &ValidAddr, post: &PostId, sc: f32) -> Fragment {
     let (user_vid, nft_vid) = (user.vid(), post.vid());
-    format!(
+    Fragment(format!(
         "INSERT VERTEX IF NOT EXISTS post(id, content, author_id, views, likes, hashtags, content_type) VALUES \"{nft_vid}\":(\"{nft}\", \"\", \"\", 0, 0, \"\", \"\");\n\
          INSERT EDGE IF NOT EXISTS {e_rec_to}({p_score}, {p_served}, {p_computed_at}) VALUES \"{user_vid}\" -> \"{nft_vid}\"@0:({sc}, false, now());\n\
          UPDATE EDGE ON {e_rec_to} \"{user_vid}\" -> \"{nft_vid}\"@0 SET {p_score} = {sc}, {p_computed_at} = now() WHEN {e_rec_to}.{p_served} == false YIELD {e_rec_to}.{p_served} AS served;\n",
@@ -267,7 +267,7 @@ pub(crate) fn recommended_to_item(user: &ValidAddr, post: &PostId, sc: f32) -> S
         p_score = PROP_SCORE,
         p_served = PROP_SERVED,
         p_computed_at = PROP_COMPUTED_AT,
-    )
+    ))
 }
 
 // ── Stage 3: maintenance reads, as `Stmt` ─────────────────────────────────────
@@ -306,8 +306,41 @@ pub(crate) fn stale_edges_lookup(which: StaleEdge, cutoff: u64) -> Stmt {
 }
 
 /// The startup schema gate: `FETCH PROP` of the `schema_meta` vertex's `version`. No inputs.
+#[allow(dead_code)] // used by the bin crate only (api/profile.rs, main.rs)
 pub(crate) fn schema_meta_version() -> Stmt {
     Stmt::built(format!(
         "USE {SPACE_THERAGRAPH}; FETCH PROP ON schema_meta \"schema_meta\" YIELD properties(vertex).version AS version;"
     ))
+}
+
+// ── Multi-statement scripts built from fragments ──────────────────────────────
+
+/// One or more complete `;\n`-terminated statements, made only by the fragment builders
+/// above. It is not executable on its own: a `Script` adds the `USE` preamble and becomes a `Stmt`.
+pub(crate) struct Fragment(String);
+
+/// Fragments accumulated under one shared `USE {space};\n` preamble.
+pub(crate) struct Script(String);
+
+impl Script {
+    pub(crate) fn with_capacity(bytes: usize) -> Self {
+        Self(String::with_capacity(bytes))
+    }
+
+    pub(crate) fn push(&mut self, f: Fragment) {
+        self.0.push_str(&f.0);
+    }
+
+    /// Append another script's fragments (the preamble is added once, in `into_stmt`).
+    pub(crate) fn append(&mut self, other: Script) {
+        self.0.push_str(&other.0);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn into_stmt(self) -> Stmt {
+        Stmt::built(format!("USE {SPACE_THERAGRAPH};\n{}", self.0))
+    }
 }

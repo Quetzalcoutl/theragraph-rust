@@ -218,7 +218,7 @@ async fn mark_recommendations_served_batch_includes_yield_clause() {
 async fn circuit_opens_after_threshold_failures() {
     let gc = GraphClient::with_transport(FailingTransport::always_fail());
     for _ in 0..CIRCUIT_OPEN_THRESHOLD {
-        let _ = gc.execute_query("USE theragraph;").await;
+        let _ = gc.execute_query(&Stmt::constant("USE theragraph;")).await;
     }
     assert!(
         gc.read_cb.circuit_open.load(Ordering::Relaxed),
@@ -233,7 +233,7 @@ async fn circuit_stays_closed_below_threshold() {
         CIRCUIT_OPEN_THRESHOLD - 1,
     ));
     for _ in 0..(CIRCUIT_OPEN_THRESHOLD - 1) {
-        let _ = gc.execute_query("USE theragraph;").await;
+        let _ = gc.execute_query(&Stmt::constant("USE theragraph;")).await;
     }
     assert!(
         !gc.read_cb.circuit_open.load(Ordering::Relaxed),
@@ -249,10 +249,10 @@ async fn success_resets_consecutive_failures() {
         CIRCUIT_OPEN_THRESHOLD - 1,
     ));
     for _ in 0..(CIRCUIT_OPEN_THRESHOLD - 1) {
-        let _ = gc.execute_query("USE theragraph;").await;
+        let _ = gc.execute_query(&Stmt::constant("USE theragraph;")).await;
     }
     // should succeed now
-    let result = gc.execute_query("USE theragraph;").await;
+    let result = gc.execute_query(&Stmt::constant("USE theragraph;")).await;
     assert!(result.is_ok(), "expected success after recovery");
     assert_eq!(
         gc.read_cb.consecutive_failures.load(Ordering::Relaxed),
@@ -269,7 +269,7 @@ async fn open_circuit_returns_err_without_transport_call() {
 
     // Force circuit open
     for _ in 0..CIRCUIT_OPEN_THRESHOLD {
-        let _ = gc.execute_query("USE theragraph;").await;
+        let _ = gc.execute_query(&Stmt::constant("USE theragraph;")).await;
     }
     assert!(gc.read_cb.circuit_open.load(Ordering::Relaxed));
 
@@ -281,7 +281,7 @@ async fn open_circuit_returns_err_without_transport_call() {
     gc.read_cb.last_opened_at.store(now, Ordering::Relaxed);
 
     let call_count_before = gc.read_cb.consecutive_failures.load(Ordering::Relaxed);
-    let result = gc.execute_query("USE theragraph;").await;
+    let result = gc.execute_query(&Stmt::constant("USE theragraph;")).await;
     // Should bail early with circuit-open error, not increment failure counter
     assert!(result.is_err());
     // consecutive_failures should NOT change — transport was not called
@@ -389,7 +389,7 @@ mod declared_genres {
         }
     }
     impl crate::recommendation::graph_transport::GraphTransport for FakeGenreGraph {
-        fn execute(&self, q: &str) -> impl std::future::Future<Output = anyhow::Result<String>> + Send {
+        fn execute(&self, q: &Stmt) -> impl std::future::Future<Output = anyhow::Result<String>> + Send {
             let mut edges = self.edges.lock().unwrap();
             let out = if q.contains("UPSERT EDGE ON") {
                 let source = if q.contains("= \"declared\"") { "declared" } else { "companion" };

@@ -16,6 +16,6 @@ use super::*;
         let pool = NebulaPoolTransport::from_env()
             .await
             .expect("pool should connect to live Nebula");
-        let output = pool.execute("SHOW HOSTS;").await.expect("query should succeed");
+        let output = pool.execute(&Stmt::constant("SHOW HOSTS;")).await.expect("query should succeed");
         assert!(output.contains("ONLINE"), "expected SHOW HOSTS output, got: {output}");
     }

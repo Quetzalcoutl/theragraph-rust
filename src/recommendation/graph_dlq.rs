@@ -25,6 +25,8 @@
 //! ```
 
 use sqlx::PgPool;
+
+use super::graph_client::Stmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 use tracing::{error, warn};
@@ -203,27 +205,41 @@ pub async fn replay_pending(
 
     for row in rows {
         let op = &row.operation_type;
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            graph.raw_write(&row.query_preview),
-        )
-        .await;
-
-        let success = match result {
-            Ok(Ok(_)) => true,
-            Ok(Err(ref e)) => {
+        // The stored text is only replayed if it still has the shape our builders emit
+        // (see `Stmt::from_dlq_row`); a truncated or foreign statement is never sent. A refused
+        // row counts as a failed attempt, so it exhausts after 10 passes like any other.
+        let success = match Stmt::from_dlq_row(&row.query_preview) {
+            Err(why) => {
                 warn!(
-                    "NebulaDlq: replay failed id={} op={} attempt={}: {}",
-                    row.id, op, row.replay_count + 1, e
+                    "NebulaDlq: replay refused id={} op={} attempt={}: {}",
+                    row.id, op, row.replay_count + 1, why
                 );
+                metrics::counter!("nebula_dlq_replay_refused_total", "operation" => op.clone()).increment(1);
                 false
             }
-            Err(_) => {
-                warn!(
-                    "NebulaDlq: replay timed out id={} op={} attempt={}",
-                    row.id, op, row.replay_count + 1
-                );
-                false
+            Ok(stmt) => {
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    graph.write_stmt(&stmt),
+                )
+                .await;
+                match result {
+                    Ok(Ok(_)) => true,
+                    Ok(Err(ref e)) => {
+                        warn!(
+                            "NebulaDlq: replay failed id={} op={} attempt={}: {}",
+                            row.id, op, row.replay_count + 1, e
+                        );
+                        false
+                    }
+                    Err(_) => {
+                        warn!(
+                            "NebulaDlq: replay timed out id={} op={} attempt={}",
+                            row.id, op, row.replay_count + 1
+                        );
+                        false
+                    }
+                }
             }
         };
 

@@ -17,7 +17,7 @@ impl FailingTransport {
 }
 
 impl GraphTransport for FailingTransport {
-    fn execute(&self, _query: &str) -> impl std::future::Future<Output = Result<String>> + Send {
+    fn execute(&self, _query: &Stmt) -> impl std::future::Future<Output = Result<String>> + Send {
         let calls = self.fail_count.fetch_add(1, Ordering::Relaxed);
         let fail_limit = self.fail_limit;
         async move {
@@ -32,7 +32,7 @@ impl GraphTransport for FailingTransport {
 /// No-op transport that always succeeds — use to test cache layer in isolation.
 pub struct NopTransport;
 impl GraphTransport for NopTransport {
-    fn execute(&self, _query: &str) -> impl std::future::Future<Output = Result<String>> + Send {
+    fn execute(&self, _query: &Stmt) -> impl std::future::Future<Output = Result<String>> + Send {
         async { Ok(String::new()) }
     }
 }
@@ -56,7 +56,7 @@ impl CapturingTransport {
 }
 
 impl GraphTransport for CapturingTransport {
-    fn execute(&self, query: &str) -> impl std::future::Future<Output = Result<String>> + Send {
+    fn execute(&self, query: &Stmt) -> impl std::future::Future<Output = Result<String>> + Send {
         self.queries.lock().unwrap().push(query.to_string());
         async { Ok(String::new()) }
     }
@@ -79,7 +79,7 @@ impl CannedTransport {
 }
 
 impl GraphTransport for CannedTransport {
-    fn execute(&self, query: &str) -> impl std::future::Future<Output = Result<String>> + Send {
+    fn execute(&self, query: &Stmt) -> impl std::future::Future<Output = Result<String>> + Send {
         self.log.lock().unwrap().push(query.to_string());
         let out = self.output.clone();
         async move { Ok(out) }

@@ -1,4 +1,4 @@
-use theragraph::recommendation::graph_client::GraphClient;
+use theragraph::recommendation::graph_client::{GraphClient, Stmt};
 
 #[tokio::test]
 #[ignore]
@@ -15,7 +15,7 @@ async fn nebula_show_spaces_integration() {
     // Retry for a short window to wait for Nebula to be ready
     let mut ok = false;
     for _ in 0..10 {
-        match client.execute_query("SHOW SPACES;").await {
+        match client.execute_query(&Stmt::constant("SHOW SPACES;")).await {
             Ok(output) => {
                 if output.contains("theragraph") {
                     ok = true;
