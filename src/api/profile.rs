@@ -502,6 +502,30 @@ pub(super) async fn erase_companion_signal(
     erased_response(outcome).map(Json)
 }
 
+/// DELETE /api/v1/users/{user_address}: forget a user in the graph (the vertex and every edge, both
+/// directions) and in every cache derived from it. Called by Elixir when an account is deleted.
+/// Auth: internal API key. Idempotent: an unknown or already forgotten user is a 204.
+/// Graph unreachable: 503 (the caller retries). No graph configured: 204.
+pub(super) async fn forget_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(user_address): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    require_internal_key(&headers, state.internal_api_key.as_deref())?;
+    let user = erasure_target(&user_address)?;
+    let forgotten = match state.graph {
+        Some(ref graph) => graph.forget_user(user.as_str()).await,
+        None => true,
+    };
+    if let Some(cache) = state.engine.cache() {
+        cache.delete_genre_preferences(user.as_str()).await;
+        cache.delete_following(user.as_str()).await;
+        cache.delete_fof_all(user.as_str()).await;
+    }
+    crate::recommendation::recorder::purge_user_recommendation_caches(&state.pool, state.engine.cache(), user.as_str()).await;
+    if forgotten { Ok(StatusCode::NO_CONTENT) } else { Err(StatusCode::SERVICE_UNAVAILABLE) }
+}
+
 #[cfg(test)]
 mod erasure_tests {
     use super::*;

@@ -492,6 +492,8 @@ pub async fn start_server(
         // Cold-start preference seeding
         .route("/api/v1/preferences/seed", post(profile::seed_onboarding_preferences))
         .route("/api/v1/users/{addr}/genesis_seed", post(profile::seed_genesis_preferences))
+        // Account deletion: forget the user's vertex and edges (Elixir only)
+        .route("/api/v1/users/{user_address}", delete(profile::forget_user))
         .route("/api/v1/preferences/tags", post(profile::write_tag_preferences))
         .route("/api/v1/companion-signal", post(profile::record_companion_signal))
         // LGPD erasure of companion-inferred taste (the app's music companion-signals DELETE)

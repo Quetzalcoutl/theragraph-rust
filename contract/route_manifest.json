@@ -133,6 +133,11 @@
       "policy": "internal_only"
     },
     {
+      "method": "DELETE",
+      "path": "/api/v1/users/{user_address}",
+      "policy": "internal_only"
+    },
+    {
       "method": "GET",
       "path": "/health",
       "policy": "allowed"
