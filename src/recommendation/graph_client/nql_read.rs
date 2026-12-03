@@ -1,0 +1,270 @@
+//! Typed read-side nGQL builders (stage 2). Like `nql`, every function takes only the
+//! validated newtypes, so a raw `&str` cannot reach a `GO FROM "{vid}"` or an
+//! `UPDATE EDGE`. The emitted text is pinned by `traversal_goldens.rs`.
+//!
+//! `fof_simple` also takes `edge_type`/`ts_prop`/`ts_alias` as `&'static str`: those come
+//! from the `EDGE_*`/`PROP_*` constants in `traversal.rs`, never from request input.
+
+use crate::recommendation::schema_consts::{
+    PostId, ValidAddr, EDGE_CREATOR_AFFINITY, EDGE_FOLLOWS, EDGE_GENRE_PREFERENCE, EDGE_LIKES,
+    EDGE_RECOMMENDED_TO, EDGE_STYLE_PREFERENCE, EDGE_VIEW_EVENT, PROP_COMPUTED_AT, PROP_CONFIDENCE,
+    PROP_DURATION_SECONDS, PROP_EVENT_TIME, PROP_LIKED_AT, PROP_REACTION_TYPE, PROP_SCORE,
+    PROP_SERVED, PROP_SIGNAL_SOURCE, PROP_WEIGHT, SPACE_THERAGRAPH,
+};
+
+/// Friends-of-friends via `follows`, then their `likes` (purchase likes excluded).
+pub(crate) fn fof_follow_like(user: &ValidAddr) -> String {
+    let addr_vid = user.vid();
+    format!(
+            r#"USE {space};
+GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
+  YIELD dst(edge) AS f_vid
+  ORDER BY {e_follows}.{p_weight} DESC
+  LIMIT 500
+| GO 1 STEPS FROM $-.f_vid OVER {e_follows}
+  YIELD $-.f_vid AS f_vid, dst(edge) AS fof_vid
+  LIMIT 5000
+| GROUP BY $-.fof_vid
+  YIELD $-.fof_vid AS fof_vid,
+        count(DISTINCT $-.f_vid) AS friend_count
+| ORDER BY friend_count DESC
+  LIMIT 1000
+| GO 1 STEPS FROM $-.fof_vid OVER {e_likes}
+  WHERE {e_likes}.{p_rt} != "purchase"
+  YIELD $-.fof_vid AS fof_vid, $-.friend_count AS friend_count,
+        dst(edge) AS n_vid, {e_likes}.{p_weight} AS w, {e_likes}.{p_liked_at} AS liked_at
+  LIMIT 5000
+| GROUP BY $-.n_vid
+  YIELD $-.n_vid AS post_id,
+        (count(DISTINCT $-.fof_vid) * 2.0 + sum($-.friend_count) * 1.5)
+            * avg($-.w)
+            * CASE WHEN max($-.liked_at) IS NULL OR max($-.liked_at) > timestamp() THEN 1.0
+               ELSE exp(-1.0 * toFloat(timestamp() - max($-.liked_at)) / 86400.0 / 7.0)
+               END AS score
+| ORDER BY score DESC LIMIT 50;"#,
+            space = SPACE_THERAGRAPH,
+            addr_vid = addr_vid,
+            e_follows = EDGE_FOLLOWS,
+            e_likes = EDGE_LIKES,
+            p_weight = PROP_WEIGHT,
+            p_liked_at = PROP_LIKED_AT,
+            p_rt = PROP_REACTION_TYPE,
+        )
+}
+
+/// Friends-of-friends via `follows`, then the `view_event` edges they dwelt on.
+pub(crate) fn fof_view_event(user: &ValidAddr) -> String {
+    let addr_vid = user.vid();
+    format!(
+            r#"USE {space};
+GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
+  YIELD dst(edge) AS f_vid
+  ORDER BY {e_follows}.{p_weight} DESC
+  LIMIT 500
+| GO 1 STEPS FROM $-.f_vid OVER {e_view_event}
+  WHERE {e_view_event}.{p_dur} > 5
+  YIELD $-.f_vid AS f_vid, dst(edge) AS n_vid,
+        {e_view_event}.{p_dur} AS dur_secs,
+        {e_view_event}.{p_event_time} AS etime
+  LIMIT 10000
+| GROUP BY $-.n_vid
+  YIELD $-.n_vid AS post_id,
+        count(DISTINCT $-.f_vid) AS friend_count,
+        sum(toFloat($-.dur_secs)) AS total_dwell,
+        max($-.etime) AS most_recent_view
+| YIELD $-.post_id AS post_id,
+        $-.friend_count * ($-.total_dwell / 60.0)
+            * CASE WHEN $-.most_recent_view IS NULL OR $-.most_recent_view > timestamp() THEN 1.0
+               ELSE exp(-1.0 * toFloat(timestamp() - $-.most_recent_view) / 86400.0 / 3.0)
+               END AS score
+| ORDER BY score DESC LIMIT 50;"#,
+            space = SPACE_THERAGRAPH,
+            addr_vid = addr_vid,
+            e_follows = EDGE_FOLLOWS,
+            e_view_event = EDGE_VIEW_EVENT,
+            p_dur = PROP_DURATION_SECONDS,
+            p_event_time = PROP_EVENT_TIME,
+            p_weight = PROP_WEIGHT,
+        )
+}
+
+/// Pass 1 of the viewer suggestions: the VIDs `viewer` already follows.
+pub(crate) fn follows_of(viewer: &ValidAddr) -> String {
+    let viewer_vid = viewer.vid();
+    format!(
+            r#"USE {space};
+GO 1 STEPS FROM "{viewer_vid}" OVER {e_follows}
+  YIELD dst(edge) AS fid
+  LIMIT 2000;"#,
+            space = SPACE_THERAGRAPH,
+            viewer_vid = viewer_vid,
+            e_follows = EDGE_FOLLOWS,
+        )
+}
+
+/// Pass 2 of the viewer suggestions: who the creator's audience follows.
+pub(crate) fn creator_audience_follows(creator: &ValidAddr, safe_limit: usize) -> String {
+    let creator_vid = creator.vid();
+    format!(
+            r#"USE {space};
+GO 1 STEPS FROM "{creator_vid}" OVER {e_creator_affinity} REVERSELY
+  YIELD src(edge) AS viewer_vid
+  LIMIT 300
+| GO 1 STEPS FROM $-.viewer_vid OVER {e_follows}
+  YIELD $-.viewer_vid AS src_vid, dst(edge) AS suggested_vid
+  LIMIT 10000
+| GROUP BY $-.suggested_vid
+  YIELD $-.suggested_vid AS user_id,
+        toFloat(count(DISTINCT $-.src_vid)) AS mutual_count
+| ORDER BY mutual_count DESC LIMIT {over_limit};"#,
+            space = SPACE_THERAGRAPH,
+            creator_vid = creator_vid,
+            e_creator_affinity = EDGE_CREATOR_AFFINITY,
+            e_follows = EDGE_FOLLOWS,
+            over_limit = safe_limit * 4,
+        )
+}
+
+/// Parameterised FoF over one signal edge (comment/purchase/share/bookmark/vid_watch).
+pub(crate) fn fof_simple(
+    user: &ValidAddr,
+    edge_type: &str,
+    ts_prop: &str,
+    ts_alias: &str,
+    half_life: f64,
+    extra_agg: &str,
+    score_expr: &str,
+) -> String {
+    let addr_vid = user.vid();
+    format!(
+            r#"USE {space};
+GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
+  YIELD dst(edge) AS f_vid
+  LIMIT 200
+| GO 1 STEPS FROM $-.f_vid OVER {edge_type}
+  YIELD $-.f_vid AS f_vid, dst(edge) AS n_vid,
+        {edge_type}.{ts_prop} AS {ts_alias}
+  LIMIT 5000
+| GROUP BY $-.n_vid
+  YIELD $-.n_vid AS post_id,
+        count(DISTINCT $-.f_vid) AS friend_count,
+{extra_agg}        max($-.{ts_alias}) AS most_recent
+| YIELD $-.post_id AS post_id,
+        {score_expr}
+            * CASE WHEN $-.most_recent IS NULL OR $-.most_recent > timestamp() THEN 1.0
+               ELSE exp(-1.0 * toFloat(timestamp() - $-.most_recent) / 86400.0 / {hl})
+               END AS score
+| ORDER BY score DESC LIMIT 50;"#,
+            space     = SPACE_THERAGRAPH,
+            e_follows = EDGE_FOLLOWS,
+            edge_type = edge_type,
+            ts_prop   = ts_prop,
+            ts_alias  = ts_alias,
+            hl        = half_life,
+        )
+}
+
+/// `style_preference` edges of a user, strongest first.
+pub(crate) fn style_preferences(user: &ValidAddr) -> String {
+    let addr_vid = user.vid();
+    format!(
+            r#"USE {space};
+GO FROM "{addr_vid}" OVER {e_style}
+  YIELD dst(edge) AS tag_vid, {e_style}.{p_conf} AS conf
+| ORDER BY conf DESC
+  LIMIT 50;"#,
+            space = SPACE_THERAGRAPH,
+            addr_vid = addr_vid,
+            e_style = EDGE_STYLE_PREFERENCE,
+            p_conf = PROP_CONFIDENCE,
+        )
+}
+
+/// `genre_preference` edges of a user, strongest first.
+pub(crate) fn genre_preferences(user: &ValidAddr) -> String {
+    let addr_vid = user.vid();
+    format!(
+            r#"USE {space};
+GO FROM "{addr_vid}" OVER {e_genre}
+  YIELD dst(edge) AS genre_vid, {e_genre}.{p_conf} AS conf
+| ORDER BY conf DESC
+  LIMIT 50;"#,
+            space = SPACE_THERAGRAPH,
+            addr_vid = addr_vid,
+            e_genre = EDGE_GENRE_PREFERENCE,
+            p_conf = PROP_CONFIDENCE,
+        )
+}
+
+/// Flip `served = true` on one `recommended_to` edge (no-op when the edge does not exist).
+pub(crate) fn mark_served(user: &ValidAddr, post: &PostId) -> String {
+    let addr_vid = user.vid();
+    let nft_vid = post.vid();
+    format!(
+            r#"USE {space};
+UPDATE EDGE ON {e_rec_to} "{addr_vid}" -> "{nft_vid}"@0
+SET {p_served} = true,
+    {p_computed_at} = now()
+WHEN {e_rec_to}.{p_served} == false
+YIELD {e_rec_to}.{p_served} AS served;"#,
+            space = SPACE_THERAGRAPH,
+            e_rec_to = EDGE_RECOMMENDED_TO,
+            addr_vid = addr_vid,
+            nft_vid = nft_vid,
+            p_served = PROP_SERVED,
+            p_computed_at = PROP_COMPUTED_AT,
+        )
+}
+
+/// The slugs a user DECLARED (`source == "declared"`), strongest first. Companion-inferred edges are excluded.
+pub(crate) fn declared_genre_slugs(user: &ValidAddr) -> String {
+    let usr_vid = user.vid();
+    format!(
+        "USE {space};\nGO FROM \"{usr_vid}\" OVER {e} WHERE {e}.{src} == \"declared\" \
+         YIELD dst(edge) AS genre_vid, {e}.{conf} AS conf\n| ORDER BY conf DESC\n  LIMIT 50;",
+        space = SPACE_THERAGRAPH,
+        e = EDGE_GENRE_PREFERENCE,
+        src = PROP_SIGNAL_SOURCE,
+        conf = PROP_CONFIDENCE,
+    )
+}
+
+/// One `UPDATE EDGE` line (with trailing newline) for the batched mark-served statement.
+pub(crate) fn mark_served_line(user: &ValidAddr, post: &PostId) -> String {
+    format!(
+        "UPDATE EDGE ON {e_rec_to} \"{addr_vid}\" -> \"{nft_vid}\"@0 \
+         SET {p_served} = true, {p_computed_at} = now() \
+         WHEN {e_rec_to}.{p_served} == false \
+         YIELD {e_rec_to}.{p_served} AS served;\n",
+        e_rec_to = EDGE_RECOMMENDED_TO,
+        addr_vid = user.vid(),
+        nft_vid = post.vid(),
+        p_served = PROP_SERVED,
+        p_computed_at = PROP_COMPUTED_AT,
+    )
+}
+
+/// The `INSERT VERTEX IF NOT EXISTS user` line (trailing newline) that opens a user's `recommended_to` body.
+pub(crate) fn recommended_to_user_vertex(user: &ValidAddr) -> String {
+    format!(
+        "INSERT VERTEX IF NOT EXISTS user(id, username, followers_count, following_count, total_likes_given, total_posts) VALUES \"{user_vid}\":(\"{addr}\", \"\", 0, 0, 0, 0);\n",
+        user_vid = user.vid(),
+        addr = user.as_str(),
+    )
+}
+
+/// The post-vertex ensure, `recommended_to` INSERT and conditional UPDATE for one served item
+/// (3 lines, trailing newline). `sc` is the min-max normalised score.
+pub(crate) fn recommended_to_item(user: &ValidAddr, post: &PostId, sc: f32) -> String {
+    let (user_vid, nft_vid) = (user.vid(), post.vid());
+    format!(
+        "INSERT VERTEX IF NOT EXISTS post(id, content, author_id, views, likes, hashtags, content_type) VALUES \"{nft_vid}\":(\"{nft}\", \"\", \"\", 0, 0, \"\", \"\");\n\
+         INSERT EDGE IF NOT EXISTS {e_rec_to}({p_score}, {p_served}, {p_computed_at}) VALUES \"{user_vid}\" -> \"{nft_vid}\"@0:({sc}, false, now());\n\
+         UPDATE EDGE ON {e_rec_to} \"{user_vid}\" -> \"{nft_vid}\"@0 SET {p_score} = {sc}, {p_computed_at} = now() WHEN {e_rec_to}.{p_served} == false YIELD {e_rec_to}.{p_served} AS served;\n",
+        nft = post.as_str(),
+        e_rec_to = EDGE_RECOMMENDED_TO,
+        p_score = PROP_SCORE,
+        p_served = PROP_SERVED,
+        p_computed_at = PROP_COMPUTED_AT,
+    )
+}

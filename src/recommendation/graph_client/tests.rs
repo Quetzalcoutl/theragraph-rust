@@ -316,7 +316,7 @@ fn parse_nebula_table_handles_null_scores() {
 
 mod declared_genres {
     use super::*;
-    use crate::recommendation::graph_client::edges::declared_genre_slugs_query;
+    use crate::recommendation::graph_client::nql_read::declared_genre_slugs;
     use crate::recommendation::graph_client::nql::delete_declared_genres;
     use crate::recommendation::schema_consts::{GenreSlug, ValidAddr};
     use crate::recommendation::schema_consts::{EDGE_GENRE_PREFERENCE, PROP_CONFIDENCE, PROP_SIGNAL_SOURCE};
@@ -326,9 +326,9 @@ mod declared_genres {
     #[test]
     fn declared_read_query_filters_on_source() {
         assert_eq!(
-            declared_genre_slugs_query("usr:0xa"),
+            declared_genre_slugs(&ValidAddr::strict("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap()),
             format!(
-                "USE {space};\nGO FROM \"usr:0xa\" OVER {e} WHERE {e}.{src} == \"declared\" \
+                "USE {space};\nGO FROM \"user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" OVER {e} WHERE {e}.{src} == \"declared\" \
                  YIELD dst(edge) AS genre_vid, {e}.{conf} AS conf\n| ORDER BY conf DESC\n  LIMIT 50;",
                 space = SPACE_THERAGRAPH, e = EDGE_GENRE_PREFERENCE, src = PROP_SIGNAL_SOURCE, conf = PROP_CONFIDENCE
             )

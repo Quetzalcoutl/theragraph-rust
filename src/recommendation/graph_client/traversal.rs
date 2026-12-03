@@ -3,18 +3,13 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use tracing::{debug, error, warn};
 
-use super::{GraphClient, GraphTransport, FofBucket, normalize_address};
+use super::{nql_read, GraphClient, GraphTransport, FofBucket, normalize_address};
 use crate::recommendation::graph_transport::parse_nebula_table;
 use crate::recommendation::schema_consts::{
-    vid_user, vid_post,
+    PostId, ValidAddr,
     SPACE_THERAGRAPH,
-    EDGE_FOLLOWS, EDGE_LIKES, EDGE_PURCHASES, EDGE_VIEW_EVENT, EDGE_CREATOR_AFFINITY,
-    EDGE_COMMENTS_ON, EDGE_BOOKMARKED, EDGE_SHARED, EDGE_RECOMMENDED_TO, EDGE_VID_WATCH,
-    EDGE_STYLE_PREFERENCE, EDGE_GENRE_PREFERENCE,
-    PROP_WEIGHT, PROP_LIKED_AT, PROP_REACTION_TYPE, PROP_DURATION_SECONDS, PROP_EVENT_TIME,
+    EDGE_PURCHASES, EDGE_COMMENTS_ON, EDGE_BOOKMARKED, EDGE_SHARED, EDGE_VID_WATCH,
     PROP_COMMENTED_AT, PROP_PURCHASED_AT, PROP_SHARED_AT, PROP_BOOKMARKED_AT, PROP_WATCHED_AT,
-    PROP_SCORE, PROP_SERVED, PROP_COMPUTED_AT, PROP_CONFIDENCE,
-    is_safe_address, is_safe_post_vid_id,
 };
 
 const COUNT_EXTRA_AGG: &str = "        count($-.f_vid) AS interaction_count,\n";
@@ -50,20 +45,12 @@ struct FofSimpleConfig {
 /// Min-max normalisation is applied per-user so relative ranking is preserved.
 fn build_recommended_to_body(user_address: &str, served: &[(Box<str>, f32)]) -> Option<String> {
     // VID-CASE-001: normalise before validating (EIP-55 checksummed → accepted).
-    let user_address = normalize_address(user_address);
-    let user_address = user_address.as_str();
-    if !is_safe_address(user_address) || served.is_empty() {
+    let user = ValidAddr::normalizing(user_address)?;
+    if served.is_empty() {
         return None;
     }
     let mut buf = String::with_capacity(130 + served.len() * 540);
-
-    let user_vid = vid_user(user_address);
-    let _ = write!(
-        buf,
-        "INSERT VERTEX IF NOT EXISTS user(id, username, followers_count, following_count, total_likes_given, total_posts) VALUES \"{user_vid}\":(\"{addr}\", \"\", 0, 0, 0, 0);\n",
-        user_vid = user_vid,
-        addr = user_address,
-    );
+    buf.push_str(&nql_read::recommended_to_user_vertex(&user));
 
     // Min-max normalize scores within this batch so the recommended_to edge
     // preserves relative ranking. Clamping to [0,1] would flatten the top ~20-30%
@@ -75,9 +62,7 @@ fn build_recommended_to_body(user_address: &str, served: &[(Box<str>, f32)]) -> 
 
     let mut has_valid = false;
     for (nft_id, score) in served {
-        if !is_safe_post_vid_id(nft_id) {
-            continue;
-        }
+        let Some(post) = PostId::parse(nft_id) else { continue };
         has_valid = true;
         // When all items share the same score (common after FoF clamping), store 1.0
         // rather than 0.0 (what EPSILON division would produce). 0.0 tells the
@@ -87,24 +72,10 @@ fn build_recommended_to_body(user_address: &str, served: &[(Box<str>, f32)]) -> 
         } else {
             ((score - min_score) / score_range).clamp(0.0, 1.0)
         };
-        let nft_vid = vid_post(nft_id);
         // F01: INSERT VERTEX IF NOT EXISTS — never overwrites real user/post data.
         // F02: Split into INSERT (new edges, served=false) + conditional UPDATE
         // (existing edges, score/time only, WHEN served==false).
-        let _ = write!(
-            buf,
-            "INSERT VERTEX IF NOT EXISTS post(id, content, author_id, views, likes, hashtags, content_type) VALUES \"{nft_vid}\":(\"{nft}\", \"\", \"\", 0, 0, \"\", \"\");\n\
-             INSERT EDGE IF NOT EXISTS {e_rec_to}({p_score}, {p_served}, {p_computed_at}) VALUES \"{user_vid}\" -> \"{nft_vid}\"@0:({sc}, false, now());\n\
-             UPDATE EDGE ON {e_rec_to} \"{user_vid}\" -> \"{nft_vid}\"@0 SET {p_score} = {sc}, {p_computed_at} = now() WHEN {e_rec_to}.{p_served} == false YIELD {e_rec_to}.{p_served} AS served;\n",
-            nft_vid = nft_vid,
-            nft = nft_id,
-            user_vid = user_vid,
-            e_rec_to = EDGE_RECOMMENDED_TO,
-            sc = sc,
-            p_score = PROP_SCORE,
-            p_served = PROP_SERVED,
-            p_computed_at = PROP_COMPUTED_AT,
-        );
+        buf.push_str(&nql_read::recommended_to_item(&user, &post, sc));
     }
 
     if has_valid { Some(buf) } else { None }
@@ -113,14 +84,11 @@ fn build_recommended_to_body(user_address: &str, served: &[(Box<str>, f32)]) -> 
 /// Normalize `raw` to lowercase hex, then validate with `is_safe_address`.
 ///
 /// Every traversal method needs this exact 3-step preamble (S30-09 fix).
-/// Returns the normalized string on success, bails with a contextual message on failure.
-fn checked_address(raw: &str, fn_name: &str) -> anyhow::Result<String> {
-    let addr = normalize_address(raw);
-    anyhow::ensure!(
-        is_safe_address(addr.as_str()),
-        "{fn_name}: invalid address: {addr}"
-    );
-    Ok(addr)
+/// Returns the validated address on success, bails with a contextual message on failure.
+fn checked_address(raw: &str, fn_name: &str) -> anyhow::Result<ValidAddr> {
+    ValidAddr::normalizing(raw).ok_or_else(|| {
+        anyhow::anyhow!("{fn_name}: invalid address: {}", normalize_address(raw))
+    })
 }
 
 impl<T: GraphTransport> GraphClient<T> {
@@ -173,8 +141,8 @@ impl<T: GraphTransport> GraphClient<T> {
     /// likes 7d, views 3d, comments 14d — each matched to the real-world shelf life
     /// of that intent signal.
     pub async fn get_fof_recommendations(&self, user_address: &str) -> Result<Vec<(String, f64)>> {
-        let user_address = checked_address(user_address, "get_fof_recommendations")?;
-        let user_address = user_address.as_str();
+        let user = checked_address(user_address, "get_fof_recommendations")?;
+        let user_address = user.as_str();
 
         // P3-03: collapse (fof, f) pairs → (fof, friend_count) BEFORE the LIMIT.
         // The old query carried pairs across LIMIT 1000, so a popular fof reached by
@@ -186,7 +154,6 @@ impl<T: GraphTransport> GraphClient<T> {
         // source VID is fully known.  GO FROM uses a direct VID-indexed edge
         // scan and is 3-5× faster for known-VID traversals (Vesoft benchmark).
         // friend_count survives the third hop via the $- carry-through pattern.
-        let addr_vid = vid_user(user_address);
         // Note: purchase likes (reaction_type="purchase") are excluded here via
         // WHERE != "purchase" to prevent double-counting with get_purchase_fof_recommendations.
         // Migration 15 writes purchases to both `likes` (with reaction_type="purchase")
@@ -194,41 +161,7 @@ impl<T: GraphTransport> GraphClient<T> {
         // boosted once by get_fof_recommendations and again by get_purchase_fof_recommendations,
         // producing ~2× the intended purchase weight in apply_cache_boosts.
         // Long-term: backfill + delete reaction_type="purchase" rows from `likes`.
-        let query = format!(
-            r#"USE {space};
-GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
-  YIELD dst(edge) AS f_vid
-  ORDER BY {e_follows}.{p_weight} DESC
-  LIMIT 500
-| GO 1 STEPS FROM $-.f_vid OVER {e_follows}
-  YIELD $-.f_vid AS f_vid, dst(edge) AS fof_vid
-  LIMIT 5000
-| GROUP BY $-.fof_vid
-  YIELD $-.fof_vid AS fof_vid,
-        count(DISTINCT $-.f_vid) AS friend_count
-| ORDER BY friend_count DESC
-  LIMIT 1000
-| GO 1 STEPS FROM $-.fof_vid OVER {e_likes}
-  WHERE {e_likes}.{p_rt} != "purchase"
-  YIELD $-.fof_vid AS fof_vid, $-.friend_count AS friend_count,
-        dst(edge) AS n_vid, {e_likes}.{p_weight} AS w, {e_likes}.{p_liked_at} AS liked_at
-  LIMIT 5000
-| GROUP BY $-.n_vid
-  YIELD $-.n_vid AS post_id,
-        (count(DISTINCT $-.fof_vid) * 2.0 + sum($-.friend_count) * 1.5)
-            * avg($-.w)
-            * CASE WHEN max($-.liked_at) IS NULL OR max($-.liked_at) > timestamp() THEN 1.0
-               ELSE exp(-1.0 * toFloat(timestamp() - max($-.liked_at)) / 86400.0 / 7.0)
-               END AS score
-| ORDER BY score DESC LIMIT 50;"#,
-            space = SPACE_THERAGRAPH,
-            addr_vid = addr_vid,
-            e_follows = EDGE_FOLLOWS,
-            e_likes = EDGE_LIKES,
-            p_weight = PROP_WEIGHT,
-            p_liked_at = PROP_LIKED_AT,
-            p_rt = PROP_REACTION_TYPE,
-        );
+        let query = nql_read::fof_follow_like(&user);
 
         self.fof_traverse(user_address, &query, FofBucket::FollowLike).await
     }
@@ -246,8 +179,8 @@ GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
         &self,
         user_address: &str,
     ) -> Result<Vec<(String, f64)>> {
-        let user_address = checked_address(user_address, "get_view_event_fof_recommendations")?;
-        let user_address = user_address.as_str();
+        let user = checked_address(user_address, "get_view_event_fof_recommendations")?;
+        let user_address = user.as_str();
 
         // FOF-GO-002: replaced 2-hop MATCH with GO FROM pipe chain.
         // NOTE: GO WHERE on edge properties is evaluated at graphd, NOT storaged.
@@ -255,38 +188,7 @@ GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
         // not by GO FROM — storaged deserializes and ships all edges to graphd,
         // which then applies the WHERE filter. The filter still reduces result set
         // size for downstream stages, but does not avoid edge deserialization.
-        let addr_vid = vid_user(user_address);
-        let query = format!(
-            r#"USE {space};
-GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
-  YIELD dst(edge) AS f_vid
-  ORDER BY {e_follows}.{p_weight} DESC
-  LIMIT 500
-| GO 1 STEPS FROM $-.f_vid OVER {e_view_event}
-  WHERE {e_view_event}.{p_dur} > 5
-  YIELD $-.f_vid AS f_vid, dst(edge) AS n_vid,
-        {e_view_event}.{p_dur} AS dur_secs,
-        {e_view_event}.{p_event_time} AS etime
-  LIMIT 10000
-| GROUP BY $-.n_vid
-  YIELD $-.n_vid AS post_id,
-        count(DISTINCT $-.f_vid) AS friend_count,
-        sum(toFloat($-.dur_secs)) AS total_dwell,
-        max($-.etime) AS most_recent_view
-| YIELD $-.post_id AS post_id,
-        $-.friend_count * ($-.total_dwell / 60.0)
-            * CASE WHEN $-.most_recent_view IS NULL OR $-.most_recent_view > timestamp() THEN 1.0
-               ELSE exp(-1.0 * toFloat(timestamp() - $-.most_recent_view) / 86400.0 / 3.0)
-               END AS score
-| ORDER BY score DESC LIMIT 50;"#,
-            space = SPACE_THERAGRAPH,
-            addr_vid = addr_vid,
-            e_follows = EDGE_FOLLOWS,
-            e_view_event = EDGE_VIEW_EVENT,
-            p_dur = PROP_DURATION_SECONDS,
-            p_event_time = PROP_EVENT_TIME,
-            p_weight = PROP_WEIGHT,
-        );
+        let query = nql_read::fof_view_event(&user);
 
         self.fof_traverse(user_address, &query, FofBucket::ViewEvent).await
     }
@@ -309,10 +211,10 @@ GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
         viewing_creator: &str,
         limit: usize,
     ) -> Result<Vec<(String, f64)>> {
-        let viewer_address  = checked_address(viewer_address,  "get_viewer_based_user_suggestions")?;
-        let viewing_creator = checked_address(viewing_creator, "get_viewer_based_user_suggestions")?;
-        let viewer_address  = viewer_address.as_str();
-        let viewing_creator = viewing_creator.as_str();
+        let viewer  = checked_address(viewer_address,  "get_viewer_based_user_suggestions")?;
+        let creator = checked_address(viewing_creator, "get_viewer_based_user_suggestions")?;
+        let viewer_address  = viewer.as_str();
+        let viewing_creator = creator.as_str();
         let safe_limit = limit.min(50);
 
         if let Some(ref cache) = self.cache {
@@ -321,20 +223,11 @@ GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
             }
         }
 
-        let viewer_vid = vid_user(viewer_address);
-        let creator_vid = vid_user(viewing_creator);
+        let viewer_vid = viewer.vid();
 
         // Pass 1: collect the set of VIDs the viewer already follows.
         // Direct VID-indexed scan — no index planner overhead.
-        let query1 = format!(
-            r#"USE {space};
-GO 1 STEPS FROM "{viewer_vid}" OVER {e_follows}
-  YIELD dst(edge) AS fid
-  LIMIT 2000;"#,
-            space = SPACE_THERAGRAPH,
-            viewer_vid = viewer_vid,
-            e_follows = EDGE_FOLLOWS,
-        );
+        let query1 = nql_read::follows_of(&viewer);
         // NEBULA-005: get_viewer_based_user_suggestions must use execute_query_uncached
         // so each call reflects the current follow graph — a cached stale result would
         // filter the wrong "already following" set and surface users the viewer just
@@ -363,31 +256,14 @@ GO 1 STEPS FROM "{viewer_vid}" OVER {e_follows}
         // of their content, then follow those viewers' follows edges to surface suggested
         // users. REVERSELY uses storaged's incoming-edge scan — no additional index required.
         // Fetch safe_limit*4 candidates so the Rust filter has enough to fill safe_limit slots.
-        let query2 = format!(
-            r#"USE {space};
-GO 1 STEPS FROM "{creator_vid}" OVER {e_creator_affinity} REVERSELY
-  YIELD src(edge) AS viewer_vid
-  LIMIT 300
-| GO 1 STEPS FROM $-.viewer_vid OVER {e_follows}
-  YIELD $-.viewer_vid AS src_vid, dst(edge) AS suggested_vid
-  LIMIT 10000
-| GROUP BY $-.suggested_vid
-  YIELD $-.suggested_vid AS user_id,
-        toFloat(count(DISTINCT $-.src_vid)) AS mutual_count
-| ORDER BY mutual_count DESC LIMIT {over_limit};"#,
-            space = SPACE_THERAGRAPH,
-            creator_vid = creator_vid,
-            e_creator_affinity = EDGE_CREATOR_AFFINITY,
-            e_follows = EDGE_FOLLOWS,
-            over_limit = safe_limit * 4,
-        );
+        let query2 = nql_read::creator_audience_follows(&creator, safe_limit);
         let output2 = self.execute_query_uncached(&query2).await?;
         let raw = parse_nebula_table(&output2, 1, 2);
 
         // Rust-side anti-join: remove already-followed users, the viewer themselves,
         // and the creator whose profile the viewer is already on (suggesting "follow
         // this person" while you're browsing their profile is redundant and confusing).
-        let creator_vid = vid_user(viewing_creator);
+        let creator_vid = creator.vid();
         let results: Vec<(String, f64)> = raw
             .into_iter()
             .filter(|(id, _)| {
@@ -418,9 +294,8 @@ GO 1 STEPS FROM "{creator_vid}" OVER {e_creator_affinity} REVERSELY
         user_address: &str,
         cfg: FofSimpleConfig,
     ) -> Result<Vec<(String, f64)>> {
-        let addr = checked_address(user_address, cfg.fn_name)?;
-        let addr = addr.as_str();
-        let addr_vid = vid_user(addr);
+        let user = checked_address(user_address, cfg.fn_name)?;
+        let addr = user.as_str();
 
         // Deferred binding holds the heap-allocated String for the Weighted branch;
         // CountWeighted borrows static consts — zero intermediate allocation.
@@ -433,32 +308,7 @@ GO 1 STEPS FROM "{creator_vid}" OVER {e_creator_affinity} REVERSELY
             FofSimpleScore::CountWeighted => (COUNT_EXTRA_AGG, COUNT_SCORE_EXPR),
         };
 
-        let query = format!(
-            r#"USE {space};
-GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
-  YIELD dst(edge) AS f_vid
-  LIMIT 200
-| GO 1 STEPS FROM $-.f_vid OVER {edge_type}
-  YIELD $-.f_vid AS f_vid, dst(edge) AS n_vid,
-        {edge_type}.{ts_prop} AS {ts_alias}
-  LIMIT 5000
-| GROUP BY $-.n_vid
-  YIELD $-.n_vid AS post_id,
-        count(DISTINCT $-.f_vid) AS friend_count,
-{extra_agg}        max($-.{ts_alias}) AS most_recent
-| YIELD $-.post_id AS post_id,
-        {score_expr}
-            * CASE WHEN $-.most_recent IS NULL OR $-.most_recent > timestamp() THEN 1.0
-               ELSE exp(-1.0 * toFloat(timestamp() - $-.most_recent) / 86400.0 / {hl})
-               END AS score
-| ORDER BY score DESC LIMIT 50;"#,
-            space     = SPACE_THERAGRAPH,
-            e_follows = EDGE_FOLLOWS,
-            edge_type = cfg.edge_type,
-            ts_prop   = cfg.ts_prop,
-            ts_alias  = cfg.ts_alias,
-            hl        = cfg.half_life,
-        );
+        let query = nql_read::fof_simple(&user, cfg.edge_type, cfg.ts_prop, cfg.ts_alias, cfg.half_life, extra_agg, score_expr);
 
         self.fof_traverse(addr, &query, cfg.bucket).await
     }
@@ -562,8 +412,8 @@ GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
     /// synchronous feed request path (`apply_cache_boosts`), so a request-path
     /// cache keeps latency bounded between the infrequent chat-driven writes.
     pub async fn get_style_preferences(&self, user_address: &str) -> Result<HashMap<Box<str>, f32>> {
-        let user_address = checked_address(user_address, "get_style_preferences")?;
-        let user_address = user_address.as_str();
+        let user = checked_address(user_address, "get_style_preferences")?;
+        let user_address = user.as_str();
 
         if let Some(ref cache) = self.cache {
             if let Some(cached) = cache.get_style_preferences(user_address).await {
@@ -571,18 +421,7 @@ GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
             }
         }
 
-        let addr_vid = vid_user(user_address);
-        let query = format!(
-            r#"USE {space};
-GO FROM "{addr_vid}" OVER {e_style}
-  YIELD dst(edge) AS tag_vid, {e_style}.{p_conf} AS conf
-| ORDER BY conf DESC
-  LIMIT 50;"#,
-            space = SPACE_THERAGRAPH,
-            addr_vid = addr_vid,
-            e_style = EDGE_STYLE_PREFERENCE,
-            p_conf = PROP_CONFIDENCE,
-        );
+        let query = nql_read::style_preferences(&user);
 
         let output = self.execute_query_uncached(&query).await?;
         let pairs = parse_nebula_table(&output, 1, 2);
@@ -621,8 +460,8 @@ GO FROM "{addr_vid}" OVER {e_style}
     /// shape as `get_style_preferences` — no background pre-warm job (that is
     /// deliberately a separate, later pass).
     pub async fn get_genre_preferences(&self, user_address: &str) -> Result<HashMap<Box<str>, f32>> {
-        let user_address = checked_address(user_address, "get_genre_preferences")?;
-        let user_address = user_address.as_str();
+        let user = checked_address(user_address, "get_genre_preferences")?;
+        let user_address = user.as_str();
 
         if let Some(ref cache) = self.cache {
             if let Some(cached) = cache.get_genre_preferences(user_address).await {
@@ -630,18 +469,7 @@ GO FROM "{addr_vid}" OVER {e_style}
             }
         }
 
-        let addr_vid = vid_user(user_address);
-        let query = format!(
-            r#"USE {space};
-GO FROM "{addr_vid}" OVER {e_genre}
-  YIELD dst(edge) AS genre_vid, {e_genre}.{p_conf} AS conf
-| ORDER BY conf DESC
-  LIMIT 50;"#,
-            space = SPACE_THERAGRAPH,
-            addr_vid = addr_vid,
-            e_genre = EDGE_GENRE_PREFERENCE,
-            p_conf = PROP_CONFIDENCE,
-        );
+        let query = nql_read::genre_preferences(&user);
 
         let output = self.execute_query_uncached(&query).await?;
         let pairs = parse_nebula_table(&output, 1, 2);
@@ -664,8 +492,8 @@ GO FROM "{addr_vid}" OVER {e_genre}
     /// Uncached on purpose and separate from `get_genre_preferences` (the recommender's read, which
     /// also sees companion-inferred edges): this one backs the favourites the person sees and restores.
     pub async fn get_declared_genre_slugs(&self, user_address: &str) -> Result<Vec<String>> {
-        let user_address = checked_address(user_address, "get_declared_genre_slugs")?;
-        let query = super::edges::declared_genre_slugs_query(&vid_user(&user_address));
+        let user = checked_address(user_address, "get_declared_genre_slugs")?;
+        let query = nql_read::declared_genre_slugs(&user);
         let output = self.execute_query_uncached(&query).await?;
         Ok(parse_nebula_table(&output, 1, 2)
             .into_iter()
@@ -751,32 +579,15 @@ GO FROM "{addr_vid}" OVER {e_genre}
     /// that was served via the recommendation engine. This closes the feedback
     /// loop: the engine now knows its recommendation was acted upon.
     pub async fn mark_recommendation_served(&self, user_address: &str, nft_id: &str) {
-        if !is_safe_address(user_address) || !is_safe_post_vid_id(nft_id) {
+        let (Some(user), Some(post)) = (ValidAddr::strict(user_address), PostId::parse(nft_id)) else {
             warn!("mark_recommendation_served: invalid input — addr={user_address} nft={nft_id}");
             return;
-        }
-        // VID-CASE-001: normalise to lowercase.
-        let user_address = normalize_address(user_address);
+        };
         // P3-02: UPDATE EDGE (not UPSERT EDGE) — if the edge doesn't exist (no prior
         // write_recommended_to_batch call for this pair), UPDATE is a no-op.
         // UPSERT would create a phantom served=true edge with score=0 and no computed_at,
         // poisoning the feedback-loop query that reads served=true edges.
-        let addr_vid = vid_user(&user_address);
-        let nft_vid = vid_post(nft_id);
-        let query = format!(
-            r#"USE {space};
-UPDATE EDGE ON {e_rec_to} "{addr_vid}" -> "{nft_vid}"@0
-SET {p_served} = true,
-    {p_computed_at} = now()
-WHEN {e_rec_to}.{p_served} == false
-YIELD {e_rec_to}.{p_served} AS served;"#,
-            space = SPACE_THERAGRAPH,
-            e_rec_to = EDGE_RECOMMENDED_TO,
-            addr_vid = addr_vid,
-            nft_vid = nft_vid,
-            p_served = PROP_SERVED,
-            p_computed_at = PROP_COMPUTED_AT,
-        );
+        let query = nql_read::mark_served(&user, &post);
         if let Err(e) = self.execute_write(&query).await {
             error!("Nebula mark_recommendation_served failed (best-effort): {e}");
         }
@@ -791,33 +602,19 @@ YIELD {e_rec_to}.{p_served} AS served;"#,
         if nft_ids.is_empty() {
             return;
         }
-        if !is_safe_address(user_address) {
+        let Some(user) = ValidAddr::strict(user_address) else {
             warn!("mark_recommendations_served_batch: invalid address={user_address}");
             return;
-        }
-        let user_address = normalize_address(user_address);
-        let addr_vid = vid_user(&user_address);
+        };
         let mut query = format!("USE {SPACE_THERAGRAPH};\n");
         query.reserve(nft_ids.len() * 250);
         let mut has_valid = false;
         for nft_id in nft_ids {
-            if !is_safe_post_vid_id(nft_id) {
+            let Some(post) = PostId::parse(nft_id) else {
                 warn!("mark_recommendations_served_batch: unsafe nft_id={nft_id} — skipping");
                 continue;
-            }
-            let nft_vid = vid_post(nft_id);
-            let _ = write!(
-                query,
-                "UPDATE EDGE ON {e_rec_to} \"{addr_vid}\" -> \"{nft_vid}\"@0 \
-                 SET {p_served} = true, {p_computed_at} = now() \
-                 WHEN {e_rec_to}.{p_served} == false \
-                 YIELD {e_rec_to}.{p_served} AS served;\n",
-                e_rec_to = EDGE_RECOMMENDED_TO,
-                addr_vid = addr_vid,
-                nft_vid = nft_vid,
-                p_served = PROP_SERVED,
-                p_computed_at = PROP_COMPUTED_AT,
-            );
+            };
+            query.push_str(&nql_read::mark_served_line(&user, &post));
             has_valid = true;
         }
         if !has_valid {

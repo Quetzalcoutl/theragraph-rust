@@ -11,12 +11,12 @@
 //! Nebula (Redis bloom filter), so its `INSERT VERTEX IF NOT EXISTS` prefix is
 //! omitted. Writers without a bloom filter pass `false`.
 //!
-//! # Not migrated yet (stage 2)
-//! Statements still hand-built outside this module, each validating its raw
-//! `&str` inline: `graph_client/traversal.rs` (all read queries, plus
-//! `declared_genre_slugs_query` in `edges.rs`), `recommendation/updater.rs`,
-//! `api/profile.rs`, `main.rs`, `graph_dlq.rs`, the `GraphTraversal::raw_write`
-//! escape hatch, and `graph_sync/{social,engagement,content}_ops.rs`.
+//! Read queries live in the sibling `nql_read` module (same rule, typed inputs only).
+//!
+//! # Not migrated yet (stage 3)
+//! Statements still hand-built outside these modules: `recommendation/updater.rs`
+//! (src/dst/rank values read back from graph output), `api/profile.rs`, `main.rs`,
+//! `graph_dlq.rs`, and the `GraphTransport`-level `GraphTraversal::raw_write` escape hatch.
 
 use crate::recommendation::schema_consts::{
     comment_rank, ensure_post_vertex_nql, ensure_user_vertex_nql, CommentPreview, EventId,
@@ -40,6 +40,7 @@ const COMMENT_EDGE_PROPS: &str = "event_id, comment_text, commented_at";
 const LIKES_EDGE_PROPS: &str = "event_id, liked_at, reaction_type, weight";
 const PURCHASES_EDGE_PROPS: &str = "event_id, purchased_at, weight";
 const BOOKMARK_EDGE_PROPS: &str = "event_id, bookmarked_at";
+#[allow(dead_code)]
 const SHARED_EDGE_PROPS: &str = "event_id, shared_at, weight";
 
 /// One end of an edge: a user or a post vertex.
@@ -276,6 +277,7 @@ pub(crate) fn bookmarked(user: UserRef<'_>, post: PostRef<'_>, event: &EventId) 
 }
 
 /// `shared` (user -> post), weight 1.5, insert-if-absent so reconciler replays keep `shared_at`.
+#[allow(dead_code)] // used by event_processor::graph_sync, which only the bin crate compiles
 pub(crate) fn shared(user: UserRef<'_>, post: PostRef<'_>, event: &EventId) -> String {
     insert_edge(
         EDGE_SHARED, SHARED_EDGE_PROPS, true,
@@ -287,6 +289,7 @@ pub(crate) fn shared(user: UserRef<'_>, post: PostRef<'_>, event: &EventId) -> S
 /// The Kafka-path purchase: one batch of the `likes` (reaction "purchase") edge, the
 /// `purchases` edge (both insert-if-absent, weight `weight`), and `copies_minted + 1`
 /// on the original post vertex.
+#[allow(dead_code)] // used by event_processor::graph_sync, which only the bin crate compiles
 pub(crate) fn purchase_batch(buyer: UserRef<'_>, post: PostRef<'_>, event: &EventId, weight: f64) -> String {
     let (usr, pst) = (Endpoint::User(buyer), Endpoint::Post(post));
     let purchase = ReactionType::purchase();
@@ -309,6 +312,7 @@ pub(crate) fn purchase_batch(buyer: UserRef<'_>, post: PostRef<'_>, event: &Even
 // ── UPDATE VERTEX (post listing terms) ────────────────────────────────────────
 
 /// Ensure the post vertex, then set its listing `price` (and `max_copies` when given).
+#[allow(dead_code)] // used by event_processor::graph_sync, which only the bin crate compiles
 pub(crate) fn post_listing(post: &PostId, price: f64, max_copies: Option<i64>) -> String {
     let pst = Endpoint::Post((post, false));
     let max = max_copies.map(|m| format!(", {PROP_MAX_COPIES} = {m}")).unwrap_or_default();
@@ -331,6 +335,7 @@ pub(crate) fn delete_follows(follower: &ValidAddr, followee: &ValidAddr) -> Stri
 }
 
 /// Remove the `likes` edge.
+#[allow(dead_code)] // used by event_processor::graph_sync, which only the bin crate compiles
 pub(crate) fn delete_likes(user: &ValidAddr, post: &PostId) -> String {
     delete_edge(EDGE_LIKES, &user.vid(), &post.vid())
 }
@@ -485,6 +490,8 @@ mod tests {
     fn migrated_files_have_no_raw_vid_calls() {
         let migrated = [
             ("graph_client/edges.rs", include_str!("edges.rs")),
+            ("graph_client/traversal.rs", include_str!("traversal.rs")),
+            ("graph_client/nql_read.rs", include_str!("nql_read.rs")),
             ("graph_sync/media_ops.rs", include_str!("../../event_processor/graph_sync/media_ops.rs")),
             ("graph_sync/social_ops.rs", include_str!("../../event_processor/graph_sync/social_ops.rs")),
             ("graph_sync/engagement_ops.rs", include_str!("../../event_processor/graph_sync/engagement_ops.rs")),

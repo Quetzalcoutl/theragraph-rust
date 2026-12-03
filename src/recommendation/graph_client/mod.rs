@@ -16,6 +16,7 @@ use circuit_breaker::{CircuitBreaker, run_circuit_breaker};
 
 mod edges;
 pub(crate) mod nql;
+mod nql_read;
 mod traversal;
 
 // ── GraphTraversal trait ──────────────────────────────────────────────────────

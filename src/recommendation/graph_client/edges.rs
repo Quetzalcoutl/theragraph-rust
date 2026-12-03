@@ -3,7 +3,6 @@ use tracing::warn;
 use super::{nql, GraphClient, GraphTransport, normalize_address, map_reaction_weight};
 use crate::recommendation::schema_consts::{
     CommentPreview, EventId, GenreSlug, PostId, ReactionType, StyleTag, TimeContext, ValidAddr,
-    SPACE_THERAGRAPH, EDGE_GENRE_PREFERENCE, PROP_CONFIDENCE, PROP_SIGNAL_SOURCE,
 };
 
 // Every statement below is built by `graph_client::nql` from typed, validated inputs
@@ -488,16 +487,4 @@ impl<T: GraphTransport> GraphClient<T> {
         let query = nql::delete_bookmarked(&user, &post);
         self.execute_write_or_dlq("delete_bookmark_edge", &user.vid(), &post.vid(), &query).await;
     }
-}
-
-/// nGQL that reads the slugs a user DECLARED (`source == "declared"`), strongest first. Companion-inferred edges are excluded.
-pub(crate) fn declared_genre_slugs_query(usr_vid: &str) -> String {
-    format!(
-        "USE {space};\nGO FROM \"{usr_vid}\" OVER {e} WHERE {e}.{src} == \"declared\" \
-         YIELD dst(edge) AS genre_vid, {e}.{conf} AS conf\n| ORDER BY conf DESC\n  LIMIT 50;",
-        space = SPACE_THERAGRAPH,
-        e = EDGE_GENRE_PREFERENCE,
-        src = PROP_SIGNAL_SOURCE,
-        conf = PROP_CONFIDENCE,
-    )
 }
