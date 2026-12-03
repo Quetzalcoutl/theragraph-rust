@@ -140,10 +140,11 @@ impl GraphTransport for NebulaConsoleTransport {
 ///
 /// Serialises query execution — only one query can run at a time per session.
 /// The pool maintains N sessions so N queries can run concurrently.
-struct NebulaSession {
-    stdin:  tokio::process::ChildStdin,
-    reader: tokio::io::BufReader<tokio::process::ChildStdout>,
-    _child: tokio::process::Child,
+struct NebulaSession<W = tokio::process::ChildStdin, R = tokio::process::ChildStdout> {
+    stdin:  W,
+    reader: tokio::io::BufReader<R>,
+    /// `None` for a scripted (test) console; the real process otherwise.
+    _child: Option<tokio::process::Child>,
 }
 
 /// Read one line from `reader`, OR — if nebula-console's interactive prompt
@@ -159,8 +160,8 @@ struct NebulaSession {
 /// timeout and the pool never actually connected (always silently falling
 /// back to the per-query subprocess transport). Reading byte-by-byte and
 /// checking for the prompt suffix after each byte sidesteps this.
-async fn read_line_or_prompt(
-    reader: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
+async fn read_line_or_prompt<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut tokio::io::BufReader<R>,
 ) -> Result<String> {
     use tokio::io::AsyncReadExt as _;
 
@@ -203,13 +204,25 @@ impl NebulaSession {
         let mut session = NebulaSession {
             stdin,
             reader: tokio::io::BufReader::new(stdout),
-            _child: child,
+            _child: Some(child),
         };
 
         // Drain the startup banner + initial prompt line.
         session.drain_until_prompt().await
             .context("nebula-console startup did not emit a prompt")?;
         Ok(session)
+    }
+}
+
+impl<W, R> NebulaSession<W, R>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + Unpin,
+{
+    /// A session over any byte streams (a scripted console in tests).
+    #[cfg(test)]
+    fn from_parts(stdin: W, stdout: R) -> Self {
+        NebulaSession { stdin, reader: tokio::io::BufReader::new(stdout), _child: None }
     }
 
     /// Read lines from stdout until we see a line beginning with `(root@nebula)`
@@ -225,7 +238,7 @@ impl NebulaSession {
             let line = tokio::time::timeout(remaining, read_line_or_prompt(&mut self.reader))
                 .await
                 .context("timeout waiting for nebula-console prompt")??;
-            if line.trim_start().starts_with("(root@nebula)") {
+            if is_prompt(&line) {
                 break;
             }
             output.push_str(&line);
@@ -233,29 +246,41 @@ impl NebulaSession {
         Ok(output)
     }
 
-    /// Execute an nGQL string (may contain multiple `;`-separated statements).
+    /// Execute an nGQL string (may contain several `;`-separated statements) and return what the
+    /// console printed for them.
     ///
-    /// Protocol:
-    ///  1. Write the query to stdin (ensure trailing newline).
-    ///  2. Count expected "time spent" completions = number of `;` in the query.
-    ///  3. Read lines until that many completions seen, then drain to the prompt.
-    ///  4. Return accumulated output minus prompt lines.
+    /// Framing: the interactive console prints its prompt on the SAME line as the next output
+    /// (`(root@nebula) [theragraph]> +----+`), and prints nothing at all that says "your last
+    /// statement was the final one". Counting `(time spent` lines or semicolons therefore desyncs:
+    /// a response read short is returned as the START of the NEXT query's answer. So the end of a
+    /// response is an explicit sentinel: after the caller's statements we send one more,
+    /// `YIELD "__EOQ_<n>__" AS eoq;` (a pure expression, no data touched, valid right after `USE`),
+    /// and read until a table ROW carrying that exact marker appears. Prompts are never output:
+    /// each one only records where the next statement's output begins, which is how the sentinel's
+    /// own table is cut off the end. After the marker the stream is drained to the next prompt, so
+    /// the session is in step for the next caller.
     ///
-    /// Error detection: if any line contains `[ERROR` or `SyntaxError`, we surface
-    /// it as an `Err` after draining to the next prompt so the session stays usable.
+    /// Error detection: if any line contains `[ERROR` or `SyntaxError`, it is surfaced as an `Err`
+    /// AFTER the marker was read, so the session stays usable. (An error message that quoted the
+    /// sentinel is not a marker row: a row starts with `|`.)
     async fn execute(&mut self, query: &str) -> Result<String> {
         use tokio::io::AsyncWriteExt as _;
 
-        let stmt_count = query.chars().filter(|&c| c == ';').count().max(1);
+        let marker = format!("__EOQ_{}__", EOQ_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
 
         self.stdin.write_all(query.as_bytes()).await.context("stdin write")?;
         if !query.ends_with('\n') {
             self.stdin.write_all(b"\n").await.context("stdin newline")?;
         }
+        self.stdin
+            .write_all(format!("YIELD \"{marker}\" AS eoq;\n").as_bytes())
+            .await
+            .context("stdin end-of-query marker")?;
         self.stdin.flush().await.context("stdin flush")?;
 
-        let mut output       = String::new();
-        let mut completions  = 0usize;
+        let mut output = String::new();
+        // Where the output of the statement now being printed starts (just after the last prompt).
+        let mut statement_start = 0usize;
         let mut error_line: Option<String> = None;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
 
@@ -268,39 +293,33 @@ impl NebulaSession {
                 .await
                 .context("Nebula pool query timed out")??;
 
-            // Prompt line — response is complete.
-            if line.trim_start().starts_with("(root@nebula)") {
-                break;
+            if is_prompt(&line) {
+                statement_start = output.len();
+                continue;
             }
-
-            // Collect error lines so we can surface them after draining.
-            if error_line.is_none()
-                && (line.contains("[ERROR") || line.contains("SyntaxError"))
-            {
+            if error_line.is_none() && (line.contains("[ERROR") || line.contains("SyntaxError")) {
                 error_line = Some(line.trim().to_owned());
             }
-
+            let is_marker = is_marker_row(&line, &marker);
             output.push_str(&line);
+            if is_marker {
+                break;
+            }
+        }
+        // The sentinel's own table is the last statement's output: cut it off.
+        output.truncate(statement_start);
 
-            if line.contains("(time spent") {
-                completions += 1;
-                if completions >= stmt_count {
-                    // All statements done; drain remaining output until the prompt.
-                    loop {
-                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if remaining.is_zero() {
-                            anyhow::bail!("Nebula pool prompt drain exceeded 30s total");
-                        }
-                        let rest = tokio::time::timeout(remaining, read_line_or_prompt(&mut self.reader))
-                            .await
-                            .context("Nebula pool prompt drain timed out")??;
-                        if rest.trim_start().starts_with("(root@nebula)") {
-                            break;
-                        }
-                        output.push_str(&rest);
-                    }
-                    break;
-                }
+        // Drain the rest of the sentinel's output (blank line, date) up to the next prompt.
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("Nebula pool prompt drain exceeded 30s total");
+            }
+            let rest = tokio::time::timeout(remaining, read_line_or_prompt(&mut self.reader))
+                .await
+                .context("Nebula pool prompt drain timed out")??;
+            if is_prompt(&rest) {
+                break;
             }
         }
 
@@ -309,6 +328,20 @@ impl NebulaSession {
         }
         Ok(output)
     }
+}
+
+/// Distinct end-of-response marker per query, for the life of the process.
+static EOQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn is_prompt(line: &str) -> bool {
+    line.trim_start().starts_with("(root@nebula)")
+}
+
+/// The sentinel's table row: `| "__EOQ_7__" |`. A row, not a substring anywhere: an error message
+/// quoting the statement text must not end the read early.
+fn is_marker_row(line: &str, marker: &str) -> bool {
+    let line = line.trim();
+    line.starts_with('|') && line.trim_matches('|').trim() == format!("\"{marker}\"")
 }
 
 /// Pool of persistent nebula-console sessions.
