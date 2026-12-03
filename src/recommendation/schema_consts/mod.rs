@@ -13,7 +13,8 @@
 
 mod typed;
 pub(crate) use typed::{
-    CommentPreview, EventId, GenreSlug, PostId, ReactionType, StyleTag, TimeContext, ValidAddr,
+    CommentPreview, EdgeKey, EventId, GenreSlug, GraphVid, PostId, ReactionType, StyleTag, TimeContext,
+    ValidAddr,
 };
 
 // ── Space ─────────────────────────────────────────────────────────────────────

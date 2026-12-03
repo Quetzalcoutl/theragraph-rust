@@ -18,8 +18,10 @@
 //! (src/dst/rank values read back from graph output), `api/profile.rs`, `main.rs`,
 //! `graph_dlq.rs`, and the `GraphTransport`-level `GraphTraversal::raw_write` escape hatch.
 
+use super::nql_read::StaleEdge;
+use super::stmt::Stmt;
 use crate::recommendation::schema_consts::{
-    comment_rank, ensure_post_vertex_nql, ensure_user_vertex_nql, CommentPreview, EventId,
+    comment_rank, ensure_post_vertex_nql, ensure_user_vertex_nql, CommentPreview, EdgeKey, EventId,
     GenreSlug, PostId, ReactionType, StyleTag, TimeContext, ValidAddr, EDGE_BOOKMARKED,
     EDGE_COMMENTS_ON, EDGE_CREATOR_AFFINITY, EDGE_FOLLOWS, EDGE_GENRE_PREFERENCE, EDGE_LIKES,
     EDGE_MUSIC_LISTEN, EDGE_PURCHASES, EDGE_SHARED, EDGE_STYLE_PREFERENCE, EDGE_VID_WATCH, EDGE_VIEW_EVENT,
@@ -416,6 +418,27 @@ pub(crate) fn delete_declared_genres(user: &ValidAddr, slugs: &[GenreSlug]) -> O
     let usr_vid = user.vid();
     let edges: Vec<String> = slugs.iter().map(|s| format!("\"{usr_vid}\" -> \"{}\"", s.vid())).collect();
     Some(in_space(&format!("DELETE EDGE {EDGE_GENRE_PREFERENCE} {};", edges.join(", "))))
+}
+
+// ── Statements as `Stmt` (stage 3) ────────────────────────────────────────────
+
+/// `USE {space}; INSERT VERTEX IF NOT EXISTS user(...)`: the single-statement ensure the
+/// onboarding seed runs (note the space after `USE {space};`, unlike `in_space`).
+pub(crate) fn ensure_user_vertex(user: &ValidAddr) -> Stmt {
+    Stmt::built(format!("USE {SPACE_THERAGRAPH}; {}", ensure_user_vertex_nql(&user.vid(), user.as_str())))
+}
+
+/// `USE {space}; DELETE EDGE {edge} "src" -> "dst" @ rank, ...;` for edges a LOOKUP returned,
+/// or None when `rows` is empty. Endpoints are `GraphVid`s validated when the rows were parsed.
+pub(crate) fn delete_ranked_edges(which: StaleEdge, rows: &[EdgeKey]) -> Option<Stmt> {
+    if rows.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = rows
+        .iter()
+        .map(|r| format!("\"{}\" -> \"{}\" @ {}", r.src.as_str(), r.dst.as_str(), r.rank))
+        .collect();
+    Some(Stmt::built(format!("USE {SPACE_THERAGRAPH}; DELETE EDGE {} {};", which.edge(), list.join(", "))))
 }
 
 #[cfg(test)]

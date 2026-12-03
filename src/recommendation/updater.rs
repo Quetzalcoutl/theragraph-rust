@@ -1,6 +1,7 @@
 use crate::recommendation::engine::RecommendationEngine;
 use crate::recommendation::graph_client::GraphTraversal;
-use crate::recommendation::schema_consts::SPACE_THERAGRAPH;
+use crate::recommendation::graph_client::{nql, nql_read::{self, StaleEdge}};
+use crate::recommendation::schema_consts::{EdgeKey, GraphVid};
 use chrono::{Duration as ChronoDuration, NaiveDateTime, Utc};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -222,21 +223,27 @@ pub async fn update_all_recommendations(
 /// NOT work in interactive mode — `$stale` is scoped to a single execute() call and
 /// is invisible to the next statement.
 ///
-/// Solution: two-phase approach — LOOKUP first (via raw_write, which accepts reads
-/// too), parse the edge rows here, then issue DELETE EDGE with explicit vertex IDs.
+/// Solution: two-phase approach — LOOKUP first (`write_stmt` accepts reads too), parse
+/// the edge rows here, then issue DELETE EDGE with explicit vertex IDs.
+///
+/// The VIDs come back as text, so each endpoint is re-validated here (`GraphVid`: only the
+/// id shapes our writers produce, console-quoted). A row with any other shape (a quote, a
+/// `;`, an unknown prefix) was not written by us: it is skipped with a warning and never
+/// reaches a statement.
 ///
 /// Format expected (nebula-console table output):
 /// ```text
 /// +----------+----------+------+
 /// | src      | dst      | rank |
 /// +----------+----------+------+
-/// | "0xabc"  | "42"     | 0    |
+/// | "user:0xabc..."  | "post:42"     | 0    |
 /// +----------+----------+------+
 /// Got 1 rows (time spent ...)
 /// ```
-fn parse_nebula_edge_rows(output: &str) -> Vec<(String, String, i64)> {
+fn parse_nebula_edge_rows(output: &str) -> Vec<EdgeKey> {
     let mut edges = Vec::with_capacity(512);
     let mut header_seen = false;
+    let mut skipped = 0usize;
 
     for line in output.lines() {
         let line = line.trim();
@@ -253,13 +260,68 @@ fn parse_nebula_edge_rows(output: &str) -> Vec<(String, String, i64)> {
                 (Some(s), Some(d), Some(r)) => (s, d, r.parse::<i64>().unwrap_or(0)),
                 _ => continue,
             };
-            if !src.is_empty() && !dst.is_empty() {
-                edges.push((src.to_owned(), dst.to_owned(), rank));
+            if src.is_empty() || dst.is_empty() {
+                continue;
+            }
+            match (GraphVid::parse_console_cell(src), GraphVid::parse_console_cell(dst)) {
+                (Some(src), Some(dst)) => edges.push(EdgeKey { src, dst, rank }),
+                _ => {
+                    skipped += 1;
+                    if skipped <= 3 {
+                        let shown: String = line.chars().take(120).collect();
+                        warn!("prune: skipping a LOOKUP row with an unexpected vertex id shape: {shown:?}");
+                    }
+                }
+            }
+        }
+    }
+    if skipped > 0 {
+        warn!(skipped, "prune: LOOKUP rows skipped for unexpected vertex id shapes");
+    }
+
+    edges
+}
+
+fn cutoff_secs(older_than_days: u32) -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .saturating_sub(older_than_days as u64 * 86_400)
+}
+
+/// Phase 1 LOOKUP, parse, phase 2 DELETE in 100-edge batches (keeps statement size bounded).
+async fn prune_stale_edges(
+    graph_client: &dyn GraphTraversal,
+    which: StaleEdge,
+    older_than_days: u32,
+    op: &'static str,
+) -> anyhow::Result<()> {
+    let cutoff = cutoff_secs(older_than_days);
+
+    let lookup_out = graph_client.write_stmt(&nql_read::stale_edges_lookup(which, cutoff)).await
+        .map_err(|e| { error!("{op}: lookup failed: {e}"); e })?;
+
+    let edges = parse_nebula_edge_rows(&lookup_out);
+
+    if edges.is_empty() {
+        info!(older_than_days, cutoff, "{op}: no stale edges");
+        return Ok(());
+    }
+
+    info!(older_than_days, cutoff, count = edges.len(), "{op}: deleting stale edges");
+
+    for chunk in edges.chunks(100) {
+        if let Some(delete) = nql::delete_ranked_edges(which, chunk) {
+            if let Err(e) = graph_client.write_stmt(&delete).await {
+                error!("{op}: batch delete failed: {e}");
+                return Err(e);
             }
         }
     }
 
-    edges
+    info!(older_than_days, cutoff, "{op}: completed");
+    Ok(())
 }
 
 /// Delete stale `recommended_to` edges older than `older_than_days`.
@@ -277,53 +339,7 @@ pub async fn prune_stale_recommended_to(
     graph_client: &dyn GraphTraversal,
     older_than_days: u32,
 ) -> anyhow::Result<()> {
-    let cutoff = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .saturating_sub(older_than_days as u64 * 86_400);
-
-    // Phase 1: discover stale edges.
-    let lookup_nql = format!(
-        "USE {space}; LOOKUP ON recommended_to \
-           WHERE recommended_to.computed_at < {cutoff} \
-           YIELD src(edge) AS src, dst(edge) AS dst, rank(edge) AS rank;",
-        space = SPACE_THERAGRAPH,
-        cutoff = cutoff,
-    );
-
-    let lookup_out = graph_client.raw_write(&lookup_nql).await
-        .map_err(|e| { error!("prune_stale_recommended_to: lookup failed: {e}"); e })?;
-
-    let edges = parse_nebula_edge_rows(&lookup_out);
-
-    if edges.is_empty() {
-        info!(older_than_days, cutoff, "prune_stale_recommended_to: no stale edges");
-        return Ok(());
-    }
-
-    info!(older_than_days, cutoff, count = edges.len(), "prune_stale_recommended_to: deleting stale edges");
-
-    // Phase 2: delete in 100-edge batches to keep statement size bounded.
-    for chunk in edges.chunks(100) {
-        let edge_list: String = chunk
-            .iter()
-            .map(|(src, dst, rank)| format!("{} -> {} @ {}", src, dst, rank))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let delete_nql = format!(
-            "USE {space}; DELETE EDGE recommended_to {edges};",
-            space = SPACE_THERAGRAPH,
-            edges = edge_list,
-        );
-        if let Err(e) = graph_client.raw_write(&delete_nql).await {
-            error!("prune_stale_recommended_to: batch delete failed: {e}");
-            return Err(e);
-        }
-    }
-
-    info!(older_than_days, cutoff, "prune_stale_recommended_to: completed");
-    Ok(())
+    prune_stale_edges(graph_client, StaleEdge::RecommendedTo, older_than_days, "prune_stale_recommended_to").await
 }
 
 /// Delete stale `comments_on` edges older than `older_than_days`.
@@ -341,51 +357,7 @@ pub async fn prune_stale_comments_on(
     graph_client: &dyn GraphTraversal,
     older_than_days: u32,
 ) -> anyhow::Result<()> {
-    let cutoff = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .saturating_sub(older_than_days as u64 * 86_400);
-
-    let lookup_nql = format!(
-        "USE {space}; LOOKUP ON comments_on \
-           WHERE comments_on.commented_at < {cutoff} \
-           YIELD src(edge) AS src, dst(edge) AS dst, rank(edge) AS rank;",
-        space = SPACE_THERAGRAPH,
-        cutoff = cutoff,
-    );
-
-    let lookup_out = graph_client.raw_write(&lookup_nql).await
-        .map_err(|e| { error!("prune_stale_comments_on: lookup failed: {e}"); e })?;
-
-    let edges = parse_nebula_edge_rows(&lookup_out);
-
-    if edges.is_empty() {
-        info!(older_than_days, cutoff, "prune_stale_comments_on: no stale edges");
-        return Ok(());
-    }
-
-    info!(older_than_days, cutoff, count = edges.len(), "prune_stale_comments_on: deleting stale edges");
-
-    for chunk in edges.chunks(100) {
-        let edge_list: String = chunk
-            .iter()
-            .map(|(src, dst, rank)| format!("{} -> {} @ {}", src, dst, rank))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let delete_nql = format!(
-            "USE {space}; DELETE EDGE comments_on {edges};",
-            space = SPACE_THERAGRAPH,
-            edges = edge_list,
-        );
-        if let Err(e) = graph_client.raw_write(&delete_nql).await {
-            error!("prune_stale_comments_on: batch delete failed: {e}");
-            return Err(e);
-        }
-    }
-
-    info!(older_than_days, cutoff, "prune_stale_comments_on: completed");
-    Ok(())
+    prune_stale_edges(graph_client, StaleEdge::CommentsOn, older_than_days, "prune_stale_comments_on").await
 }
 
 #[cfg(test)]
@@ -477,5 +449,40 @@ mod prune_statement_tests {
         let gc = GraphClient::with_transport(t);
         prune_stale_comments_on(&gc, 90).await.unwrap();
         assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    /// Rows whose ids are not shapes our writers produce are skipped and emit NOTHING;
+    /// the good rows around them still go out, byte-for-byte as before.
+    #[tokio::test]
+    async fn hostile_or_unknown_shape_rows_are_skipped_and_never_reach_a_statement() {
+        let rows = vec![
+            (q(USER_A), q("post:good-1"), 0),
+            (format!("usr:x\" ; DROP SPACE theragraph; --\""), q("post:p"), 0), // quote break-out in src
+            (q(USER_A), q("post:p\" -> \"x\"; DROP SPACE theragraph; --"), 0),  // ... and in dst
+            ("usr:x\" ; DROP SPACE theragraph; --".to_string(), q("post:p"), 0),  // unquoted, hostile
+            (q("other:abc"), q("post:p"), 0),                                     // unknown prefix
+            (q("user:0xABC"), q("post:p"), 0),                                    // bad address
+            (q(USER_A), q("post:good-2"), 3),
+        ];
+        let (t, log) = CannedTransport::new(&table(&rows));
+        let gc = GraphClient::with_transport(t);
+        prune_stale_recommended_to(&gc, 30).await.unwrap();
+        let log = log.lock().unwrap().clone();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert_eq!(
+            log[1],
+            format!("USE theragraph; DELETE EDGE recommended_to \"{USER_A}\" -> \"post:good-1\" @ 0, \"{USER_A}\" -> \"post:good-2\" @ 3;")
+        );
+        assert!(!log[1].contains("DROP") && !log[1].contains("usr:") && !log[1].contains("other:"), "{}", log[1]);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_of_only_hostile_rows_issues_no_delete_at_all() {
+        let rows = vec![(format!("usr:x\" ; DROP SPACE theragraph; --\""), q("post:p"), 0)];
+        let (t, log) = CannedTransport::new(&table(&rows));
+        let gc = GraphClient::with_transport(t);
+        prune_stale_comments_on(&gc, 90).await.unwrap();
+        let log = log.lock().unwrap().clone();
+        assert_eq!(log.len(), 1, "only the LOOKUP ran: {log:?}");
     }
 }

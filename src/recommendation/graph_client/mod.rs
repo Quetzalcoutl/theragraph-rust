@@ -16,8 +16,11 @@ use circuit_breaker::{CircuitBreaker, run_circuit_breaker};
 
 mod edges;
 pub(crate) mod nql;
-mod nql_read;
+pub(crate) mod nql_read;
+mod stmt;
 mod traversal;
+
+pub use stmt::{DlqRejected, Stmt};
 
 // ── GraphTraversal trait ──────────────────────────────────────────────────────
 
@@ -120,6 +123,11 @@ pub trait GraphTraversal: Send + Sync {
     /// `prune_stale_recommended_to` can work through `dyn GraphTraversal`
     /// without requiring a concrete `GraphClient<T>` reference.
     async fn raw_write(&self, query: &str) -> Result<String>;
+
+    /// Execute a statement a builder (or `Stmt::from_dlq_row` / `Stmt::constant`) produced and
+    /// return the response text. Replaces `raw_write` (removed in the same stage): a `&Stmt`
+    /// cannot be made from a hand-built string.
+    async fn write_stmt(&self, stmt: &Stmt) -> Result<String>;
 
     /// Returns `true` when the Nebula circuit breaker is open (Nebula unreachable).
     /// Default implementation returns `false` (used by test doubles / mocks).
@@ -607,6 +615,10 @@ impl<T: GraphTransport + 'static> GraphTraversal for GraphClient<T> {
 
     async fn raw_write(&self, query: &str) -> Result<String> {
         self.execute_write(query).await
+    }
+
+    async fn write_stmt(&self, stmt: &Stmt) -> Result<String> {
+        self.execute_write(stmt).await
     }
 
     fn is_circuit_open(&self) -> bool {

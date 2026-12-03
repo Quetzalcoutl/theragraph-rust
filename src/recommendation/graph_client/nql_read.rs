@@ -5,8 +5,9 @@
 //! `fof_simple` also takes `edge_type`/`ts_prop`/`ts_alias` as `&'static str`: those come
 //! from the `EDGE_*`/`PROP_*` constants in `traversal.rs`, never from request input.
 
+use super::stmt::Stmt;
 use crate::recommendation::schema_consts::{
-    PostId, ValidAddr, EDGE_CREATOR_AFFINITY, EDGE_FOLLOWS, EDGE_GENRE_PREFERENCE, EDGE_LIKES,
+    PostId, ValidAddr, EDGE_COMMENTS_ON, PROP_COMMENTED_AT, EDGE_CREATOR_AFFINITY, EDGE_FOLLOWS, EDGE_GENRE_PREFERENCE, EDGE_LIKES,
     EDGE_RECOMMENDED_TO, EDGE_STYLE_PREFERENCE, EDGE_VIEW_EVENT, PROP_COMPUTED_AT, PROP_CONFIDENCE,
     PROP_DURATION_SECONDS, PROP_EVENT_TIME, PROP_LIKED_AT, PROP_REACTION_TYPE, PROP_SCORE,
     PROP_SERVED, PROP_SIGNAL_SOURCE, PROP_WEIGHT, SPACE_THERAGRAPH,
@@ -267,4 +268,46 @@ pub(crate) fn recommended_to_item(user: &ValidAddr, post: &PostId, sc: f32) -> S
         p_served = PROP_SERVED,
         p_computed_at = PROP_COMPUTED_AT,
     )
+}
+
+// ── Stage 3: maintenance reads, as `Stmt` ─────────────────────────────────────
+
+/// The two edge types the prune jobs sweep, with the timestamp property each is aged by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StaleEdge {
+    RecommendedTo,
+    CommentsOn,
+}
+
+impl StaleEdge {
+    pub(crate) fn edge(self) -> &'static str {
+        match self {
+            Self::RecommendedTo => EDGE_RECOMMENDED_TO,
+            Self::CommentsOn => EDGE_COMMENTS_ON,
+        }
+    }
+
+    fn timestamp_prop(self) -> &'static str {
+        match self {
+            Self::RecommendedTo => PROP_COMPUTED_AT,
+            Self::CommentsOn => PROP_COMMENTED_AT,
+        }
+    }
+}
+
+/// `LOOKUP` the edges of `which` whose timestamp is older than `cutoff` (unix seconds),
+/// yielding `src`, `dst`, `rank`. The only interpolated value is the number.
+pub(crate) fn stale_edges_lookup(which: StaleEdge, cutoff: u64) -> Stmt {
+    let (e, p) = (which.edge(), which.timestamp_prop());
+    Stmt::built(format!(
+        "USE {SPACE_THERAGRAPH}; LOOKUP ON {e} WHERE {e}.{p} < {cutoff} \
+         YIELD src(edge) AS src, dst(edge) AS dst, rank(edge) AS rank;"
+    ))
+}
+
+/// The startup schema gate: `FETCH PROP` of the `schema_meta` vertex's `version`. No inputs.
+pub(crate) fn schema_meta_version() -> Stmt {
+    Stmt::built(format!(
+        "USE {SPACE_THERAGRAPH}; FETCH PROP ON schema_meta \"schema_meta\" YIELD properties(vertex).version AS version;"
+    ))
 }

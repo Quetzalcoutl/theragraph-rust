@@ -188,6 +188,59 @@ impl ReactionType {
     }
 }
 
+/// A vertex id READ BACK from the graph (e.g. the src/dst of a LOOKUP row), re-validated
+/// against the id shapes our writers produce before it may be written into a statement:
+///
+/// - `user:{addr}`   (`is_safe_address`: lowercase `0x` + 40)
+/// - `post:{id}`     (`is_safe_id` charset: `[A-Za-z0-9_:-]`, non-empty)
+/// - `genre:{slug}`  (ASCII alphanumerics and `-`, 1..=32)
+/// - `style:{tag}`   (ASCII alphanumerics and `-`, 1..=32)
+///
+/// and at most `VID_MAX_LEN` bytes. Anything else (a quote, a `;`, a space, an unknown
+/// prefix) is `None`: such a row was not written by us and is never fed back into nGQL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GraphVid(String);
+
+impl GraphVid {
+    pub(crate) fn parse(vid: &str) -> Option<Self> {
+        if vid.len() > super::VID_MAX_LEN {
+            return None;
+        }
+        let slug_like = |t: &str| {
+            (1..=32).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        let ok = if let Some(addr) = vid.strip_prefix("user:") {
+            is_safe_address(addr)
+        } else if let Some(id) = vid.strip_prefix("post:") {
+            !id.is_empty() && is_safe_id(id)
+        } else if let Some(g) = vid.strip_prefix("genre:") {
+            slug_like(g)
+        } else if let Some(t) = vid.strip_prefix("style:") {
+            slug_like(t)
+        } else {
+            false
+        };
+        ok.then(|| Self(vid.to_string()))
+    }
+
+    /// One console table cell: the VID wrapped in exactly one pair of double quotes (`"user:0x..."`).
+    pub(crate) fn parse_console_cell(cell: &str) -> Option<Self> {
+        Self::parse(cell.strip_prefix('"')?.strip_suffix('"')?)
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One edge `src -> dst @ rank` read back from a LOOKUP, endpoints already validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EdgeKey {
+    pub(crate) src: GraphVid,
+    pub(crate) dst: GraphVid,
+    pub(crate) rank: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,5 +367,33 @@ mod tests {
     fn comment_preview_strips_everything_that_could_break_a_literal() {
         assert_eq!(CommentPreview::sanitize("nice \"post\"; DROP\\ \n!").as_str(), "nice post DROP ");
         assert_eq!(CommentPreview::sanitize(&"a".repeat(200)).as_str().len(), 120);
+    }
+
+    #[test]
+    fn graph_vid_accepts_the_shapes_our_writers_produce() {
+        for ok in [
+            format!("user:{GOOD_ADDR}"), "post:550e8400-e29b-41d4-a716-446655440000".into(),
+            "post:a:b".into(), "genre:deep-house".into(), "genre:7".into(), "style:chill".into(),
+        ] {
+            assert_eq!(GraphVid::parse(&ok).unwrap().as_str(), ok);
+            assert!(GraphVid::parse_console_cell(&format!("\"{ok}\"")).is_some(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn graph_vid_rejects_hostile_and_unknown_shapes() {
+        for bad in [
+            "", "user:", "post:", "genre:", "usr:x\" ; DROP SPACE theragraph; --", "user:0xabc",
+            "user:0xAb5801a7d398351b8be11c439e05c5b3259aec9b", "post:a\"b", "post:a b", "post:a;b",
+            "post:a\\b", "post:x\" -> \"y", "genre:a b", "genre:a;b", "style:a\"b", "other:abc",
+            "abc", "post:caf\u{e9}",
+        ] {
+            assert!(GraphVid::parse(bad).is_none(), "accepted {bad:?}");
+        }
+        assert!(GraphVid::parse(&format!("post:{}", "a".repeat(60))).is_none(), "over VID_MAX_LEN");
+        // console cells need exactly one surrounding quote pair
+        for bad in ["user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "\"post:a", "post:a\"", "\"\"post:a\"\""] {
+            assert!(GraphVid::parse_console_cell(bad).is_none(), "accepted {bad:?}");
+        }
     }
 }

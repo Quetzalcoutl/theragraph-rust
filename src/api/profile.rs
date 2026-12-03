@@ -10,7 +10,8 @@ use tracing::{error, info, warn};
 use crate::recommendation::{
     model::EurekaPayload,
     preferences::{seed_from_genesis_eureka, write_tag_preferences_delta},
-    schema_consts::{vid_user, ensure_user_vertex_nql, resolve_time_context, SPACE_THERAGRAPH},
+    graph_client::nql,
+    schema_consts::{resolve_time_context, ValidAddr},
 };
 use super::{
     AppState, UserSuggestionsResponse, UserSuggestion, OnboardingSeedRequest,
@@ -170,16 +171,17 @@ pub(super) async fn seed_onboarding_preferences(
 }
 
 /// `INSERT VERTEX IF NOT EXISTS user ...` for an onboarding-seeded user.
+///
+/// The address is lower-cased first (`ValidAddr::normalizing`): `is_valid_eth_address` accepts a
+/// checksummed address, but every other writer uses the lowercase vertex id, so a mixed-case
+/// vertex would be a second, orphaned user.
 async fn ensure_seeded_user_vertex(
     graph: &dyn crate::recommendation::graph_client::GraphTraversal,
     addr: &str,
 ) -> anyhow::Result<String> {
-    let vid = vid_user(addr);
-    let query = format!("USE {space}; {upsert}",
-        space = SPACE_THERAGRAPH,
-        upsert = ensure_user_vertex_nql(&vid, addr),
-    );
-    graph.raw_write(&query).await
+    let user = ValidAddr::normalizing(addr)
+        .ok_or_else(|| anyhow::anyhow!("not a valid user address"))?;
+    graph.write_stmt(&nql::ensure_user_vertex(&user)).await
 }
 
 /// Full-fidelity genesis seeding from DarkChamber eureka payload.
@@ -573,5 +575,33 @@ mod seeded_user_vertex_tests {
                 "USE theragraph; INSERT VERTEX IF NOT EXISTS user(id, username, followers_count, following_count, total_likes_given, total_posts) VALUES \"user:{LOWER}\":(\"{LOWER}\", \"\", 0, 0, 0, 0);"
             )]
         );
+    }
+
+    const CHECKSUMMED: &str = "0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B";
+
+    async fn statements_for(addr: &str) -> Vec<String> {
+        let (t, log) = CannedTransport::new("");
+        let gc = GraphClient::with_transport(t);
+        let _ = ensure_seeded_user_vertex(&gc, addr).await;
+        let out = log.lock().unwrap().clone();
+        out
+    }
+
+    #[tokio::test]
+    async fn a_checksummed_address_writes_the_same_user_vertex_as_its_lowercase_form() {
+        let lower = statements_for(LOWER).await;
+        let mixed = statements_for(CHECKSUMMED).await;
+        assert_eq!(
+            mixed, lower,
+            "checksummed address must write the lowercase user vertex (VID-CASE-001), not a second mixed-case one"
+        );
+        assert!(!mixed[0].contains("0xAb"), "{}", mixed[0]);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_address_writes_nothing() {
+        for bad in ["", "0xabc", "0xab5801a7d398351b8be11c439e05c5b3259aec9\"", "x\"; DROP SPACE theragraph; --"] {
+            assert!(statements_for(bad).await.is_empty(), "{bad:?}");
+        }
     }
 }

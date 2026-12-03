@@ -1,0 +1,243 @@
+//! `Stmt`: an nGQL statement that is allowed to reach the graph.
+//!
+//! The field is private and there is no `From<&str>` / `From<String>`. A `Stmt` is made by
+//!   1. the typed builders in `nql` / `nql_read` (via the crate-internal `Stmt::built`,
+//!      which nothing outside `graph_client` can even name; `migrated_files_have_no_raw_vid_calls`
+//!      also forbids calling it from any file but those builders),
+//!   2. `Stmt::constant(&'static str)`: a string literal baked into the binary can carry no
+//!      runtime input, so it is safe by construction (health probes, tests),
+//!   3. `Stmt::from_dlq_row(&str)`: replaying a statement OUR builders produced earlier and the
+//!      DLQ stored; it is re-validated against the shapes the builders emit (see below).
+//!
+//! Executing anything (`GraphClient::execute_*`, `GraphTraversal::write_stmt`,
+//! `GraphTransport::execute`) takes a `&Stmt`, so a hand-built string cannot be run.
+
+use std::fmt;
+use std::ops::Deref;
+
+use crate::recommendation::schema_consts::SPACE_THERAGRAPH;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stmt(String);
+
+impl Stmt {
+    /// The builders' constructor. `pub(super)` = visible inside `graph_client` only.
+    pub(super) fn built(text: String) -> Self {
+        Self(text)
+    }
+
+    /// A statement that is a compile-time literal (no interpolation possible).
+    pub fn constant(text: &'static str) -> Self {
+        Self(text.to_string())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Re-admit a statement text the DLQ stored (`nebula_write_failures.query_preview`).
+    ///
+    /// The text must have the shape `GraphClient::execute_write_or_dlq` callers produce
+    /// (derived from the goldens in `graph_client/tests.rs`):
+    ///
+    /// ```text
+    /// USE theragraph;\n
+    /// [INSERT VERTEX IF NOT EXISTS user(...) VALUES ...;]      0..=2 vertex ensures (user / post)
+    /// [INSERT VERTEX IF NOT EXISTS post(...) VALUES ...;]
+    /// <exactly one of: INSERT EDGE | INSERT EDGE IF NOT EXISTS | UPSERT EDGE ON | DELETE EDGE> ...;
+    /// ```
+    ///
+    /// with every statement `;`-terminated, `;` appearing only as that terminator (never inside a
+    /// string literal the builders emit), double quotes balanced (a text the DLQ truncated at 1000
+    /// characters is refused), and no backslash anywhere (builders emit sanitised literals, so an
+    /// escape can only come from something else).
+    pub fn from_dlq_row(stored: &str) -> Result<Self, DlqRejected> {
+        validate_dlq_text(stored)?;
+        Ok(Self(stored.to_string()))
+    }
+}
+
+impl Deref for Stmt {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Stmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl PartialEq<str> for Stmt {
+    fn eq(&self, other: &str) -> bool { self.0 == other }
+}
+impl PartialEq<&str> for Stmt {
+    fn eq(&self, other: &&str) -> bool { self.0 == *other }
+}
+impl PartialEq<String> for Stmt {
+    fn eq(&self, other: &String) -> bool { &self.0 == other }
+}
+
+/// Why a stored DLQ statement was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DlqRejected {
+    /// Does not start with `USE theragraph;\n`.
+    NoSpacePreamble,
+    /// A backslash anywhere in the text.
+    Backslash,
+    /// An odd number of double quotes, or text after the last `;`: cut off (the DLQ keeps 1000 chars).
+    Truncated,
+    /// A `;` split produced a statement that is not one of the allowed shapes.
+    UnknownStatement(String),
+    /// More or fewer statements than `[ensure]{0,2} + one edge write`.
+    WrongStatementCount(usize),
+}
+
+impl fmt::Display for DlqRejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSpacePreamble => write!(f, "missing `USE {SPACE_THERAGRAPH};` preamble"),
+            Self::Backslash => write!(f, "contains a backslash"),
+            Self::Truncated => write!(f, "truncated or unterminated statement"),
+            Self::UnknownStatement(head) => write!(f, "unexpected statement starting {head:?}"),
+            Self::WrongStatementCount(n) => write!(f, "{n} statements; expected 1..=3 after USE"),
+        }
+    }
+}
+
+const ENSURE_HEADS: [&str; 2] = [
+    "INSERT VERTEX IF NOT EXISTS user(",
+    "INSERT VERTEX IF NOT EXISTS post(",
+];
+const WRITE_HEADS: [&str; 4] = [
+    "INSERT EDGE IF NOT EXISTS ",
+    "INSERT EDGE ",
+    "UPSERT EDGE ON ",
+    "DELETE EDGE ",
+];
+
+fn validate_dlq_text(stored: &str) -> Result<(), DlqRejected> {
+    let preamble = format!("USE {SPACE_THERAGRAPH};\n");
+    let Some(body) = stored.strip_prefix(preamble.as_str()) else {
+        return Err(DlqRejected::NoSpacePreamble);
+    };
+    if body.contains('\\') {
+        return Err(DlqRejected::Backslash);
+    }
+    // Split on `;` outside double-quoted literals.
+    let mut statements: Vec<&str> = Vec::new();
+    let (mut in_str, mut start) = (false, 0usize);
+    for (i, c) in body.char_indices() {
+        match c {
+            '"' => in_str = !in_str,
+            ';' if !in_str => {
+                statements.push(body[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_str || !body[start..].trim().is_empty() {
+        return Err(DlqRejected::Truncated);
+    }
+    if statements.is_empty() || statements.len() > 3 {
+        return Err(DlqRejected::WrongStatementCount(statements.len()));
+    }
+    let (write, ensures) = statements.split_last().expect("non-empty");
+    for s in ensures {
+        if !ENSURE_HEADS.iter().any(|h| s.starts_with(h)) {
+            return Err(DlqRejected::UnknownStatement(s.chars().take(24).collect()));
+        }
+    }
+    if !WRITE_HEADS.iter().any(|h| write.starts_with(h)) {
+        return Err(DlqRejected::UnknownStatement(write.chars().take(24).collect()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recommendation::graph_client::nql;
+    use crate::recommendation::schema_consts::{EventId, GenreSlug, PostId, ReactionType, ValidAddr};
+
+    const A: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const PRE: &str = "USE theragraph;\n";
+
+    #[test]
+    fn every_statement_the_dlq_writers_emit_is_accepted() {
+        let (a, b) = (ValidAddr::strict(A).unwrap(), ValidAddr::strict(B).unwrap());
+        let post = PostId::parse("post-1").unwrap();
+        let ev = EventId::parse("e1").unwrap();
+        let slugs: Vec<GenreSlug> = ["a-house", "b-house"].iter().map(|s| GenreSlug::sanitize(s).unwrap()).collect();
+        let all = [
+            nql::follows((&a, false), (&b, false), &ev),
+            nql::delete_follows(&a, &b),
+            nql::likes((&a, false), (&post, false), &ev, &ReactionType::parse("love").unwrap(), 1.5),
+            nql::bookmarked((&a, true), (&post, false), &ev),
+            nql::purchases((&a, false), (&post, false), &ev),
+            nql::view_event((&a, false), (&post, false), &ev, 3),
+            nql::creator_affinity((&a, false), (&b, false), 3),
+            nql::declared_genre_preference((&a, false), &slugs[0]),
+            nql::delete_declared_genres(&a, &slugs).unwrap(),
+        ];
+        for q in all {
+            assert!(Stmt::from_dlq_row(&q).is_ok(), "rejected our own statement: {q}");
+        }
+    }
+
+    #[test]
+    fn accepted_and_rejected_table() {
+        let ok = |t: &str| assert_eq!(Stmt::from_dlq_row(t).map(|_| ()), Ok(()), "{t}");
+        let no = |t: &str, why: DlqRejected| assert_eq!(Stmt::from_dlq_row(t).map(|_| ()), Err(why), "{t}");
+        let no_unknown = |t: &str| {
+            let e = Stmt::from_dlq_row(t).map(|_| ()).expect_err(t);
+            assert!(matches!(e, DlqRejected::UnknownStatement(_)), "{t} -> {e:?}");
+        };
+
+        ok(&format!("{PRE}DELETE EDGE follows \"user:{A}\" -> \"user:{B}\";"));
+        ok(&format!("{PRE}\n\nINSERT EDGE IF NOT EXISTS follows(event_id, followed_at, weight) VALUES \"user:{A}\" -> \"user:{B}\":(\"e1\", now(), 1.0);"));
+        ok(&format!("{PRE}INSERT VERTEX IF NOT EXISTS user(id) VALUES \"user:{A}\":(\"{A}\");UPSERT EDGE ON genre_preference \"user:{A}\" -> \"genre:7\" SET source = \"companion\";"));
+
+        no("DELETE EDGE follows \"a\" -> \"b\";", DlqRejected::NoSpacePreamble);
+        no("USE other;\nDELETE EDGE follows \"a\" -> \"b\";", DlqRejected::NoSpacePreamble);
+        no(&format!("{PRE}DELETE EDGE follows \"a\\\" -> \"b\";"), DlqRejected::Backslash);
+        // cut off by the DLQ's 1000-char preview: unterminated / odd quote
+        no(&format!("{PRE}DELETE EDGE follows \"user:{A}\" -> \"user:0xbb"), DlqRejected::Truncated);
+        no(&format!("{PRE}DELETE EDGE follows \"user:{A}\" -> \"user:{B}\""), DlqRejected::Truncated);
+        // a second statement smuggled after the write
+        no_unknown(&format!("{PRE}DELETE EDGE follows \"a\" -> \"b\"; DROP SPACE theragraph;"));
+        no_unknown(&format!("{PRE}DROP SPACE theragraph;"));
+        // ... or before it
+        no_unknown(&format!("{PRE}DROP SPACE theragraph; DELETE EDGE follows \"a\" -> \"b\";"));
+        // a `;` inside a string literal is not a terminator, so this is ONE statement (and valid text)
+        ok(&format!("{PRE}INSERT EDGE comments_on(c) VALUES \"a\" -> \"b\":(\"x; DROP SPACE theragraph\");"));
+        // read / schema statements are not replayable writes
+        no_unknown(&format!("{PRE}GO FROM \"user:{A}\" OVER follows;"));
+        no_unknown(&format!("{PRE}LOOKUP ON recommended_to WHERE recommended_to.computed_at < 1;"));
+        no_unknown(&format!("{PRE}UPDATE VERTEX ON post \"post:p\" SET price = 1;"));
+        // shape of the count
+        no(&format!("{PRE}"), DlqRejected::WrongStatementCount(0));
+        let ensure = format!("INSERT VERTEX IF NOT EXISTS user(id) VALUES \"user:{A}\":(\"{A}\");");
+        no(&format!("{PRE}{ensure}{ensure}{ensure}DELETE EDGE follows \"a\" -> \"b\";"), DlqRejected::WrongStatementCount(4));
+        // vertex-only text: the last statement must be an edge write
+        no_unknown(&format!("{PRE}{ensure}"));
+    }
+
+    /// The DLQ keeps only the first 1000 characters. A 30-slug declared-genre delete is longer,
+    /// so its stored text is cut mid-statement: it never replayed successfully before this check
+    /// either (Nebula rejects the syntax); now it is refused without a wire call.
+    #[test]
+    fn a_long_declared_genre_delete_is_truncated_in_the_dlq_and_refused() {
+        let a = ValidAddr::strict(A).unwrap();
+        let slugs: Vec<GenreSlug> = (0..30).map(|i| GenreSlug::sanitize(&format!("genre-number-{i:02}")).unwrap()).collect();
+        let full = nql::delete_declared_genres(&a, &slugs).unwrap();
+        assert!(Stmt::from_dlq_row(&full).is_ok());
+        assert!(full.len() > 1000, "premise: {}", full.len());
+        let stored: String = full.chars().take(1000).collect();
+        assert_eq!(Stmt::from_dlq_row(&stored).map(|_| ()), Err(DlqRejected::Truncated));
+    }
+}

@@ -580,14 +580,9 @@ async fn run_score_update_cycle(
 async fn check_nebula_schema_version(
     graph: &Arc<dyn recommendation::graph_client::GraphTraversal>,
 ) -> anyhow::Result<()> {
-    use recommendation::schema_consts::{parse_schema_version_table, NEBULA_SCHEMA_VERSION, SPACE_THERAGRAPH};
+    use recommendation::schema_consts::{parse_schema_version_table, NEBULA_SCHEMA_VERSION};
 
-    let query = format!(
-        "USE {space}; FETCH PROP ON schema_meta \"schema_meta\" YIELD properties(vertex).version AS version;",
-        space = SPACE_THERAGRAPH,
-    );
-
-    let output = match graph.raw_write(&query).await {
+    let output = match graph.write_stmt(&recommendation::graph_client::nql_read::schema_meta_version()).await {
         Ok(o) => o,
         Err(e) => {
             // Nebula unreachable (circuit open or not yet available): let the
