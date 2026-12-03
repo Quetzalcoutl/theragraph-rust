@@ -85,7 +85,7 @@ use super::*;
 
     #[test]
     fn interaction_type_display_strings() {
-        use std::fmt::Display;
+        
         let cases = [
             (InteractionType::View,     "view"),
             (InteractionType::Like,     "like"),

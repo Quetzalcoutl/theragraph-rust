@@ -29,14 +29,6 @@ impl GraphTransport for FailingTransport {
     }
 }
 
-/// No-op transport that always succeeds — use to test cache layer in isolation.
-pub struct NopTransport;
-impl GraphTransport for NopTransport {
-    fn execute(&self, _query: &Stmt) -> impl std::future::Future<Output = Result<String>> + Send {
-        async { Ok(String::new()) }
-    }
-}
-
 /// Records every query string passed through it — used as a golden-string
 /// safety net for write_* method refactors: capture the exact nGQL a
 /// method emits before changing its implementation, then assert the

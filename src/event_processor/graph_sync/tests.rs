@@ -1,5 +1,5 @@
 use super::*;
-    use super::*;
+    
     use anyhow::Result as AnyhowResult;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
@@ -40,9 +40,6 @@ use super::*;
             }
         }
 
-        pub(super) fn call_count(&self) -> usize {
-            self.call_count.load(Ordering::Relaxed)
-        }
     }
 
     impl GraphTransport for MockTransport {

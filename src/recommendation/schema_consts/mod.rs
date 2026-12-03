@@ -6,7 +6,7 @@
 //! future rename (or FIXED_STRING capacity change) touches exactly one file.
 //!
 //! # VID bounds
-//! NebulaGraph declares VIDs as `FIXED_STRING(128)`. The `vid_user` and
+//! NebulaGraph declares VIDs as `FIXED_STRING(64)`. The `vid_user` and
 //! `vid_post` helpers assert at debug-build time that the resulting string
 //! stays within that bound, catching oversized inputs at write time rather
 //! than letting Nebula silently truncate them.
@@ -204,7 +204,7 @@ const VID_MAX_LEN: usize = 64;
 /// Takes a raw `&str`: the caller owns input safety. Code that builds statements
 /// should hold a `ValidAddr` and call `ValidAddr::vid()` instead (see `typed`).
 ///
-/// Asserts in debug builds that `"user:" + addr` fits within FIXED_STRING(128),
+/// Asserts in debug builds that `"user:" + addr` fits within FIXED_STRING(64),
 /// catching oversized inputs at the write-path boundary instead of silently
 /// truncating them inside Nebula.
 ///
@@ -214,7 +214,7 @@ const VID_MAX_LEN: usize = 64;
 pub fn vid_user(addr: &str) -> String {
     debug_assert!(
         addr.len() + 5 <= VID_MAX_LEN,
-        "user VID too long: 'user:{}' ({} bytes) exceeds FIXED_STRING(128)",
+        "user VID too long: 'user:{}' ({} bytes) exceeds FIXED_STRING(64)",
         addr,
         addr.len() + 5,
     );
@@ -289,13 +289,13 @@ pub(crate) fn sanitize_genre_slug(raw: &str) -> Option<String> {
 /// Idempotent: if `id` already carries the `"post:"` prefix (e.g. a VID returned
 /// verbatim from a Nebula query via `parse_nebula_table`), the prefix is not
 /// doubled. Without this guard the update cycle accumulates one extra `"post:"`
-/// per hour — after ~18 cycles (UUID IDs) the VID overflows FIXED_STRING(128)
+/// per hour — after ~18 cycles (UUID IDs) the VID overflows FIXED_STRING(64)
 /// and storaged rejects it with "VID must fit space vertex id length limit".
 ///
 /// Post IDs can be UUIDs (36 bytes) or Supabase UIDs (varied length); unlike
 /// Ethereum addresses they are not fixed-width, so the overflow check is a
 /// runtime tracing::error rather than a debug-only assertion — `debug_assert!`
-/// compiles to nothing in release builds, allowing silent FIXED_STRING(128)
+/// compiles to nothing in release builds, allowing silent FIXED_STRING(64)
 /// truncation in storaged if an oversized ID ever reaches this call site.
 /// `is_safe_post_vid_id` already guards at the write-path boundary; this is a
 /// belt-and-suspenders logging layer for unexpected future data shapes.
@@ -306,7 +306,7 @@ pub fn vid_post(id: &str) -> String {
     let bare = id.strip_prefix("post:").unwrap_or(id);
     if bare.len() + 5 > VID_MAX_LEN {
         tracing::error!(
-            "post VID too long: 'post:{}' ({} bytes) exceeds FIXED_STRING(128) — \
+            "post VID too long: 'post:{}' ({} bytes) exceeds FIXED_STRING(64) — \
              is_safe_post_vid_id should have rejected this; storaged will truncate",
             bare,
             bare.len() + 5,
