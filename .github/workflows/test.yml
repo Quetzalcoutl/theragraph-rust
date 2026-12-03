@@ -1,0 +1,46 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Same native build requirements as the Dockerfile builder stage:
+      # rdkafka builds librdkafka with cmake and links ssl + sasl; libcurl
+      # headers are needed by librdkafka's rdkafka_conf.c.
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libsasl2-dev libssl-dev libcurl4-openssl-dev
+
+      # rust-toolchain.toml pins 1.95.0; rustup installs that exact version
+      # on the first cargo call, so this step only provides rustup/cargo.
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # Same command as the local run. Ignored tests (nebula_integration,
+      # which needs a Nebula server) stay ignored.
+      - name: Run tests
+        run: cargo test --all-targets
