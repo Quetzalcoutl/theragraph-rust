@@ -254,8 +254,7 @@ mod tests {
             "ab5801a7d398351b8be11c439e05c5b3259aec9b".into(),          // no 0x
             "0xab5801a7d398351b8be11c439e05c5b3259aec9".into(),          // 41 chars
             "0xab5801a7d398351b8be11c439e05c5b3259aec9bb".into(),        // 43 chars
-            // NOTE: "0xzb58..." (lowercase non-hex letters) is accepted by `is_safe_address`
-            // today; the rule is deliberately NOT tightened here (see the stage-1 report).
+            "0xzb5801a7d398351b8be11c439e05c5b3259aec9b".into(),         // non-hex letter
             "0xab5801a7d398351b8be11c439e05c5b3259aec9\"".into(),        // quote
             "0xab5801a7d398351b8be11c439e05c5b3259aec9\\".into(),        // backslash
             "0xab5801a7d398351b8be11c439e05c5b3259aec9\n".into(),        // newline

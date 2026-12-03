@@ -369,7 +369,7 @@ pub const REDIS_TOPIC_AFFINITY_PREFIX: &str = "topic_affinity";
 pub(crate) fn is_safe_address(addr: &str) -> bool {
     addr.starts_with("0x")
         && addr.len() == 42
-        && addr[2..].chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && addr[2..].bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
 /// Validate a generic event/tx ID for safe embedding in a Nebula property string.

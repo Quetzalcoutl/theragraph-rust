@@ -18,6 +18,18 @@ use super::*;
     }
 
     #[test]
+    fn is_safe_address_is_a_real_40_hex_address() {
+        // lowercase non-hex letters (g-z) were accepted before
+        assert!(!is_safe_address("0xzb5801a7d398351b8be11c439e05c5b3259aec9b"));
+        assert!(!is_safe_address("0xab5801a7d398351b8be11c439e05c5b3259aec9g"));
+        assert!(is_safe_address("0xabcdef0123456789abcdef0123456789abcdef01"));
+        assert!(!is_safe_address("0xabcdef0123456789abcdef0123456789abcdef0"), "39 digits");
+        assert!(!is_safe_address("0xabcdef0123456789abcdef0123456789abcdef012"), "41 digits");
+        // mixed case: the strict check refuses it, the normalising constructor lowercases first
+        assert!(!is_safe_address("0xABCDEF0123456789abcdef0123456789abcdef01"));
+    }
+
+    #[test]
     fn is_safe_post_vid_id_rejects_oversized() {
         // Migration 25: cap is 59 (FIXED_STRING(64) - "post:" prefix), was 123.
         let long = "a".repeat(60);
