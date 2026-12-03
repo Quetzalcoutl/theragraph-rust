@@ -429,3 +429,44 @@ mod declared_genres {
         assert!(gc.get_declared_genre_slugs(ADDR_A).await.is_err());
     }
 }
+
+const COMPANION_USER: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+#[tokio::test]
+async fn golden_companion_style_edge_time_context_unchanged() {
+    let gc = GraphClient::with_transport(CapturingTransport::new());
+    let transport = Arc::clone(&gc.transport);
+    gc.write_companion_preference_edges(COMPANION_USER, &["chill".to_string()], &[], 0.5, "night").await;
+    let expected = format!(
+        "USE {space};\n{upsert}UPSERT EDGE ON style_preference \"{usr}\" -> \"style:chill\" \
+                 SET source = \"companion\", \
+                     confidence = CASE WHEN exists(confidence) \
+                         THEN confidence * 0.7 + 0.5000 * 0.3 \
+                         ELSE 0.5000 END, \
+                     time_context = \"night\", \
+                     updated_at = now();",
+        space = SPACE_THERAGRAPH,
+        upsert = ensure_user_vertex_nql(&vid_user(COMPANION_USER), COMPANION_USER),
+        usr = vid_user(COMPANION_USER),
+    );
+    assert_eq!(transport.last_query(), expected);
+}
+
+#[tokio::test]
+async fn companion_empty_time_context_writes_anytime() {
+    let gc = GraphClient::with_transport(CapturingTransport::new());
+    let transport = Arc::clone(&gc.transport);
+    gc.write_companion_preference_edges(COMPANION_USER, &["chill".to_string()], &[], 0.5, "").await;
+    assert!(transport.last_query().contains("time_context = \"anytime\""));
+}
+
+#[tokio::test]
+async fn companion_hostile_time_context_emits_no_statement() {
+    let long = "a".repeat(33);
+    for bad in ["night\\", "ni\\ght", "ni\"ght", "night\n", "a;b", "x\"; DROP SPACE theragraph; --", "noite\u{e9}", long.as_str()] {
+        let gc = GraphClient::with_transport(CapturingTransport::new());
+        let transport = Arc::clone(&gc.transport);
+        gc.write_companion_preference_edges(COMPANION_USER, &["chill".to_string()], &[3], 0.5, bad).await;
+        assert!(transport.queries.lock().unwrap().is_empty(), "{bad:?} must emit nothing");
+    }
+}

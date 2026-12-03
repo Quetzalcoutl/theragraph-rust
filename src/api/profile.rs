@@ -10,7 +10,7 @@ use tracing::{error, info, warn};
 use crate::recommendation::{
     model::EurekaPayload,
     preferences::{seed_from_genesis_eureka, write_tag_preferences_delta},
-    schema_consts::{vid_user, ensure_user_vertex_nql, SPACE_THERAGRAPH},
+    schema_consts::{vid_user, ensure_user_vertex_nql, resolve_time_context, SPACE_THERAGRAPH},
 };
 use super::{
     AppState, UserSuggestionsResponse, UserSuggestion, OnboardingSeedRequest,
@@ -269,6 +269,11 @@ pub(super) async fn record_companion_signal(
     if req.genre_ids.len() > 3 {
         return Err(StatusCode::BAD_REQUEST);
     }
+    // time_context lands inside an nGQL string literal: strict shape, same
+    // 400 as the sibling checks. An omitted field (serde default "") = "anytime".
+    let Some(time_context) = resolve_time_context(&req.time_context).map(str::to_owned) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
     if req.artist_affinity.len() > 5 || req.artist_affinity.iter().any(|a| !is_valid_eth_address(a)) {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -279,7 +284,6 @@ pub(super) async fn record_companion_signal(
         let style_tags = req.style_tags.clone();
         let genre_ids = req.genre_ids.clone();
         let confidence = req.confidence;
-        let time_context = req.time_context.clone();
         tokio::spawn(async move {
             graph.write_companion_preference_edges(
                 &user,

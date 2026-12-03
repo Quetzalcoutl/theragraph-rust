@@ -153,3 +153,36 @@ Empty set (time spent 123/456 us)\n";
         assert_eq!(SPACE_THERAGRAPH, "theragraph");
         assert_eq!(PROP_PURCHASED_AT, "purchased_at");
     }
+
+#[cfg(test)]
+mod time_context_tests {
+    use super::*;
+
+    #[test]
+    fn is_safe_time_context_accepts_legit_values() {
+        for v in ["morning", "afternoon", "night", "anytime", "late_night", "weekday-evening", "a"] {
+            assert!(is_safe_time_context(v), "{v:?} should pass");
+        }
+        assert!(is_safe_time_context(&"a".repeat(32)));
+    }
+
+    #[test]
+    fn is_safe_time_context_rejects_hostile_values() {
+        let long = "a".repeat(33);
+        for v in [
+            "morning\\", "mor\\ning", "mor\"ning", "morning\n", "a;b", "x\"; DROP SPACE theragraph; --",
+            "mañana", "夜", "", "Morning", "a b", &long,
+        ] {
+            assert!(!is_safe_time_context(v), "{v:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn resolve_time_context_defaults_empty_and_rejects_hostile() {
+        assert_eq!(resolve_time_context(""), Some("anytime"));
+        assert_eq!(resolve_time_context("night"), Some("night"));
+        for v in ["night\\", "a\"b", "x\"; DROP SPACE s; --", "é"] {
+            assert_eq!(resolve_time_context(v), None, "{v:?}");
+        }
+    }
+}

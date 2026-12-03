@@ -369,6 +369,30 @@ pub(crate) fn is_safe_id(id: &str) -> bool {
     id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':')
 }
 
+/// Validate a companion-signal `time_context` for embedding in an nGQL string
+/// literal. The app only ever sends "morning" | "afternoon" | "night" |
+/// "anytime" (closed list in the Next route), so the accepted shape is
+/// deliberately narrow: 1..=32 chars of `[a-z0-9_-]`. No quote, backslash,
+/// whitespace or non-ASCII can pass, so the value cannot break out of (or
+/// escape the closing quote of) the string literal.
+#[inline]
+pub(crate) fn is_safe_time_context(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// The value written when a caller omits `time_context` (serde default "").
+pub(crate) const TIME_CONTEXT_DEFAULT: &str = "anytime";
+
+/// Resolve a raw `time_context` for writing: omitted ("") becomes "anytime",
+/// anything else must pass `is_safe_time_context`. `None` = reject / skip.
+/// Shared by the HTTP handler and the graph writer so both agree.
+pub(crate) fn resolve_time_context(raw: &str) -> Option<&str> {
+    let v = if raw.is_empty() { TIME_CONTEXT_DEFAULT } else { raw };
+    is_safe_time_context(v).then_some(v)
+}
+
 /// Validate a post/NFT UUID for safe embedding in a Nebula VID.
 /// VID space is FIXED_STRING(64) (migration 25). "post:" prefix = 5 chars →
 /// post_id ≤ 59 chars.

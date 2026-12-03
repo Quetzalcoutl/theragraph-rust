@@ -10,7 +10,7 @@ const LIKES_EDGE_PROPS:     &str = "event_id, liked_at, reaction_type, weight";
 const PURCHASES_EDGE_PROPS: &str = "event_id, purchased_at, weight";
 const BOOKMARK_EDGE_PROPS:  &str = "event_id, bookmarked_at";
 use crate::recommendation::schema_consts::{
-    vid_user, vid_post, vid_genre, comment_rank, sanitize_genre_slug,
+    vid_user, vid_post, vid_genre, comment_rank, sanitize_genre_slug, resolve_time_context,
     SPACE_THERAGRAPH,
     EDGE_FOLLOWS, EDGE_LIKES, EDGE_PURCHASES, EDGE_VIEW_EVENT, EDGE_CREATOR_AFFINITY,
     EDGE_COMMENTS_ON, EDGE_BOOKMARKED, EDGE_MUSIC_LISTEN,
@@ -366,6 +366,13 @@ impl<T: GraphTransport> GraphClient<T> {
             warn!("write_companion_preference_edges: invalid user={user}");
             return;
         }
+        // Omitted time_context (serde default "") means "anytime". Anything
+        // else must pass the strict validator: the value is interpolated into
+        // a string literal, so an unsafe one skips the whole write.
+        let Some(time_ctx) = resolve_time_context(time_context) else {
+            warn!("write_companion_preference_edges: unsafe time_context skipped");
+            return;
+        };
         let conf = confidence.clamp(0.0, 1.0);
         let usr_vid = vid_user(&user);
         let (usr_seen, _) = self.vertex_bloom_check(&usr_vid, &usr_vid).await;
@@ -389,7 +396,7 @@ impl<T: GraphTransport> GraphClient<T> {
                 p_source = PROP_SIGNAL_SOURCE,
                 p_confidence = PROP_CONFIDENCE,
                 p_time_ctx = PROP_TIME_CONTEXT,
-                time_ctx = time_context.replace('"', ""),
+                time_ctx = time_ctx,
                 conf = conf,
                 usr_vid = usr_vid,
                 tag_vid = tag_vid,
