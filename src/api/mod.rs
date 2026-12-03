@@ -540,15 +540,11 @@ async fn metrics_handler(
         [(axum::http::header::CONTENT_TYPE, "text/plain")],
         "Forbidden".to_owned(),
     );
-    let Some(ref secret) = state.metrics_secret else {
-        return forbidden;
-    };
     let provided = headers
         .get("x-metrics-secret")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    use subtle::ConstantTimeEq;
-    if !bool::from(provided.as_bytes().ct_eq(secret.as_bytes())) {
+    if !secret_matches(provided, state.metrics_secret.as_deref()) {
         return forbidden;
     }
     let body = state.metrics_handle.render();
@@ -563,19 +559,24 @@ async fn metrics_handler(
 /// Returns `Err(StatusCode::UNAUTHORIZED)` when key missing or wrong.
 /// If `INTERNAL_API_KEY` is not configured the call is denied (fail-closed).
 fn require_internal_key(headers: &HeaderMap, expected: Option<&str>) -> Result<(), StatusCode> {
-    let expected = match expected {
-        Some(k) => k,
-        None => return Err(StatusCode::UNAUTHORIZED),
-    };
     let provided = headers
         .get("x-api-key")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    use subtle::ConstantTimeEq;
-    if bool::from(provided.as_bytes().ct_eq(expected.as_bytes())) {
+    if secret_matches(provided, expected) {
         Ok(())
     } else {
         Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+/// The one rule for a shared-secret header: constant-time, and an unset OR EMPTY secret never matches. (`INTERNAL_API_KEY=` is set but
+/// empty; comparing "" with the "" a request without the header yields would otherwise open every route the key guards.)
+fn secret_matches(provided: &str, expected: Option<&str>) -> bool {
+    use subtle::ConstantTimeEq;
+    match expected {
+        Some(secret) if !secret.is_empty() => bool::from(provided.as_bytes().ct_eq(secret.as_bytes())),
+        _ => false,
     }
 }
 

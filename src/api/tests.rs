@@ -119,3 +119,45 @@ use super::*;
         let raw = (0..=MAX_GENRE_SLUGS).map(|i| format!("genre-{i}")).collect::<Vec<_>>().join(",");
         assert!(parse_genre_slugs(&raw).is_err(), "should reject overflow, not silently truncate");
     }
+
+    // ── shared-secret checks: an unset OR EMPTY secret never matches ──────────────────────────────────────────────
+
+    fn key_header(value: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        if let Some(v) = value {
+            h.insert("x-api-key", v.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn internal_key_right_key_passes_and_wrong_or_missing_is_refused() {
+        assert_eq!(require_internal_key(&key_header(Some("s3cret")), Some("s3cret")), Ok(()));
+        assert_eq!(require_internal_key(&key_header(Some("s3creX")), Some("s3cret")), Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(require_internal_key(&key_header(Some("s3cre")), Some("s3cret")), Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(require_internal_key(&key_header(None), Some("s3cret")), Err(StatusCode::UNAUTHORIZED));
+    }
+
+    #[test]
+    fn internal_key_unset_is_fail_closed() {
+        assert_eq!(require_internal_key(&key_header(Some("anything")), None), Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(require_internal_key(&key_header(None), None), Err(StatusCode::UNAUTHORIZED));
+    }
+
+    /// `INTERNAL_API_KEY=` (set, empty) is "no key", not a key that the empty string matches: a request with NO header
+    /// used to compare "" with "" and pass every internal route.
+    #[test]
+    fn internal_key_empty_secret_never_matches_a_request_without_the_header() {
+        assert_eq!(require_internal_key(&key_header(None), Some("")), Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(require_internal_key(&key_header(Some("")), Some("")), Err(StatusCode::UNAUTHORIZED));
+    }
+
+    #[test]
+    fn secret_matches_is_the_one_rule() {
+        assert!(secret_matches("k", Some("k")));
+        assert!(!secret_matches("", Some("")));
+        assert!(!secret_matches("k", Some("")));
+        assert!(!secret_matches("", None));
+        assert!(!secret_matches("k", None));
+        assert!(!secret_matches("k", Some("K")));
+    }

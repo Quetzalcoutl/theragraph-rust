@@ -530,8 +530,8 @@ impl ApiConfig {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect(),
-            metrics_secret:    std::env::var("METRICS_SECRET").ok(),
-            internal_api_key:  std::env::var("INTERNAL_API_KEY").ok(),
+            metrics_secret:    std::env::var("METRICS_SECRET").ok().filter(|s| !s.is_empty()),
+            internal_api_key:  std::env::var("INTERNAL_API_KEY").ok().filter(|s| !s.is_empty()),
         })
     }
 }
