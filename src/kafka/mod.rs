@@ -228,6 +228,20 @@ impl KafkaProducer {
         })
     }
 
+    /// An enabled producer over any transport (the seam's second adapter in tests): no rdkafka client, caller-chosen retry policy.
+    #[cfg(test)]
+    pub(crate) fn with_transport(transport: Arc<dyn SendTransport + Send + Sync>, send_max_attempts: u32, send_backoff_base_ms: u64) -> Self {
+        Self {
+            producer: None,
+            transport,
+            config: Arc::new(KafkaProducerMetrics::new()),
+            enabled: true,
+            delivery_timeout: Duration::from_secs(5),
+            send_max_attempts,
+            send_backoff_base_ms,
+        }
+    }
+
     /// Create a no-op producer (when Kafka is disabled)
     pub fn noop() -> Self {
         Self {
