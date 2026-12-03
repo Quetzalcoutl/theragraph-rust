@@ -61,3 +61,27 @@ impl GraphTransport for CapturingTransport {
         async { Ok(String::new()) }
     }
 }
+
+/// Records every statement into a log the TEST keeps a handle to, and answers each
+/// one with a fixed output. Lets code that only holds `&dyn GraphTraversal`
+/// (updater, api, main) be tested without reaching into the client's private
+/// transport: build the client with `GraphClient::with_transport(t)`, keep the log.
+pub struct CannedTransport {
+    log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    output: String,
+}
+
+impl CannedTransport {
+    pub fn new(output: &str) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        (Self { log: std::sync::Arc::clone(&log), output: output.to_string() }, log)
+    }
+}
+
+impl GraphTransport for CannedTransport {
+    fn execute(&self, query: &str) -> impl std::future::Future<Output = Result<String>> + Send {
+        self.log.lock().unwrap().push(query.to_string());
+        let out = self.output.clone();
+        async move { Ok(out) }
+    }
+}

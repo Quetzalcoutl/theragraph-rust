@@ -387,3 +387,95 @@ pub async fn prune_stale_comments_on(
     info!(older_than_days, cutoff, "prune_stale_comments_on: completed");
     Ok(())
 }
+
+#[cfg(test)]
+mod prune_statement_tests {
+    //! Pins the exact nGQL the two prune jobs emit (LOOKUP then batched DELETE EDGE),
+    //! so moving them onto typed builders cannot change a byte of it.
+    use super::*;
+    use crate::recommendation::graph_client::test_support::CannedTransport;
+    use crate::recommendation::graph_client::GraphClient;
+
+    const USER_A: &str = "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn table(rows: &[(String, String, i64)]) -> String {
+        let mut s = String::from("+--+--+--+\n| src | dst | rank |\n+--+--+--+\n");
+        for (a, b, r) in rows {
+            s.push_str(&format!("| {a} | {b} | {r} |\n+--+--+--+\n"));
+        }
+        s.push_str(&format!("Got {} rows (time spent 1/2 us)\n", rows.len()));
+        s
+    }
+
+    fn q(s: &str) -> String { format!("\"{s}\"") }
+
+    /// Replace the (clock-dependent) cutoff number with `<CUTOFF>` after sanity-checking it.
+    fn mask_cutoff(stmt: &str) -> String {
+        let i = stmt.find("< ").expect("lookup has a cutoff") + 2;
+        let j = i + stmt[i..].find(' ').unwrap();
+        let n: u64 = stmt[i..j].parse().expect("cutoff is a number");
+        assert!(n > 1_600_000_000, "cutoff looks like a unix time: {n}");
+        format!("{}<CUTOFF>{}", &stmt[..i], &stmt[j..])
+    }
+
+    #[tokio::test]
+    async fn golden_prune_recommended_to_lookup_then_delete() {
+        let rows = vec![
+            (q(USER_A), q("post:abc-1"), 0),
+            (q(USER_A), q("post:def_2"), 7),
+        ];
+        let (t, log) = CannedTransport::new(&table(&rows));
+        let gc = GraphClient::with_transport(t);
+        prune_stale_recommended_to(&gc, 30).await.unwrap();
+        let log = log.lock().unwrap().clone();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert_eq!(
+            mask_cutoff(&log[0]),
+            "USE theragraph; LOOKUP ON recommended_to WHERE recommended_to.computed_at < <CUTOFF> YIELD src(edge) AS src, dst(edge) AS dst, rank(edge) AS rank;"
+        );
+        assert_eq!(
+            log[1],
+            format!("USE theragraph; DELETE EDGE recommended_to \"{USER_A}\" -> \"post:abc-1\" @ 0, \"{USER_A}\" -> \"post:def_2\" @ 7;")
+        );
+    }
+
+    #[tokio::test]
+    async fn golden_prune_comments_on_lookup_then_delete() {
+        let rows = vec![(q(USER_A), q("post:p1"), 1002855686531440931)];
+        let (t, log) = CannedTransport::new(&table(&rows));
+        let gc = GraphClient::with_transport(t);
+        prune_stale_comments_on(&gc, 90).await.unwrap();
+        let log = log.lock().unwrap().clone();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert_eq!(
+            mask_cutoff(&log[0]),
+            "USE theragraph; LOOKUP ON comments_on WHERE comments_on.commented_at < <CUTOFF> YIELD src(edge) AS src, dst(edge) AS dst, rank(edge) AS rank;"
+        );
+        assert_eq!(
+            log[1],
+            format!("USE theragraph; DELETE EDGE comments_on \"{USER_A}\" -> \"post:p1\" @ 1002855686531440931;")
+        );
+    }
+
+    #[tokio::test]
+    async fn golden_delete_batches_are_100_edges() {
+        let rows: Vec<_> = (0..250).map(|i| (q(USER_A), q(&format!("post:p{i}")), 0)).collect();
+        let (t, log) = CannedTransport::new(&table(&rows));
+        let gc = GraphClient::with_transport(t);
+        prune_stale_recommended_to(&gc, 30).await.unwrap();
+        let log = log.lock().unwrap().clone();
+        assert_eq!(log.len(), 4, "1 lookup + 3 delete batches");
+        assert_eq!(log[1].matches(" -> ").count(), 100);
+        assert_eq!(log[2].matches(" -> ").count(), 100);
+        assert_eq!(log[3].matches(" -> ").count(), 50);
+        assert!(log[3].ends_with("\"post:p249\" @ 0;"), "{}", log[3]);
+    }
+
+    #[tokio::test]
+    async fn no_stale_rows_means_no_delete() {
+        let (t, log) = CannedTransport::new(&table(&[]));
+        let gc = GraphClient::with_transport(t);
+        prune_stale_comments_on(&gc, 90).await.unwrap();
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+}

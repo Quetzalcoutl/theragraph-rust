@@ -160,18 +160,26 @@ pub(super) async fn seed_onboarding_preferences(
         let graph = Arc::clone(graph);
         let addr = req.user_address.clone();
         tokio::spawn(async move {
-            let vid = vid_user(&addr);
-            let query = format!("USE {space}; {upsert}",
-                space = SPACE_THERAGRAPH,
-                upsert = ensure_user_vertex_nql(&vid, &addr),
-            );
-            if let Err(e) = graph.raw_write(&query).await {
+            if let Err(e) = ensure_seeded_user_vertex(graph.as_ref(), &addr).await {
                 warn!("[seed_onboarding] user vertex upsert failed (CB open?): {e}");
             }
         });
     }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `INSERT VERTEX IF NOT EXISTS user ...` for an onboarding-seeded user.
+async fn ensure_seeded_user_vertex(
+    graph: &dyn crate::recommendation::graph_client::GraphTraversal,
+    addr: &str,
+) -> anyhow::Result<String> {
+    let vid = vid_user(addr);
+    let query = format!("USE {space}; {upsert}",
+        space = SPACE_THERAGRAPH,
+        upsert = ensure_user_vertex_nql(&vid, addr),
+    );
+    graph.raw_write(&query).await
 }
 
 /// Full-fidelity genesis seeding from DarkChamber eureka payload.
@@ -542,5 +550,28 @@ pub(super) async fn backfill_nft_tags(
             error!("backfill_nft_tags failed: {e:?}");
             Err(StatusCode::INTERNAL_SERVER_ERROR)
         }
+    }
+}
+
+#[cfg(test)]
+mod seeded_user_vertex_tests {
+    use super::*;
+    use crate::recommendation::graph_client::test_support::CannedTransport;
+    use crate::recommendation::graph_client::GraphClient;
+
+    const LOWER: &str = "0xab5801a7d398351b8be11c439e05c5b3259aec9b";
+
+    #[tokio::test]
+    async fn golden_ensure_seeded_user_vertex_for_a_lowercase_address() {
+        let (t, log) = CannedTransport::new("");
+        let gc = GraphClient::with_transport(t);
+        ensure_seeded_user_vertex(&gc, LOWER).await.unwrap();
+        let log = log.lock().unwrap().clone();
+        assert_eq!(
+            log,
+            vec![format!(
+                "USE theragraph; INSERT VERTEX IF NOT EXISTS user(id, username, followers_count, following_count, total_likes_given, total_posts) VALUES \"user:{LOWER}\":(\"{LOWER}\", \"\", 0, 0, 0, 0);"
+            )]
+        );
     }
 }

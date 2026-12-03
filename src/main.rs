@@ -743,3 +743,21 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
 }
+
+#[cfg(test)]
+mod schema_version_fetch_tests {
+    use super::*;
+    use recommendation::graph_client::test_support::CannedTransport;
+    use recommendation::graph_client::GraphClient;
+
+    #[tokio::test]
+    async fn golden_schema_version_fetch_statement() {
+        let (t, log) = CannedTransport::new("");
+        let graph: Arc<dyn recommendation::graph_client::GraphTraversal> = Arc::new(GraphClient::with_transport(t));
+        check_nebula_schema_version(&graph).await.unwrap();
+        assert_eq!(
+            log.lock().unwrap().clone(),
+            vec!["USE theragraph; FETCH PROP ON schema_meta \"schema_meta\" YIELD properties(vertex).version AS version;".to_string()]
+        );
+    }
+}
