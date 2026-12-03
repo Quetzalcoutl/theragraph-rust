@@ -135,7 +135,7 @@ async fn companion_erase_with_an_invalid_address_emits_nothing() {
 }
 
 #[tokio::test]
-async fn companion_erase_skips_hostile_rows_and_foreign_sources() {
+async fn companion_erase_refuses_hostile_rows_and_foreign_sources_and_deletes_nothing() {
     let mut g = FakeTasteGraph::new(&[("style_preference", &u(ADDR_A), "style:chill", "companion")]);
     g.extra_rows = vec![
         // someone else's edge, a quote, a semicolon, an unknown prefix, a non-vid, a short row
@@ -149,12 +149,13 @@ async fn companion_erase_skips_hostile_rows_and_foreign_sources() {
     ];
     let g = std::sync::Arc::new(g);
     let gc = GraphClient::with_transport(std::sync::Arc::clone(&g));
-    assert_eq!(gc.erase_companion_taste(ADDR_A).await.unwrap(), 1);
+    // a read with rows the parser refused is not a trustworthy read: an error (the handler answers 503),
+    // never "deleted 1", and not one delete statement: the good row waits for the retry
+    let err = gc.erase_companion_taste(ADDR_A).await.unwrap_err().to_string();
+    assert!(err.contains("unexpected shape"), "{err}");
     let d = deletes(&g);
-    assert_eq!(d.len(), 1, "{d:?}");
-    for bad in ["DROP", "style:other", "style:a;b", "post:p1", "evil", "bare", &u(ADDR_B)] {
-        assert!(!d[0].contains(bad), "{bad} reached a statement: {}", d[0]);
-    }
+    assert!(d.is_empty(), "{d:?}");
+    assert!(g.has("style_preference", &u(ADDR_A), "style:chill"));
 }
 
 #[tokio::test]
