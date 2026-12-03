@@ -346,7 +346,7 @@ pub(super) async fn write_genre_preferences(
         let addr = user_address.clone();
         let genre_slugs = req.genre_slugs.clone();
         tokio::spawn(async move {
-            graph.write_genre_preference_edges(&addr, &genre_slugs).await;
+            graph.replace_declared_genre_preferences(&addr, &genre_slugs).await;
         });
     }
 
@@ -360,19 +360,16 @@ pub(super) async fn write_genre_preferences(
     Ok(StatusCode::CREATED)
 }
 
-/// Turn the graph's slug -> confidence map into the response: strongest first,
-/// ties by slug so the order is stable, capped at `MAX_GENRE_SLUGS`.
-pub(super) fn genre_slugs_response(prefs: std::collections::HashMap<Box<str>, f32>) -> GenrePreferencesResponse {
-    let mut pairs: Vec<(Box<str>, f32)> = prefs.into_iter().collect();
-    pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
-    GenrePreferencesResponse { genre_slugs: pairs.into_iter().take(MAX_GENRE_SLUGS).map(|(s, _)| s.into_string()).collect() }
+/// The response for a person's declared genres: the graph's order (strongest first), capped at `MAX_GENRE_SLUGS`.
+pub(super) fn declared_slugs_response(slugs: Vec<String>) -> GenrePreferencesResponse {
+    GenrePreferencesResponse { genre_slugs: slugs.into_iter().take(MAX_GENRE_SLUGS).collect() }
 }
 
 /// GET /api/v1/genre-preferences/{user_address}
 ///
-/// Reads back the favorite genres `write_genre_preferences` stored, so the app can
-/// restore them onto a new device. Auth: internal API key. Without a graph
-/// (or when it fails) the list is empty, as for the other graph reads.
+/// Reads back the genres the person DECLARED (not companion-inferred ones), so the app can
+/// restore them onto a new device. Auth: internal API key. No graph configured: empty list.
+/// A graph that cannot be read: 503 (so the app retries rather than reading "none").
 pub(super) async fn get_genre_preferences(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -383,47 +380,42 @@ pub(super) async fn get_genre_preferences(
         return Err(StatusCode::BAD_REQUEST);
     }
     let address = user_address.to_lowercase();
-    let prefs = match state.graph {
-        Some(ref graph) => graph.get_genre_preferences(&address).await,
-        None => Default::default(),
+    let slugs = match state.graph {
+        Some(ref graph) => graph.get_declared_genre_slugs(&address).await.ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
+        None => Vec::new(),
     };
-    Ok(Json(genre_slugs_response(prefs)))
+    Ok(Json(declared_slugs_response(slugs)))
 }
 
 #[cfg(test)]
 mod genre_preferences_tests {
     use super::*;
-    use std::collections::HashMap;
 
-    fn prefs(pairs: &[(&str, f32)]) -> HashMap<Box<str>, f32> {
-        pairs.iter().map(|(s, c)| (Box::<str>::from(*s), *c)).collect()
+    fn v(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
-    fn strongest_first_then_slug() {
-        let r = genre_slugs_response(prefs(&[("b-house", 0.5), ("a-house", 0.5), ("trance", 0.9)]));
-        assert_eq!(r.genre_slugs, ["trance", "a-house", "b-house"]);
+    fn order_is_kept() {
+        assert_eq!(declared_slugs_response(v(&["trance", "a-house", "b-house"])).genre_slugs, ["trance", "a-house", "b-house"]);
     }
 
     #[test]
     fn empty_is_empty() {
-        assert!(genre_slugs_response(HashMap::new()).genre_slugs.is_empty());
+        assert!(declared_slugs_response(vec![]).genre_slugs.is_empty());
     }
 
     #[test]
-    fn capped_at_thirty_keeping_the_strongest() {
-        let many: Vec<(String, f32)> = (0..45).map(|i| (format!("g{i:02}"), i as f32)).collect();
-        let m: HashMap<Box<str>, f32> = many.iter().map(|(s, c)| (Box::<str>::from(s.as_str()), *c)).collect();
-        let r = genre_slugs_response(m);
+    fn capped_at_thirty_keeping_the_first() {
+        let many: Vec<String> = (0..45).map(|i| format!("g{i:02}")).collect();
+        let r = declared_slugs_response(many);
         assert_eq!(r.genre_slugs.len(), 30);
-        assert_eq!(r.genre_slugs[0], "g44");
-        assert_eq!(r.genre_slugs[29], "g15");
+        assert_eq!(r.genre_slugs[29], "g29");
     }
 
     #[test]
     fn response_shape_is_genre_slugs() {
-        let r = genre_slugs_response(prefs(&[("x", 1.0)]));
-        assert_eq!(serde_json::to_string(&r).unwrap(), r#"{"genre_slugs":["x"]}"#);
+        assert_eq!(serde_json::to_string(&declared_slugs_response(v(&["x"]))).unwrap(), r#"{"genre_slugs":["x"]}"#);
     }
 }
 

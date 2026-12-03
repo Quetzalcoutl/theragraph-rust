@@ -311,3 +311,121 @@ fn parse_nebula_table_handles_null_scores() {
     assert_eq!(nft2.unwrap().1, 0.0, "NULL score should map to 0.0");
     assert_eq!(results.len(), 3, "all three rows should be parsed");
 }
+
+// ── Declared favourite genres: read only "declared", replace on write ───────
+
+mod declared_genres {
+    use super::*;
+    use crate::recommendation::graph_client::edges::{declared_genre_slugs_query, delete_declared_genre_edges_nql};
+    use crate::recommendation::schema_consts::{EDGE_GENRE_PREFERENCE, PROP_CONFIDENCE, PROP_SIGNAL_SOURCE};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    #[test]
+    fn declared_read_query_filters_on_source() {
+        assert_eq!(
+            declared_genre_slugs_query("usr:0xa"),
+            format!(
+                "USE {space};\nGO FROM \"usr:0xa\" OVER {e} WHERE {e}.{src} == \"declared\" \
+                 YIELD dst(edge) AS genre_vid, {e}.{conf} AS conf\n| ORDER BY conf DESC\n  LIMIT 50;",
+                space = SPACE_THERAGRAPH, e = EDGE_GENRE_PREFERENCE, src = PROP_SIGNAL_SOURCE, conf = PROP_CONFIDENCE
+            )
+        );
+    }
+
+    #[test]
+    fn delete_statement_some_removed() {
+        let got = delete_declared_genre_edges_nql("usr:0xa", &["deep-house".to_string(), "trance".to_string()]).unwrap();
+        assert_eq!(
+            got,
+            format!(
+                "USE {space};\nDELETE EDGE {e} \"usr:0xa\" -> \"genre:deep-house\", \"usr:0xa\" -> \"genre:trance\";",
+                space = SPACE_THERAGRAPH, e = EDGE_GENRE_PREFERENCE
+            )
+        );
+    }
+
+    #[test]
+    fn delete_statement_none_removed_is_no_statement() {
+        assert_eq!(delete_declared_genre_edges_nql("usr:0xa", &[]), None);
+    }
+
+    #[test]
+    fn delete_statement_all_removed_names_every_edge() {
+        let all: Vec<String> = (0..30).map(|i| format!("g{i}")).collect();
+        let got = delete_declared_genre_edges_nql("usr:0xa", &all).unwrap();
+        assert_eq!(got.matches("-> \"genre:").count(), 30);
+        assert!(got.ends_with(';'));
+    }
+
+    #[test]
+    fn delete_statement_sanitises_slugs_like_the_upsert_and_skips_empties() {
+        let got = delete_declared_genre_edges_nql("usr:0xa", &["Deep House\"; DROP".to_string(), "!!!".to_string()]).unwrap();
+        assert!(!got.contains("DROP"), "{got}");
+        assert_eq!(got.matches("-> \"genre:").count(), 1, "{got}");
+        assert_eq!(delete_declared_genre_edges_nql("usr:0xa", &["!!!".to_string()]), None);
+    }
+
+    /// A tiny in-memory stand-in for the genre_preference edges of ONE user: understands exactly the three statements the genre code emits.
+    struct FakeGenreGraph {
+        edges: Mutex<BTreeMap<String, (String, f32)>>,
+    }
+    impl FakeGenreGraph {
+        fn with(rows: &[(&str, &str)]) -> Self {
+            Self { edges: Mutex::new(rows.iter().map(|(v, s)| (v.to_string(), (s.to_string(), 1.0))).collect()) }
+        }
+        fn vids_in(q: &str) -> Vec<String> {
+            q.split("-> \"").skip(1).filter_map(|p| p.split('"').next()).map(str::to_string).collect()
+        }
+    }
+    impl crate::recommendation::graph_transport::GraphTransport for FakeGenreGraph {
+        fn execute(&self, q: &str) -> impl std::future::Future<Output = anyhow::Result<String>> + Send {
+            let mut edges = self.edges.lock().unwrap();
+            let out = if q.contains("UPSERT EDGE ON") {
+                let source = if q.contains("= \"declared\"") { "declared" } else { "companion" };
+                for v in Self::vids_in(q) { edges.insert(v, (source.to_string(), 1.0)); }
+                String::new()
+            } else if q.contains("DELETE EDGE") {
+                for v in Self::vids_in(q) { edges.remove(&v); }
+                String::new()
+            } else if q.contains("GO FROM") {
+                let only_declared = q.contains("== \"declared\"");
+                let mut s = String::from("+---+---+\n| genre_vid | conf |\n+---+---+\n");
+                for (v, (src, c)) in edges.iter() {
+                    if only_declared && src != "declared" { continue; }
+                    s.push_str(&format!("| \"{v}\" | {c:.1} |\n"));
+                }
+                s
+            } else { String::new() };
+            async move { Ok(out) }
+        }
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
+
+    #[tokio::test]
+    async fn replacing_drops_removed_declared_keeps_companion_and_reads_only_declared() {
+        let gc = GraphClient::with_transport(FakeGenreGraph::with(&[("genre:a", "declared"), ("genre:b", "declared"), ("genre:c", "declared"), ("genre:7", "companion")]));
+        gc.replace_declared_genre_edges(ADDR_A, &strs(&["a", "b"])).await;
+        assert_eq!(gc.get_declared_genre_slugs(ADDR_A).await.unwrap(), strs(&["a", "b"]));
+        // the companion edge is still there, and the recommender's own read still sees it
+        let all = gc.get_genre_preferences(ADDR_A).await.unwrap();
+        assert!(all.contains_key("7") && all.contains_key("a") && !all.contains_key("c"), "{all:?}");
+    }
+
+    #[tokio::test]
+    async fn replacing_with_an_empty_list_removes_every_declared_edge_only() {
+        let gc = GraphClient::with_transport(FakeGenreGraph::with(&[("genre:a", "declared"), ("genre:7", "companion")]));
+        gc.replace_declared_genre_edges(ADDR_A, &[]).await;
+        assert!(gc.get_declared_genre_slugs(ADDR_A).await.unwrap().is_empty());
+        assert!(gc.get_genre_preferences(ADDR_A).await.unwrap().contains_key("7"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_deletes_nothing() {
+        // The declared read fails (always-fail transport): no DELETE is attempted and nothing panics.
+        let gc = GraphClient::with_transport(FailingTransport::always_fail());
+        gc.replace_declared_genre_edges(ADDR_A, &strs(&["a"])).await;
+        assert!(gc.get_declared_genre_slugs(ADDR_A).await.is_err());
+    }
+}

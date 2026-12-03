@@ -190,6 +190,12 @@ pub trait GraphTraversal: Send + Sync {
     /// (up to 30 kebab-case slugs; caller is responsible for the cap).
     /// Best-effort; never propagates.
     async fn write_genre_preference_edges(&self, user: &str, genre_slugs: &[String]);
+    /// REPLACE the user's DECLARED favourite genres: upsert `genre_slugs`, delete declared edges
+    /// no longer listed, never touch companion-inferred edges. Best-effort; never propagates.
+    async fn replace_declared_genre_preferences(&self, user: &str, genre_slugs: &[String]);
+    /// The slugs the user declared (not companion-inferred), strongest first; None when the graph
+    /// could not be read (so callers can tell "none" from "unknown").
+    async fn get_declared_genre_slugs(&self, user_address: &str) -> Option<Vec<String>>;
 }
 
 // ── Transport seam: see graph_transport.rs ───────────────────────────────────
@@ -694,6 +700,17 @@ impl<T: GraphTransport + 'static> GraphTraversal for GraphClient<T> {
 
     async fn write_genre_preference_edges(&self, user: &str, genre_slugs: &[String]) {
         GraphClient::write_genre_preference_edges(self, user, genre_slugs).await;
+    }
+
+    async fn replace_declared_genre_preferences(&self, user: &str, genre_slugs: &[String]) {
+        GraphClient::replace_declared_genre_edges(self, user, genre_slugs).await;
+    }
+
+    async fn get_declared_genre_slugs(&self, user_address: &str) -> Option<Vec<String>> {
+        match GraphClient::get_declared_genre_slugs(self, user_address).await {
+            Ok(v) => Some(v),
+            Err(e) => { warn!("GraphTraversal::get_declared_genre_slugs failed: {e}"); None }
+        }
     }
 }
 

@@ -474,6 +474,32 @@ impl<T: GraphTransport> GraphClient<T> {
         self.mark_vertices_seen(usr_vid, String::new());
     }
 
+    /// REPLACE a user's DECLARED favourite genres with `genre_slugs`: upsert the submitted
+    /// slugs (as `write_genre_preference_edges`), then delete the user's `declared`
+    /// `genre_preference` edges whose slug is no longer submitted. Edges with any other
+    /// `source` (companion-inferred) are never read for deletion, so never touched. If the
+    /// declared set cannot be read, nothing is deleted. Best-effort; never propagates errors.
+    pub async fn replace_declared_genre_edges(&self, user: &str, genre_slugs: &[String]) {
+        self.write_genre_preference_edges(user, genre_slugs).await;
+        let user = normalize_address(user);
+        if is_safe_address(&user) {
+            let kept: std::collections::HashSet<String> = genre_slugs.iter().filter_map(|s| sanitize_genre_slug(s)).collect();
+            match self.get_declared_genre_slugs(&user).await {
+                Ok(declared) => {
+                    let removed: Vec<String> = declared.into_iter().filter(|s| !kept.contains(s)).collect();
+                    if let Some(query) = delete_declared_genre_edges_nql(&vid_user(&user), &removed) {
+                        self.execute_write_or_dlq("genre_preference_edge_delete", &user, "declared_genres", &query).await;
+                    }
+                }
+                Err(e) => warn!("replace_declared_genre_edges: could not read declared genres, nothing deleted: {e}"),
+            }
+        }
+        // The recommender's cached read of this user's genre preferences is now stale.
+        if let Some(ref cache) = self.cache {
+            cache.delete_genre_preferences(&user).await;
+        }
+    }
+
     /// Insert a `comments_on` edge.
     pub async fn write_comments_on(
         &self,
@@ -656,4 +682,29 @@ impl<T: GraphTransport> GraphClient<T> {
         let pid_vid = vid_post(post_id);
         self.delete_edge("delete_bookmark_edge", EDGE_BOOKMARKED, &usr_vid, &pid_vid).await;
     }
+}
+
+/// nGQL that reads the slugs a user DECLARED (`source == "declared"`), strongest first. Companion-inferred edges are excluded.
+pub(crate) fn declared_genre_slugs_query(usr_vid: &str) -> String {
+    format!(
+        "USE {space};\nGO FROM \"{usr_vid}\" OVER {e} WHERE {e}.{src} == \"declared\" \
+         YIELD dst(edge) AS genre_vid, {e}.{conf} AS conf\n| ORDER BY conf DESC\n  LIMIT 50;",
+        space = SPACE_THERAGRAPH,
+        e = EDGE_GENRE_PREFERENCE,
+        src = PROP_SIGNAL_SOURCE,
+        conf = PROP_CONFIDENCE,
+    )
+}
+
+/// One `DELETE EDGE` for the named genre slugs of a user, or None when there is nothing to delete. Slugs are re-sanitised exactly as the upsert does; ones that sanitise to nothing are skipped.
+pub(crate) fn delete_declared_genre_edges_nql(usr_vid: &str, slugs: &[String]) -> Option<String> {
+    let edges: Vec<String> = slugs
+        .iter()
+        .filter_map(|s| sanitize_genre_slug(s))
+        .map(|s| format!("\"{usr_vid}\" -> \"{}\"", vid_genre(&s)))
+        .collect();
+    if edges.is_empty() {
+        return None;
+    }
+    Some(format!("USE {SPACE_THERAGRAPH};\nDELETE EDGE {EDGE_GENRE_PREFERENCE} {};", edges.join(", ")))
 }

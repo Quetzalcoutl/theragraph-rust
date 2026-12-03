@@ -660,6 +660,19 @@ GO FROM "{addr_vid}" OVER {e_genre}
         Ok(result)
     }
 
+    /// The genre slugs this user DECLARED (edges with `source == "declared"`), strongest first.
+    /// Uncached on purpose and separate from `get_genre_preferences` (the recommender's read, which
+    /// also sees companion-inferred edges): this one backs the favourites the person sees and restores.
+    pub async fn get_declared_genre_slugs(&self, user_address: &str) -> Result<Vec<String>> {
+        let user_address = checked_address(user_address, "get_declared_genre_slugs")?;
+        let query = super::edges::declared_genre_slugs_query(&vid_user(&user_address));
+        let output = self.execute_query_uncached(&query).await?;
+        Ok(parse_nebula_table(&output, 1, 2)
+            .into_iter()
+            .filter_map(|(vid, _)| vid.strip_prefix("genre:").map(str::to_string))
+            .collect())
+    }
+
     /// Batch-write `recommended_to` edges for a set of served NFTs.
     ///
     /// Called after the engine computes and returns a feed. Each edge records
