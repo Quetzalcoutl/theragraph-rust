@@ -316,7 +316,9 @@ fn parse_nebula_table_handles_null_scores() {
 
 mod declared_genres {
     use super::*;
-    use crate::recommendation::graph_client::edges::{declared_genre_slugs_query, delete_declared_genre_edges_nql};
+    use crate::recommendation::graph_client::edges::declared_genre_slugs_query;
+    use crate::recommendation::graph_client::nql::delete_declared_genres;
+    use crate::recommendation::schema_consts::{GenreSlug, ValidAddr};
     use crate::recommendation::schema_consts::{EDGE_GENRE_PREFERENCE, PROP_CONFIDENCE, PROP_SIGNAL_SOURCE};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
@@ -333,13 +335,16 @@ mod declared_genres {
         );
     }
 
+    fn slugs(v: &[&str]) -> Vec<GenreSlug> { v.iter().filter_map(|s| GenreSlug::sanitize(s)).collect() }
+
     #[test]
     fn delete_statement_some_removed() {
-        let got = delete_declared_genre_edges_nql("usr:0xa", &["deep-house".to_string(), "trance".to_string()]).unwrap();
+        let a = ValidAddr::strict(ADDR_A).unwrap();
+        let got = delete_declared_genres(&a, &slugs(&["deep-house", "trance"])).unwrap();
         assert_eq!(
             got,
             format!(
-                "USE {space};\nDELETE EDGE {e} \"usr:0xa\" -> \"genre:deep-house\", \"usr:0xa\" -> \"genre:trance\";",
+                "USE {space};\nDELETE EDGE {e} \"user:{ADDR_A}\" -> \"genre:deep-house\", \"user:{ADDR_A}\" -> \"genre:trance\";",
                 space = SPACE_THERAGRAPH, e = EDGE_GENRE_PREFERENCE
             )
         );
@@ -347,23 +352,28 @@ mod declared_genres {
 
     #[test]
     fn delete_statement_none_removed_is_no_statement() {
-        assert_eq!(delete_declared_genre_edges_nql("usr:0xa", &[]), None);
+        assert_eq!(delete_declared_genres(&ValidAddr::strict(ADDR_A).unwrap(), &[]), None);
     }
 
     #[test]
     fn delete_statement_all_removed_names_every_edge() {
-        let all: Vec<String> = (0..30).map(|i| format!("g{i}")).collect();
-        let got = delete_declared_genre_edges_nql("usr:0xa", &all).unwrap();
+        let all: Vec<GenreSlug> = (0..30).filter_map(|i| GenreSlug::sanitize(&format!("g{i}"))).collect();
+        let got = delete_declared_genres(&ValidAddr::strict(ADDR_A).unwrap(), &all).unwrap();
         assert_eq!(got.matches("-> \"genre:").count(), 30);
         assert!(got.ends_with(';'));
     }
 
     #[test]
     fn delete_statement_sanitises_slugs_like_the_upsert_and_skips_empties() {
-        let got = delete_declared_genre_edges_nql("usr:0xa", &["Deep House\"; DROP".to_string(), "!!!".to_string()]).unwrap();
-        assert!(!got.contains("DROP"), "{got}");
+        // A slug that sanitises to nothing never becomes a GenreSlug, so it cannot reach the statement.
+        let got = delete_declared_genres(
+            &ValidAddr::strict(ADDR_A).unwrap(),
+            &slugs(&["Deep House\"; DROP", "!!!"]),
+        )
+        .unwrap();
+        assert!(!got.contains("\"; DROP"), "{got}");
         assert_eq!(got.matches("-> \"genre:").count(), 1, "{got}");
-        assert_eq!(delete_declared_genre_edges_nql("usr:0xa", &["!!!".to_string()]), None);
+        assert_eq!(delete_declared_genres(&ValidAddr::strict(ADDR_A).unwrap(), &slugs(&["!!!"])), None);
     }
 
     /// A tiny in-memory stand-in for the genre_preference edges of ONE user: understands exactly the three statements the genre code emits.

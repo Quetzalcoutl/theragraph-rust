@@ -9,13 +9,13 @@ pub use super::graph_transport::{GraphTransport, NebulaConsoleTransport};
 use super::graph_transport::NebulaPoolTransport;
 
 use super::cache::RecCache;
-use super::schema_consts::SPACE_THERAGRAPH;
 use super::graph_dlq;
 
 mod circuit_breaker;
 use circuit_breaker::{CircuitBreaker, run_circuit_breaker};
 
 mod edges;
+pub(crate) mod nql;
 mod traversal;
 
 // ── GraphTraversal trait ──────────────────────────────────────────────────────
@@ -505,45 +505,6 @@ impl<T: GraphTransport> GraphClient<T> {
                 tokio::join!(cache.mark_vertex_seen(&vid_a), cache.mark_vertex_seen(&vid_b));
             });
         }
-    }
-
-    /// Shared scaffold for `INSERT EDGE [IF NOT EXISTS] type(props) VALUES
-    /// src -> dst[@rank]:(vals);` — the shape common to write_follows_edge,
-    /// write_comments_on, write_likes_edge, write_purchases_edge, and
-    /// write_bookmark_edge. Deliberately NOT used by write_view_event or
-    /// write_creator_affinity: those use `UPSERT EDGE ON ... SET x = x + delta`
-    /// accumulator syntax, a structurally different statement this helper
-    /// does not (and should not be made to) express.
-    async fn write_edge(
-        &self,
-        op: &'static str,
-        edge_type: &'static str,
-        if_not_exists: bool,
-        src_vid: &str,
-        src_upsert: String,
-        dst_vid: &str,
-        dst_upsert: String,
-        rank: Option<i64>,
-        props: &str,
-        values: &str,
-    ) {
-        let kw = if if_not_exists { "INSERT EDGE IF NOT EXISTS" } else { "INSERT EDGE" };
-        let rank_sfx = rank.map(|r| format!("@{r}")).unwrap_or_default();
-        let query = format!(
-            "USE {space};\n{src_upsert}\n{dst_upsert}\n{kw} {edge_type}({props}) VALUES \"{src_vid}\" -> \"{dst_vid}\"{rank_sfx}:({values});",
-            space = SPACE_THERAGRAPH,
-        );
-        self.execute_write_or_dlq(op, src_vid, dst_vid, &query).await;
-    }
-
-    /// Shared scaffold for `DELETE EDGE type src -> dst;` — used by
-    /// delete_follows_edge and delete_bookmark_edge.
-    async fn delete_edge(&self, op: &'static str, edge_type: &'static str, src_vid: &str, dst_vid: &str) {
-        let query = format!(
-            "USE {space};\nDELETE EDGE {edge_type} \"{src_vid}\" -> \"{dst_vid}\";",
-            space = SPACE_THERAGRAPH,
-        );
-        self.execute_write_or_dlq(op, src_vid, dst_vid, &query).await;
     }
 }
 

@@ -92,7 +92,7 @@ Empty set (time spent 123/456 us)\n";
 
     #[test]
     fn vid_genre_formats_correctly() {
-        assert_eq!(vid_genre("deep-house"), "genre:deep-house");
+        assert_eq!(vid_genre(&GenreSlug::sanitize("deep-house").unwrap()), "genre:deep-house");
     }
 
     #[test]

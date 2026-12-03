@@ -11,6 +11,11 @@
 //! stays within that bound, catching oversized inputs at write time rather
 //! than letting Nebula silently truncate them.
 
+mod typed;
+pub(crate) use typed::{
+    CommentPreview, EventId, GenreSlug, PostId, ReactionType, StyleTag, TimeContext, ValidAddr,
+};
+
 // ── Space ─────────────────────────────────────────────────────────────────────
 
 /// NebulaGraph space that owns all TheraGraph vertices and edges.
@@ -193,6 +198,9 @@ const VID_MAX_LEN: usize = 64;
 
 /// Build a user VID: `"user:{addr}"`.
 ///
+/// Takes a raw `&str`: the caller owns input safety. Code that builds statements
+/// should hold a `ValidAddr` and call `ValidAddr::vid()` instead (see `typed`).
+///
 /// Asserts in debug builds that `"user:" + addr` fits within FIXED_STRING(128),
 /// catching oversized inputs at the write-path boundary instead of silently
 /// truncating them inside Nebula.
@@ -212,14 +220,14 @@ pub fn vid_user(addr: &str) -> String {
 
 /// Build a genre VID: `"genre:{slug}"`.
 ///
-/// `slug` must already be sanitized (see `sanitize_genre_slug`) — this function
-/// does not re-validate, matching `vid_user`'s contract where the caller owns
-/// input safety. Replaces the old opaque `format!("genre:{genre_id}")` numeric-id
-/// VID format: the canonical genre identifier across the whole system (NFT
-/// content tags, listener-declared preferences, and companion-signal writes) is
-/// now a kebab-case slug string, never a numeric id.
+/// Takes a `GenreSlug` (only constructible through `sanitize_genre_slug`), so a raw
+/// `&str` can no longer reach a genre VID. Replaces the old opaque
+/// `format!("genre:{genre_id}")` numeric-id VID format: the canonical genre
+/// identifier across the whole system (NFT content tags, listener-declared
+/// preferences) is a kebab-case slug string.
 #[inline]
-pub fn vid_genre(slug: &str) -> String {
+pub(crate) fn vid_genre(slug: &GenreSlug) -> String {
+    let slug = slug.as_str();
     debug_assert!(
         slug.len() + 6 <= VID_MAX_LEN,
         "genre VID too long: 'genre:{}' ({} bytes) exceeds FIXED_STRING({VID_MAX_LEN})",

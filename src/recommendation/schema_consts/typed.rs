@@ -1,0 +1,306 @@
+//! Validated newtypes for every value that is interpolated into an nGQL string.
+//!
+//! The only way to obtain one of these is through the validators in
+//! `schema_consts` (`is_safe_address`, `is_safe_post_vid_id`, `is_safe_id`,
+//! `sanitize_genre_slug`, `resolve_time_context`, ...). The statement builders
+//! in `graph_client::nql` accept ONLY these types, so a value that never went
+//! through its validator cannot reach a statement.
+//!
+//! # The rule for code that still builds nGQL by hand
+//! `vid_user` / `vid_post` / `ensure_*_vertex_nql` still take `&str` because the
+//! un-migrated sites (see `graph_client::nql` module docs) pass raw input. A
+//! raw `&str` must be validated by the matching validator IMMEDIATELY before it
+//! is interpolated, and new code should not hand-build statements at all: add a
+//! builder to `graph_client::nql` instead. `vid_genre` has no raw form any more.
+//! The migrated files are held to this by `migrated_files_have_no_raw_vid_calls`.
+
+use super::{
+    is_safe_address, is_safe_id, is_safe_post_vid_id, resolve_time_context, sanitize_genre_slug,
+    vid_genre, vid_post, vid_user,
+};
+
+/// A lowercase `0x` + 40 hex user address (the user VID is `user:{addr}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidAddr(String);
+
+impl ValidAddr {
+    /// Lowercase first, then validate (EIP-55 checksummed input is accepted).
+    /// This is what the REST-path writers have always done.
+    pub(crate) fn normalizing(raw: &str) -> Option<Self> {
+        let lower = crate::recommendation::graph_client::normalize_address(raw);
+        is_safe_address(&lower).then_some(Self(lower))
+    }
+
+    /// Validate as-is: mixed case is REJECTED. This is what the Kafka-path
+    /// `graph_sync` writers have always done.
+    #[allow(dead_code)] // used by event_processor::graph_sync, which only the bin crate compiles
+    pub(crate) fn strict(raw: &str) -> Option<Self> {
+        is_safe_address(raw).then(|| Self(raw.to_string()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// `user:{addr}`
+    pub(crate) fn vid(&self) -> String {
+        vid_user(&self.0)
+    }
+}
+
+/// A post/NFT id that is safe inside a `post:{id}` VID and a string literal.
+/// Keeps the id as given: the vertex `id` property is the raw id, the VID is
+/// `vid_post(raw)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PostId(String);
+
+impl PostId {
+    /// The standard rule: `is_safe_post_vid_id` (no `:`, at most 59 chars).
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        is_safe_post_vid_id(raw).then(|| Self(raw.to_string()))
+    }
+
+    /// The looser rule `write_vid_watch_edge` has always used: `is_safe_id`
+    /// (allows `:` and up to 128 chars). Kept ONLY to leave that writer's
+    /// behaviour byte-identical; it is a candidate for tightening to `parse`.
+    pub(crate) fn parse_lenient(raw: &str) -> Option<Self> {
+        is_safe_id(raw).then(|| Self(raw.to_string()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// `post:{id}` (idempotent on an existing `post:` prefix).
+    pub(crate) fn vid(&self) -> String {
+        vid_post(&self.0)
+    }
+}
+
+/// An event / transaction id that is safe inside a string literal (`is_safe_id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EventId(String);
+
+impl EventId {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        is_safe_id(raw).then(|| Self(raw.to_string()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A sanitised kebab-case genre slug (`sanitize_genre_slug`). Infallible to
+/// embed; `sanitize` returns `None` for input that normalises to nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GenreSlug(String);
+
+impl GenreSlug {
+    pub(crate) fn sanitize(raw: &str) -> Option<Self> {
+        sanitize_genre_slug(raw).map(Self)
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// `genre:{slug}`
+    pub(crate) fn vid(&self) -> String {
+        vid_genre(self)
+    }
+}
+
+/// A companion-signal `time_context` safe inside a string literal.
+/// Empty input resolves to "anytime" (`resolve_time_context`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TimeContext(String);
+
+impl TimeContext {
+    pub(crate) fn resolve(raw: &str) -> Option<Self> {
+        resolve_time_context(raw).map(|v| Self(v.to_string()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A companion style tag reduced to `[alphanumeric|-]`, 1..=32 bytes, for the
+/// `style:{tag}` VID. This is the filter `write_companion_preference_edges`
+/// has always applied inline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StyleTag(String);
+
+impl StyleTag {
+    pub(crate) fn sanitize(raw: &str) -> Option<Self> {
+        let safe: String = raw.chars().filter(|c| c.is_alphanumeric() || *c == '-').collect();
+        if safe.is_empty() || safe.len() > 32 {
+            return None;
+        }
+        Some(Self(safe))
+    }
+
+    /// `style:{tag}`
+    pub(crate) fn vid(&self) -> String {
+        format!("style:{}", self.0)
+    }
+}
+
+/// Comment text reduced to alphanumerics and spaces, at most 120 chars: nothing
+/// that can break out of an nGQL string literal survives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommentPreview(String);
+
+impl CommentPreview {
+    pub(crate) fn sanitize(raw: &str) -> Self {
+        Self(raw.chars().filter(|c| c.is_alphanumeric() || *c == ' ').take(120).collect())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A reaction type safe inside a string literal (`is_safe_id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReactionType(String);
+
+impl ReactionType {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        is_safe_id(raw).then(|| Self(raw.to_string()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GOOD_ADDR: &str = "0xab5801a7d398351b8be11c439e05c5b3259aec9b";
+
+    /// Everything `is_safe_address` rejects (after the normalising step, for `normalizing`).
+    fn hostile_addresses() -> Vec<String> {
+        vec![
+            "".into(), "0x".into(), "0xabc".into(),
+            "ab5801a7d398351b8be11c439e05c5b3259aec9b".into(),          // no 0x
+            "0xab5801a7d398351b8be11c439e05c5b3259aec9".into(),          // 41 chars
+            "0xab5801a7d398351b8be11c439e05c5b3259aec9bb".into(),        // 43 chars
+            // NOTE: "0xzb58..." (lowercase non-hex letters) is accepted by `is_safe_address`
+            // today; the rule is deliberately NOT tightened here (see the stage-1 report).
+            "0xab5801a7d398351b8be11c439e05c5b3259aec9\"".into(),        // quote
+            "0xab5801a7d398351b8be11c439e05c5b3259aec9\\".into(),        // backslash
+            "0xab5801a7d398351b8be11c439e05c5b3259aec9\n".into(),        // newline
+            "0xab5801a7d398351b8be11c439e05c5b3259aec9;".into(),
+            "0xab5801a7d398351b8be11c439e05c5b3259aec\u{e9}".into(),     // non-ASCII
+            "x\"; DROP SPACE theragraph; --".into(),
+        ]
+    }
+
+    #[test]
+    fn valid_addr_accepts_a_good_address_and_builds_the_vid() {
+        let a = ValidAddr::strict(GOOD_ADDR).unwrap();
+        assert_eq!(a.as_str(), GOOD_ADDR);
+        assert_eq!(a.vid(), format!("user:{GOOD_ADDR}"));
+        assert_eq!(ValidAddr::normalizing(GOOD_ADDR), Some(a));
+    }
+
+    #[test]
+    fn valid_addr_strict_rejects_checksummed_but_normalizing_accepts_it() {
+        let mixed = "0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B";
+        assert!(ValidAddr::strict(mixed).is_none());
+        assert_eq!(ValidAddr::normalizing(mixed).unwrap().as_str(), GOOD_ADDR);
+    }
+
+    #[test]
+    fn valid_addr_rejects_every_hostile_address() {
+        for bad in hostile_addresses() {
+            assert!(ValidAddr::strict(&bad).is_none(), "strict accepted {bad:?}");
+            assert!(ValidAddr::normalizing(&bad).is_none(), "normalizing accepted {bad:?}");
+        }
+    }
+
+    fn hostile_ids() -> Vec<String> {
+        vec![
+            "a\"b".into(), "a'b".into(), "a\\b".into(), "a\nb".into(), "a;b".into(), "a b".into(),
+            "x\"; DROP SPACE theragraph; --".into(), "caf\u{e9}".into(), "a`b".into(), "a,b".into(),
+        ]
+    }
+
+    #[test]
+    fn post_id_standard_rejects_every_hostile_value() {
+        let mut bad = hostile_ids();
+        bad.extend(["post:abc".into(), "user:0xabc".into(), "a:b".into(), "a".repeat(60)]);
+        for b in bad {
+            assert!(PostId::parse(&b).is_none(), "accepted {b:?}");
+        }
+        let ok = PostId::parse("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        assert_eq!(ok.vid(), "post:550e8400-e29b-41d4-a716-446655440000");
+        assert!(PostId::parse(&"a".repeat(59)).is_some());
+    }
+
+    #[test]
+    fn post_id_lenient_matches_is_safe_id_exactly() {
+        for b in hostile_ids() {
+            assert!(PostId::parse_lenient(&b).is_none(), "accepted {b:?}");
+        }
+        assert!(PostId::parse_lenient(&"a".repeat(129)).is_none());
+        // the documented looseness: ':' and up to 128 chars pass, the vid stays idempotent
+        let p = PostId::parse_lenient("post:abc").unwrap();
+        assert_eq!(p.as_str(), "post:abc");
+        assert_eq!(p.vid(), "post:abc");
+    }
+
+    #[test]
+    fn event_id_and_reaction_type_reject_every_hostile_value() {
+        for b in hostile_ids() {
+            assert!(EventId::parse(&b).is_none(), "event accepted {b:?}");
+            assert!(ReactionType::parse(&b).is_none(), "reaction accepted {b:?}");
+        }
+        assert!(EventId::parse(&"a".repeat(129)).is_none());
+        assert_eq!(EventId::parse("0xdead-beef_1:2").unwrap().as_str(), "0xdead-beef_1:2");
+        assert_eq!(ReactionType::parse("love").unwrap().as_str(), "love");
+    }
+
+    #[test]
+    fn genre_slug_sanitises_and_builds_the_vid() {
+        assert_eq!(GenreSlug::sanitize("Deep House").unwrap().vid(), "genre:deep-house");
+        for junk in ["", "!!!", "   ", "\"\"", ";;"] {
+            assert!(GenreSlug::sanitize(junk).is_none(), "{junk:?}");
+        }
+        let s = GenreSlug::sanitize("Deep House\"; DROP").unwrap();
+        assert_eq!(s.as_str(), "deep-house-drop");
+        assert!(GenreSlug::sanitize(&"a-".repeat(40)).unwrap().as_str().len() <= 32);
+    }
+
+    #[test]
+    fn time_context_rejects_every_hostile_value_and_defaults_empty() {
+        let long = "a".repeat(33);
+        for v in [
+            "morning\\", "mor\\ning", "mor\"ning", "morning\n", "a;b", "x\"; DROP SPACE theragraph; --",
+            "ma\u{f1}ana", "\u{591c}", "Morning", "a b", long.as_str(),
+        ] {
+            assert!(TimeContext::resolve(v).is_none(), "{v:?}");
+        }
+        assert_eq!(TimeContext::resolve("").unwrap().as_str(), "anytime");
+        assert_eq!(TimeContext::resolve("late_night").unwrap().as_str(), "late_night");
+    }
+
+    #[test]
+    fn style_tag_keeps_only_safe_characters_and_the_32_byte_cap() {
+        assert_eq!(StyleTag::sanitize("ch\"ill; --").unwrap().vid(), "style:chill--");
+        assert!(StyleTag::sanitize("\"\";").is_none());
+        assert!(StyleTag::sanitize("").is_none());
+        assert!(StyleTag::sanitize(&"a".repeat(33)).is_none());
+        assert!(StyleTag::sanitize(&"a".repeat(32)).is_some());
+    }
+
+    #[test]
+    fn comment_preview_strips_everything_that_could_break_a_literal() {
+        assert_eq!(CommentPreview::sanitize("nice \"post\"; DROP\\ \n!").as_str(), "nice post DROP ");
+        assert_eq!(CommentPreview::sanitize(&"a".repeat(200)).as_str().len(), 120);
+    }
+}

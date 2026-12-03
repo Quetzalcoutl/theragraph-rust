@@ -1,0 +1,440 @@
+//! The one place that turns validated, typed inputs into nGQL write statements.
+//!
+//! Every function here takes ONLY the newtypes from `schema_consts::typed`
+//! (`ValidAddr`, `PostId`, `EventId`, `GenreSlug`, `TimeContext`, ...), so a value
+//! that skipped its validator cannot reach a statement, and each function owns
+//! the `USE {space};` preamble, the vertex-ensure prefix, the VIDs and the
+//! escaping/shape of the statement. The exact emitted text is pinned by the
+//! golden tests in `graph_client/tests.rs` and `graph_sync/tests.rs`.
+//!
+//! "Seen" flags: a `(&id, true)` pair means the vertex is already confirmed in
+//! Nebula (Redis bloom filter), so its `INSERT VERTEX IF NOT EXISTS` prefix is
+//! omitted. Writers without a bloom filter pass `false`.
+//!
+//! # Not migrated yet (stage 2)
+//! Statements still hand-built outside this module, each validating its raw
+//! `&str` inline: `graph_client/traversal.rs` (all read queries, plus
+//! `declared_genre_slugs_query` in `edges.rs`), `recommendation/updater.rs`,
+//! `api/profile.rs`, `main.rs`, `graph_dlq.rs`, the `GraphTraversal::raw_write`
+//! escape hatch, and `graph_sync/{social,engagement,content}_ops.rs`.
+
+use crate::recommendation::schema_consts::{
+    comment_rank, ensure_post_vertex_nql, ensure_user_vertex_nql, CommentPreview, EventId,
+    GenreSlug, PostId, ReactionType, StyleTag, TimeContext, ValidAddr, EDGE_BOOKMARKED,
+    EDGE_COMMENTS_ON, EDGE_CREATOR_AFFINITY, EDGE_FOLLOWS, EDGE_GENRE_PREFERENCE, EDGE_LIKES,
+    EDGE_MUSIC_LISTEN, EDGE_PURCHASES, EDGE_STYLE_PREFERENCE, EDGE_VID_WATCH, EDGE_VIEW_EVENT,
+    PROP_AFFINITY_SCORE, PROP_CONFIDENCE, PROP_DURATION_SECONDS, PROP_EVENT_ID, PROP_EVENT_TIME,
+    PROP_LAST_INTERACTION_AT, PROP_LISTENED_AT, PROP_PCT_PLAYED, PROP_REWATCH_COUNT,
+    PROP_SIGNAL_SOURCE, PROP_TIME_CONTEXT, PROP_TOTAL_DURATION_SECS, PROP_TOTAL_VIEWS,
+    PROP_WATCHED_AT, PROP_WEIGHT, SPACE_THERAGRAPH,
+};
+
+/// A user vertex and whether it is already known to exist in the graph.
+pub(crate) type UserRef<'a> = (&'a ValidAddr, bool);
+/// A post vertex and whether it is already known to exist in the graph.
+pub(crate) type PostRef<'a> = (&'a PostId, bool);
+
+// Compile-time column lists for the INSERT EDGE statements.
+const FOLLOWS_EDGE_PROPS: &str = "event_id, followed_at, weight";
+const COMMENT_EDGE_PROPS: &str = "event_id, comment_text, commented_at";
+const LIKES_EDGE_PROPS: &str = "event_id, liked_at, reaction_type, weight";
+const PURCHASES_EDGE_PROPS: &str = "event_id, purchased_at, weight";
+const BOOKMARK_EDGE_PROPS: &str = "event_id, bookmarked_at";
+
+/// One end of an edge: a user or a post vertex.
+enum Endpoint<'a> {
+    User(UserRef<'a>),
+    Post(PostRef<'a>),
+}
+
+impl Endpoint<'_> {
+    fn vid(&self) -> String {
+        match self {
+            Endpoint::User((a, _)) => a.vid(),
+            Endpoint::Post((p, _)) => p.vid(),
+        }
+    }
+
+    /// The `INSERT VERTEX IF NOT EXISTS` statement, or "" when the vertex is already known.
+    fn ensure(&self) -> String {
+        match self {
+            Endpoint::User((a, seen)) => {
+                if *seen { String::new() } else { ensure_user_vertex_nql(&a.vid(), a.as_str()) }
+            }
+            Endpoint::Post((p, seen)) => {
+                if *seen { String::new() } else { ensure_post_vertex_nql(&p.vid(), p.as_str()) }
+            }
+        }
+    }
+}
+
+/// `USE {space};\n` + `body`. Every statement starts here.
+fn in_space(body: &str) -> String {
+    format!("USE {SPACE_THERAGRAPH};\n{body}")
+}
+
+// ── UPSERT EDGE with accumulators ─────────────────────────────────────────────
+
+/// One `SET` clause of an accumulating `UPSERT EDGE`.
+enum Set<'a> {
+    /// `event_id = "{eid}"`
+    Event(&'a EventId),
+    /// `{prop} = now()`
+    Now(&'static str),
+    /// `{prop} = {prop} + {n}`
+    Add(&'static str, u32),
+    /// `{prop} = {prop} + 1`
+    Incr(&'static str),
+    /// `{prop} = sqrt({prop} * {pct:.4})` (geometric mean of the played fraction)
+    GeoMean(&'static str, f32),
+    /// `{prop} = 1.0`
+    One(&'static str),
+    /// `{prop} = 10.0 * (1.0 - exp(-(toFloat({total} + {n}) / 1800.0)))`
+    AffinityDecay { prop: &'static str, total: &'static str, n: u32 },
+}
+
+impl Set<'_> {
+    fn render(&self) -> String {
+        match self {
+            Set::Event(e) => format!("{PROP_EVENT_ID} = \"{}\"", e.as_str()),
+            Set::Now(p) => format!("{p} = now()"),
+            Set::Add(p, n) => format!("{p} = {p} + {n}"),
+            Set::Incr(p) => format!("{p} = {p} + 1"),
+            Set::GeoMean(p, pct) => format!("{p} = sqrt({p} * {pct:.4})"),
+            Set::One(p) => format!("{p} = 1.0"),
+            Set::AffinityDecay { prop, total, n } => {
+                format!("{prop} = 10.0 * (1.0 - exp(-(toFloat({total} + {n}) / 1800.0)))")
+            }
+        }
+    }
+}
+
+/// The shared shape of every accumulating edge write:
+/// `USE;\n{src ensure}\n{dst ensure}\nUPSERT EDGE ON {edge} "src" -> "dst"\nSET a,\n    b,...;`
+fn upsert_accumulate(edge: &'static str, src: Endpoint<'_>, dst: Endpoint<'_>, sets: &[Set<'_>]) -> String {
+    let clauses: Vec<String> = sets.iter().map(Set::render).collect();
+    in_space(&format!(
+        "{}\n{}\nUPSERT EDGE ON {edge} \"{}\" -> \"{}\"\nSET {};",
+        src.ensure(),
+        dst.ensure(),
+        src.vid(),
+        dst.vid(),
+        clauses.join(",\n    "),
+    ))
+}
+
+/// `view_event` (viewer -> post): dwell time accumulates.
+pub(crate) fn view_event(viewer: UserRef<'_>, post: PostRef<'_>, event: &EventId, duration_secs: u32) -> String {
+    upsert_accumulate(
+        EDGE_VIEW_EVENT,
+        Endpoint::User(viewer),
+        Endpoint::Post(post),
+        &[
+            Set::Event(event),
+            Set::Now(PROP_EVENT_TIME),
+            Set::Add(PROP_DURATION_SECONDS, duration_secs),
+        ],
+    )
+}
+
+/// `music_listen` (listener -> post): duration accumulates, `pct_played` is a geometric mean.
+/// `pct` must already be clamped to 0..=1.
+pub(crate) fn music_listen(listener: UserRef<'_>, post: PostRef<'_>, event: &EventId, duration_secs: u32, pct: f32) -> String {
+    upsert_accumulate(
+        EDGE_MUSIC_LISTEN,
+        Endpoint::User(listener),
+        Endpoint::Post(post),
+        &[
+            Set::Event(event),
+            Set::Now(PROP_LISTENED_AT),
+            Set::Add(PROP_DURATION_SECONDS, duration_secs),
+            Set::GeoMean(PROP_PCT_PLAYED, pct),
+            Set::One(PROP_WEIGHT),
+        ],
+    )
+}
+
+/// `vid_watch` (viewer -> post): like `music_listen` plus a rewatch counter.
+/// `pct` must already be clamped to 0..=1.
+pub(crate) fn vid_watch(viewer: UserRef<'_>, post: PostRef<'_>, event: &EventId, duration_secs: u32, pct: f32) -> String {
+    upsert_accumulate(
+        EDGE_VID_WATCH,
+        Endpoint::User(viewer),
+        Endpoint::Post(post),
+        &[
+            Set::Event(event),
+            Set::Now(PROP_WATCHED_AT),
+            Set::Add(PROP_DURATION_SECONDS, duration_secs),
+            Set::GeoMean(PROP_PCT_PLAYED, pct),
+            Set::Incr(PROP_REWATCH_COUNT),
+            Set::One(PROP_WEIGHT),
+        ],
+    )
+}
+
+/// `creator_affinity` (viewer -> creator): view count and dwell accumulate; the
+/// affinity score saturates at 10.0 (exponential decay toward the ceiling).
+pub(crate) fn creator_affinity(viewer: UserRef<'_>, creator: UserRef<'_>, duration_secs: u32) -> String {
+    upsert_accumulate(
+        EDGE_CREATOR_AFFINITY,
+        Endpoint::User(viewer),
+        Endpoint::User(creator),
+        &[
+            Set::Incr(PROP_TOTAL_VIEWS),
+            Set::Add(PROP_TOTAL_DURATION_SECS, duration_secs),
+            Set::AffinityDecay { prop: PROP_AFFINITY_SCORE, total: PROP_TOTAL_DURATION_SECS, n: duration_secs },
+            Set::Now(PROP_LAST_INTERACTION_AT),
+        ],
+    )
+}
+
+// ── INSERT EDGE ───────────────────────────────────────────────────────────────
+
+/// `USE;\n{src ensure}\n{dst ensure}\nINSERT EDGE [IF NOT EXISTS] {edge}({props}) VALUES "src" -> "dst"[@rank]:({values});`
+fn insert_edge(
+    edge: &'static str,
+    props: &'static str,
+    if_not_exists: bool,
+    src: Endpoint<'_>,
+    dst: Endpoint<'_>,
+    rank: Option<i64>,
+    values: &str,
+) -> String {
+    let kw = if if_not_exists { "INSERT EDGE IF NOT EXISTS" } else { "INSERT EDGE" };
+    let rank_sfx = rank.map(|r| format!("@{r}")).unwrap_or_default();
+    in_space(&format!(
+        "{}\n{}\n{kw} {edge}({props}) VALUES \"{}\" -> \"{}\"{rank_sfx}:({values});",
+        src.ensure(),
+        dst.ensure(),
+        src.vid(),
+        dst.vid(),
+    ))
+}
+
+/// `follows` (follower -> followee), insert-if-absent.
+pub(crate) fn follows(follower: UserRef<'_>, followee: UserRef<'_>, event: &EventId) -> String {
+    insert_edge(
+        EDGE_FOLLOWS, FOLLOWS_EDGE_PROPS, true,
+        Endpoint::User(follower), Endpoint::User(followee), None,
+        &format!("\"{}\", now(), 1.0", event.as_str()),
+    )
+}
+
+/// `likes` (user -> post) with the caller-supplied reaction and weight.
+pub(crate) fn likes(user: UserRef<'_>, post: PostRef<'_>, event: &EventId, reaction: &ReactionType, weight: f64) -> String {
+    insert_edge(
+        EDGE_LIKES, LIKES_EDGE_PROPS, true,
+        Endpoint::User(user), Endpoint::Post(post), None,
+        &format!("\"{}\", now(), \"{}\", {weight}", event.as_str(), reaction.as_str()),
+    )
+}
+
+/// `comments_on` (commenter -> post); the edge rank derives from the event id (`comment_rank`).
+pub(crate) fn comments_on(
+    commenter: UserRef<'_>,
+    post: PostRef<'_>,
+    event: &EventId,
+    preview: &CommentPreview,
+    if_not_exists: bool,
+) -> String {
+    insert_edge(
+        EDGE_COMMENTS_ON, COMMENT_EDGE_PROPS, if_not_exists,
+        Endpoint::User(commenter), Endpoint::Post(post), Some(comment_rank(event.as_str())),
+        &format!("\"{}\", \"{}\", now()", event.as_str(), preview.as_str()),
+    )
+}
+
+/// `purchases` (buyer -> post), weight 2.0.
+pub(crate) fn purchases(buyer: UserRef<'_>, post: PostRef<'_>, event: &EventId) -> String {
+    insert_edge(
+        EDGE_PURCHASES, PURCHASES_EDGE_PROPS, false,
+        Endpoint::User(buyer), Endpoint::Post(post), None,
+        &format!("\"{}\", now(), 2.0", event.as_str()),
+    )
+}
+
+/// `bookmarked` (user -> post), insert-if-absent.
+pub(crate) fn bookmarked(user: UserRef<'_>, post: PostRef<'_>, event: &EventId) -> String {
+    insert_edge(
+        EDGE_BOOKMARKED, BOOKMARK_EDGE_PROPS, true,
+        Endpoint::User(user), Endpoint::Post(post), None,
+        &format!("\"{}\", now()", event.as_str()),
+    )
+}
+
+// ── DELETE EDGE ───────────────────────────────────────────────────────────────
+
+fn delete_edge(edge: &'static str, src_vid: &str, dst_vid: &str) -> String {
+    in_space(&format!("DELETE EDGE {edge} \"{src_vid}\" -> \"{dst_vid}\";"))
+}
+
+/// Remove the `follows` edge.
+pub(crate) fn delete_follows(follower: &ValidAddr, followee: &ValidAddr) -> String {
+    delete_edge(EDGE_FOLLOWS, &follower.vid(), &followee.vid())
+}
+
+/// Remove the `bookmarked` edge.
+pub(crate) fn delete_bookmarked(user: &ValidAddr, post: &PostId) -> String {
+    delete_edge(EDGE_BOOKMARKED, &user.vid(), &post.vid())
+}
+
+// ── Preference edges ──────────────────────────────────────────────────────────
+
+/// Companion-signal `style_preference` upsert (EMA confidence, source "companion").
+/// `conf` must already be clamped to 0..=1.
+pub(crate) fn companion_style_preference(user: UserRef<'_>, tag: &StyleTag, conf: f32, ctx: &TimeContext) -> String {
+    let usr = Endpoint::User(user);
+    in_space(&format!(
+        "{upsert}UPSERT EDGE ON {e_style} \"{usr_vid}\" -> \"{tag_vid}\" \
+         SET {p_source} = \"companion\", \
+             {p_confidence} = CASE WHEN exists({p_confidence}) \
+                 THEN {p_confidence} * 0.7 + {conf:.4} * 0.3 \
+                 ELSE {conf:.4} END, \
+             {p_time_ctx} = \"{time_ctx}\", \
+             updated_at = now();",
+        upsert = usr.ensure(),
+        e_style = EDGE_STYLE_PREFERENCE,
+        usr_vid = usr.vid(),
+        tag_vid = tag.vid(),
+        p_source = PROP_SIGNAL_SOURCE,
+        p_confidence = PROP_CONFIDENCE,
+        p_time_ctx = PROP_TIME_CONTEXT,
+        time_ctx = ctx.as_str(),
+    ))
+}
+
+/// Companion-signal `genre_preference` upsert on the legacy numeric `genre:{id}` VID.
+/// `conf` must already be clamped to 0..=1.
+pub(crate) fn companion_genre_preference(user: UserRef<'_>, genre_id: i32, conf: f32) -> String {
+    let usr = Endpoint::User(user);
+    in_space(&format!(
+        "{upsert}UPSERT EDGE ON {e_genre} \"{usr_vid}\" -> \"genre:{genre_id}\" \
+         SET {p_source} = \"companion\", \
+             {p_confidence} = CASE WHEN exists({p_confidence}) \
+                 THEN {p_confidence} * 0.7 + {conf:.4} * 0.3 \
+                 ELSE {conf:.4} END, \
+             updated_at = now();",
+        upsert = usr.ensure(),
+        e_genre = EDGE_GENRE_PREFERENCE,
+        usr_vid = usr.vid(),
+        p_source = PROP_SIGNAL_SOURCE,
+        p_confidence = PROP_CONFIDENCE,
+    ))
+}
+
+/// User-declared `genre_preference` upsert on the slug VID (source "declared", confidence 1.0).
+pub(crate) fn declared_genre_preference(user: UserRef<'_>, slug: &GenreSlug) -> String {
+    let usr = Endpoint::User(user);
+    in_space(&format!(
+        "{upsert}UPSERT EDGE ON {e_genre} \"{usr_vid}\" -> \"{genre_vid}\" \
+         SET {p_source} = \"declared\", \
+             {p_confidence} = CASE WHEN exists({p_confidence}) \
+                 THEN {p_confidence} * 0.7 + 1.0 * 0.3 \
+                 ELSE 1.0 END, \
+             updated_at = now();",
+        upsert = usr.ensure(),
+        e_genre = EDGE_GENRE_PREFERENCE,
+        usr_vid = usr.vid(),
+        genre_vid = slug.vid(),
+        p_source = PROP_SIGNAL_SOURCE,
+        p_confidence = PROP_CONFIDENCE,
+    ))
+}
+
+/// One `DELETE EDGE` for the named declared genres of a user, or None when `slugs` is empty.
+pub(crate) fn delete_declared_genres(user: &ValidAddr, slugs: &[GenreSlug]) -> Option<String> {
+    if slugs.is_empty() {
+        return None;
+    }
+    let usr_vid = user.vid();
+    let edges: Vec<String> = slugs.iter().map(|s| format!("\"{usr_vid}\" -> \"{}\"", s.vid())).collect();
+    Some(in_space(&format!("DELETE EDGE {EDGE_GENRE_PREFERENCE} {};", edges.join(", "))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn user(a: &str) -> ValidAddr { ValidAddr::strict(a).unwrap() }
+
+    #[test]
+    fn every_statement_starts_with_the_space_preamble() {
+        let (a, b) = (user(A), user(B));
+        let post = PostId::parse("p1").unwrap();
+        let ev = EventId::parse("e1").unwrap();
+        for q in [
+            view_event((&a, true), (&post, true), &ev, 1),
+            creator_affinity((&a, true), (&b, true), 1),
+            follows((&a, true), (&b, true), &ev),
+            delete_follows(&a, &b),
+            bookmarked((&a, true), (&post, true), &ev),
+            declared_genre_preference((&a, true), &GenreSlug::sanitize("techno").unwrap()),
+        ] {
+            assert!(q.starts_with("USE theragraph;\n"), "{q}");
+        }
+    }
+
+    #[test]
+    fn a_vertex_already_seen_drops_only_its_own_ensure_statement() {
+        let (a, b) = (user(A), user(B));
+        let ev = EventId::parse("e1").unwrap();
+        let both_known = follows((&a, true), (&b, true), &ev);
+        assert_eq!(
+            both_known,
+            format!("USE theragraph;\n\n\nINSERT EDGE IF NOT EXISTS follows(event_id, followed_at, weight) VALUES \"user:{A}\" -> \"user:{B}\":(\"e1\", now(), 1.0);")
+        );
+        let dst_unknown = follows((&a, true), (&b, false), &ev);
+        assert!(!dst_unknown.contains(&format!("VALUES \"user:{A}\":")), "{dst_unknown}");
+        assert!(dst_unknown.contains(&format!("VALUES \"user:{B}\":")), "{dst_unknown}");
+    }
+
+    #[test]
+    fn all_accumulating_edges_share_one_shape() {
+        let (a, b) = (user(A), user(B));
+        let post = PostId::parse("p1").unwrap();
+        let ev = EventId::parse("e1").unwrap();
+        let shape = |q: &str| -> String {
+            // everything between the edge name and the first "SET": "UPSERT EDGE ON x "s" -> "d"\n"
+            let i = q.find("UPSERT EDGE ON ").unwrap();
+            let j = q.find("\nSET ").unwrap();
+            q[i..j].split_whitespace().next().unwrap().to_string() + &q[j..].lines().count().to_string()
+        };
+        assert!(shape(&view_event((&a, true), (&post, true), &ev, 3)).starts_with("UPSERT"));
+        let q = vid_watch((&a, true), (&post, true), &ev, 3, 0.25);
+        assert!(q.ends_with("rewatch_count = rewatch_count + 1,\n    weight = 1.0;"), "{q}");
+        let q = music_listen((&a, true), (&post, true), &ev, 3, 0.25);
+        assert!(q.contains("pct_played = sqrt(pct_played * 0.2500)"), "{q}");
+        let q = creator_affinity((&a, true), (&b, true), 7);
+        assert!(q.contains("affinity_score = 10.0 * (1.0 - exp(-(toFloat(total_duration_secs + 7) / 1800.0)))"), "{q}");
+    }
+
+    #[test]
+    fn delete_declared_genres_is_none_for_an_empty_list() {
+        assert_eq!(delete_declared_genres(&user(A), &[]), None);
+    }
+
+    /// The rule for the migrated files: no raw `&str` reaches a VID or a vertex-ensure
+    /// fragment, and nothing executes a hand-built statement. New typed code goes through
+    /// this module; the un-migrated files are listed in the module docs.
+    #[test]
+    fn migrated_files_have_no_raw_vid_calls() {
+        let migrated = [
+            ("graph_client/edges.rs", include_str!("edges.rs")),
+        ];
+        let forbidden = ["vid_user(", "vid_post(", "vid_genre(", "ensure_user_vertex_nql(", "ensure_post_vertex_nql(", "is_safe_"];
+        for (name, src) in migrated {
+            for (n, line) in src.lines().enumerate() {
+                let code = line.trim_start();
+                if code.starts_with("//") {
+                    continue;
+                }
+                for f in forbidden {
+                    assert!(!code.contains(f), "{name}:{} uses `{f}` directly: {line}", n + 1);
+                }
+            }
+        }
+    }
+}
