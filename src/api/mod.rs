@@ -5,6 +5,7 @@
 mod feed;
 mod interaction;
 mod profile;
+mod route_policy;
 
 use anyhow::Result;
 use crate::config::ApiConfig;
@@ -506,6 +507,8 @@ pub async fn start_server(
         .route("/admin/backfill-nft-tags", post(profile::backfill_nft_tags))
         // Board cache endpoints
         .merge(board_routes().with_state(board_cache))
+        // Route policy: unknown routes and proxied calls to internal-only routes are a 404 (see route_policy.rs).
+        .layer(middleware::from_fn(route_policy::enforce))
         .layer(CompressionLayer::new())
         .layer(TimeoutLayer::with_status_code(axum::http::StatusCode::REQUEST_TIMEOUT, Duration::from_secs(30)))
         // INJECTION-01: limit request body to 64 KiB to prevent memory-exhaustion DoS.

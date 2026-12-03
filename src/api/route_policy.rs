@@ -1,0 +1,241 @@
+//! Which routes the Next.js door may reach, and which are for the service's other callers only.
+//!
+//! The Next.js app forwards a request to this service with the internal key. That key is also what Elixir (the indexer) presents for its own calls, so the key alone cannot tell
+//! the two apart. The app now serves an allowlist; this table is the same list on this side, so a mistake in the door cannot reach a write, verify or admin route:
+//!
+//! * `Allowed`      the shapes the Next door forwards (and anything else may call them too).
+//! * `InternalOnly` everything the door never forwards: refused when the request carries a marker of having passed through a browser-facing proxy (see `looks_proxied`).
+//! * `Unknown`      not a route of this service: 404.
+//!
+//! `ROUTES` is checked against the router's own `.route(...)` lines by a test, so a route added to the router fails the build until it is classified here.
+
+use axum::extract::Request;
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutePolicy {
+    Allowed,
+    InternalOnly,
+    Unknown,
+}
+
+/// `(method, pattern, policy)`. `{}`-style segments match any one non-empty segment. HEAD is treated as GET.
+pub const ROUTES: &[(&str, &str, RoutePolicy)] = &[
+    allowed("GET", "/health"),
+    allowed("GET", "/readyz"),
+    allowed("GET", "/api/v1/feed/{user_address}"),
+    allowed("GET", "/api/v1/enhanced-feed/{user_address}"),
+    allowed("GET", "/api/v1/recommendations/{user_address}"),
+    allowed("GET", "/api/v1/trending"),
+    allowed("POST", "/api/v1/interactions"),
+    allowed("POST", "/api/v1/interactions/batch"),
+    allowed("GET", "/api/v1/preferences/{user_address}"),
+    allowed("GET", "/api/v1/boards/topics"),
+    internal("POST", "/api/v1/crypto/dilithium/verify"),
+    internal("POST", "/api/v1/crypto/eth/verify"),
+    internal("GET", "/api/v1/users/suggestions/{viewer_address}/{creator_address}"),
+    internal("GET", "/metrics"),
+    internal("POST", "/api/v1/preferences/seed"),
+    internal("POST", "/api/v1/users/{addr}/genesis_seed"),
+    internal("POST", "/api/v1/preferences/tags"),
+    internal("POST", "/api/v1/companion-signal"),
+    internal("POST", "/api/v1/genre-preferences/{user_address}"),
+    internal("POST", "/admin/phase-shadow"),
+    internal("POST", "/admin/rebuild-preferences/{user_address}"),
+    internal("POST", "/admin/rebuild-preferences"),
+    internal("POST", "/admin/backfill-nft-tags"),
+    internal("GET", "/api/v1/boards/topics/{slug}/posts"),
+    internal("GET", "/api/v1/boards/posts/{id}"),
+    internal("GET", "/api/v1/boards/posts/{id}/replies"),
+];
+
+const fn allowed(method: &'static str, pattern: &'static str) -> (&'static str, &'static str, RoutePolicy) {
+    (method, pattern, RoutePolicy::Allowed)
+}
+
+const fn internal(method: &'static str, pattern: &'static str) -> (&'static str, &'static str, RoutePolicy) {
+    (method, pattern, RoutePolicy::InternalOnly)
+}
+
+fn matches(pattern: &str, path: &str) -> bool {
+    let mut p = pattern.split('/');
+    let mut q = path.split('/');
+    loop {
+        match (p.next(), q.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a.starts_with('{') => {
+                if b.is_empty() {
+                    return false;
+                }
+            }
+            (Some(a), Some(b)) if a == b => {}
+            _ => return false,
+        }
+    }
+}
+
+pub fn route_policy(method: &Method, path: &str) -> RoutePolicy {
+    let method = if method == Method::HEAD { "GET" } else { method.as_str() };
+    ROUTES
+        .iter()
+        .find(|(m, pattern, _)| *m == method && matches(pattern, path))
+        .map_or(RoutePolicy::Unknown, |(_, _, policy)| *policy)
+}
+
+/// Headers a request only has when it came through a browser-facing hop: a reverse proxy (`x-forwarded-*`, `x-real-ip`, `forwarded`), a browser (`origin`) or a `fetch()`
+/// implementation (`sec-fetch-mode`, which Node's fetch, the Next.js door, adds by itself and the caller cannot remove). Elixir's HTTP client and operator `curl` send none of them.
+pub fn looks_proxied(headers: &HeaderMap) -> bool {
+    ["sec-fetch-mode", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded", "origin"].iter().any(|h| headers.contains_key(*h))
+}
+
+/// Middleware: unknown route -> 404; an internal-only route reached through a proxy hop -> 404 (indistinguishable from not existing). Everything else is untouched.
+pub async fn enforce(req: Request, next: Next) -> Response {
+    match route_policy(req.method(), req.uri().path()) {
+        RoutePolicy::Allowed => next.run(req).await,
+        RoutePolicy::InternalOnly if !looks_proxied(req.headers()) => next.run(req).await,
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    /// Every `.route("path", get|post(` in the sources, as (METHOD, path).
+    fn registered_routes() -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for src in [include_str!("mod.rs"), include_str!("../boards/mod.rs")] {
+            for line in src.lines() {
+                let line = line.trim();
+                let Some(rest) = line.strip_prefix(".route(\"") else { continue };
+                let Some((path, rest)) = rest.split_once('"') else { continue };
+                let rest = rest.trim_start_matches(',').trim();
+                let method = if rest.starts_with("get(") {
+                    "GET"
+                } else if rest.starts_with("post(") {
+                    "POST"
+                } else {
+                    panic!("route {path}: unrecognised method in `{rest}`; teach this test and ROUTES about it")
+                };
+                out.push((method.to_owned(), path.to_owned()));
+            }
+        }
+        out
+    }
+
+    fn concrete(pattern: &str) -> String {
+        pattern.split('/').map(|s| if s.starts_with('{') { "x" } else { s }).collect::<Vec<_>>().join("/")
+    }
+
+    #[test]
+    fn the_router_has_routes_to_check() {
+        assert!(registered_routes().len() >= 20);
+    }
+
+    #[test]
+    fn every_registered_route_has_a_policy() {
+        for (method, path) in registered_routes() {
+            let m: Method = method.parse().unwrap();
+            assert_ne!(route_policy(&m, &concrete(&path)), RoutePolicy::Unknown, "{method} {path} is registered in the router but has no policy in ROUTES");
+        }
+    }
+
+    #[test]
+    fn the_table_lists_no_route_the_router_does_not_have() {
+        let reg = registered_routes();
+        for (method, pattern, _) in ROUTES {
+            assert!(reg.iter().any(|(m, p)| m == method && p == pattern), "ROUTES has {method} {pattern} but the router does not");
+        }
+        assert_eq!(ROUTES.len(), reg.len(), "ROUTES and the router differ in size");
+    }
+
+    #[test]
+    fn what_the_next_door_forwards_is_allowed() {
+        let cases = [
+            ("GET", "/health"),
+            ("GET", "/api/v1/boards/topics"),
+            ("POST", "/api/v1/interactions"),
+            ("POST", "/api/v1/interactions/batch"),
+            ("GET", "/api/v1/preferences/0xabc"),
+            ("GET", "/api/v1/feed/0xabc"),
+            ("GET", "/api/v1/enhanced-feed/0xabc"),
+            ("GET", "/api/v1/recommendations/0xabc"),
+            ("GET", "/api/v1/trending"),
+        ];
+        for (m, p) in cases {
+            assert_eq!(route_policy(&m.parse().unwrap(), p), RoutePolicy::Allowed, "{m} {p}");
+        }
+    }
+
+    #[test]
+    fn writes_verifies_and_admin_jobs_are_internal_only() {
+        let cases = [
+            ("POST", "/api/v1/preferences/seed"),
+            ("POST", "/api/v1/preferences/tags"),
+            ("POST", "/api/v1/genre-preferences/0xabc"),
+            ("POST", "/api/v1/users/0xabc/genesis_seed"),
+            ("POST", "/api/v1/companion-signal"),
+            ("POST", "/api/v1/crypto/dilithium/verify"),
+            ("POST", "/api/v1/crypto/eth/verify"),
+            ("GET", "/api/v1/users/suggestions/0xa/0xb"),
+            ("POST", "/admin/phase-shadow"),
+            ("POST", "/admin/rebuild-preferences"),
+            ("POST", "/admin/rebuild-preferences/0xabc"),
+            ("POST", "/admin/backfill-nft-tags"),
+            ("GET", "/metrics"),
+        ];
+        for (m, p) in cases {
+            assert_eq!(route_policy(&m.parse().unwrap(), p), RoutePolicy::InternalOnly, "{m} {p}");
+        }
+    }
+
+    #[test]
+    fn unlisted_paths_and_methods_are_unknown() {
+        for (m, p) in [("GET", "/"), ("GET", "/admin/rebuild-preferences"), ("DELETE", "/api/v1/interactions"), ("GET", "/api/v1/feed/"), ("GET", "/api/v1/feed/a/b"), ("GET", "/nope")] {
+            assert_eq!(route_policy(&m.parse().unwrap(), p), RoutePolicy::Unknown, "{m} {p}");
+        }
+    }
+
+    #[test]
+    fn head_is_policed_like_get() {
+        assert_eq!(route_policy(&Method::HEAD, "/api/v1/trending"), RoutePolicy::Allowed);
+        assert_eq!(route_policy(&Method::HEAD, "/metrics"), RoutePolicy::InternalOnly);
+    }
+
+    #[test]
+    fn proxy_markers_are_recognised() {
+        for name in ["sec-fetch-mode", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded", "origin"] {
+            let mut h = HeaderMap::new();
+            h.insert(name, HeaderValue::from_static("v"));
+            assert!(looks_proxied(&h), "{name}");
+        }
+        let mut plain = HeaderMap::new();
+        plain.insert("x-api-key", HeaderValue::from_static("k"));
+        plain.insert("content-type", HeaderValue::from_static("application/json"));
+        assert!(!looks_proxied(&plain));
+    }
+
+    async fn status(method: &str, path: &str, header: Option<(&str, &str)>) -> StatusCode {
+        use axum::{body::Body, routing::any, Router};
+        use tower::ServiceExt;
+        let app = Router::new().route("/{*rest}", any(|| async { "ok" })).route("/health", any(|| async { "ok" })).layer(axum::middleware::from_fn(enforce));
+        let mut req = axum::http::Request::builder().method(method).uri(path);
+        if let Some((k, v)) = header {
+            req = req.header(k, v);
+        }
+        app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn the_middleware_applies_the_policy() {
+        assert_eq!(status("GET", "/health", None).await, StatusCode::OK);
+        assert_eq!(status("GET", "/health", Some(("sec-fetch-mode", "cors"))).await, StatusCode::OK);
+        assert_eq!(status("POST", "/admin/rebuild-preferences", None).await, StatusCode::OK);
+        assert_eq!(status("POST", "/admin/rebuild-preferences", Some(("sec-fetch-mode", "cors"))).await, StatusCode::NOT_FOUND);
+        assert_eq!(status("POST", "/api/v1/crypto/eth/verify", Some(("x-forwarded-for", "1.2.3.4"))).await, StatusCode::NOT_FOUND);
+        assert_eq!(status("GET", "/nope", None).await, StatusCode::NOT_FOUND);
+    }
+}
