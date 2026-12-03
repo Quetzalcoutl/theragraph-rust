@@ -128,6 +128,7 @@ pub const PROP_WEIGHT: &str = "weight";
 pub const PROP_SCORE: &str = "score";
 pub const PROP_SERVED: &str = "served";
 pub const PROP_EVENT_ID: &str = "event_id";
+#[cfg(test)]
 pub const PROP_FOLLOWED_AT: &str = "followed_at";
 pub const PROP_LIKED_AT: &str = "liked_at";
 pub const PROP_COMMENTED_AT: &str = "commented_at";
@@ -137,6 +138,7 @@ pub const PROP_TOTAL_VIEWS: &str = "total_views";
 pub const PROP_TOTAL_DURATION_SECS: &str = "total_duration_secs";
 pub const PROP_AFFINITY_SCORE: &str = "affinity_score";
 pub const PROP_LAST_INTERACTION_AT: &str = "last_interaction_at";
+#[cfg(test)]
 pub const PROP_COMMENT_TEXT: &str = "comment_text";
 pub const PROP_REACTION_TYPE: &str = "reaction_type";
 /// Property name for the `purchases` edge timestamp (migration 15).

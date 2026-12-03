@@ -21,7 +21,7 @@ pub(crate) mod nql_read;
 mod stmt;
 mod traversal;
 
-pub use stmt::{DlqRejected, Stmt};
+pub use stmt::Stmt;
 
 // ── GraphTraversal trait ──────────────────────────────────────────────────────
 

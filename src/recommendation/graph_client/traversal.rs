@@ -1,13 +1,11 @@
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 use tracing::{debug, error, warn};
 
 use super::{nql_read, GraphClient, GraphTransport, FofBucket, Stmt, normalize_address};
 use crate::recommendation::graph_transport::parse_nebula_table;
 use crate::recommendation::schema_consts::{
     PostId, ValidAddr,
-    SPACE_THERAGRAPH,
     EDGE_PURCHASES, EDGE_COMMENTS_ON, EDGE_BOOKMARKED, EDGE_SHARED, EDGE_VID_WATCH,
     PROP_COMMENTED_AT, PROP_PURCHASED_AT, PROP_SHARED_AT, PROP_BOOKMARKED_AT, PROP_WATCHED_AT,
 };
