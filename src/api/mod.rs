@@ -3,6 +3,7 @@
 //! Provides REST endpoints for the frontend to fetch personalized feeds.
 
 mod feed;
+mod genre_slug;
 mod interaction;
 mod profile;
 mod route_policy;
@@ -135,22 +136,14 @@ pub struct RecommendationsQuery {
 
 /// Parse a comma-separated query-param string into a validated slug list.
 ///
-/// Splits on `,`, trims whitespace, drops empty segments. Returns
+/// Splits on `,`, trims whitespace, drops empty segments, normalises each through the shared
+/// slug rule (`genre_slug`). Returns
 /// `Err(())` (→ 400) when more than `MAX_GENRE_SLUGS` non-empty slugs are
 /// supplied — reject-on-overflow, not silent truncation, matching every other
 /// capped list field in this API (style_tags, genre_ids, artist_affinity,
 /// nft_tags all reject in `record_companion_signal`/`record_user_interaction`).
 pub(crate) fn parse_genre_slugs(raw: &str) -> Result<Vec<String>, ()> {
-    let slugs: Vec<String> = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    if slugs.len() > MAX_GENRE_SLUGS {
-        return Err(());
-    }
-    Ok(slugs)
+    genre_slug::parse_query(raw)
 }
 
 const MAX_LIMIT: usize = 200;

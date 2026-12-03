@@ -103,6 +103,17 @@ use super::*;
         assert_eq!(slugs.len(), MAX_GENRE_SLUGS);
     }
 
+    /// The GET query path used to only trim and lowercase, passing characters outside `[a-z0-9-]`
+    /// through (`"deep house"`, `"r&b"`, `a"b`, `!!!`, 40-char slugs). It now normalises through
+    /// the shared sanitiser (one slug rule, see `genre_slug`): hand-typed text is still accepted.
+    #[test]
+    fn parse_genre_slugs_normalises_non_kebab_input() {
+        let got = |raw: &str| parse_genre_slugs(raw).unwrap();
+        assert_eq!(got("Deep House,R&B"), vec!["deep-house".to_string(), "r-b".to_string()]);
+        assert_eq!(got("a\"b,!!!"), vec!["ab".to_string()]);
+        assert_eq!(got(&"x".repeat(40)), vec!["x".repeat(32)]);
+    }
+
     #[test]
     fn parse_genre_slugs_over_cap_is_rejected() {
         let raw = (0..=MAX_GENRE_SLUGS).map(|i| format!("genre-{i}")).collect::<Vec<_>>().join(",");

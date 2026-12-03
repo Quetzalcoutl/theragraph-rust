@@ -16,8 +16,96 @@ use crate::recommendation::{
 use super::{
     AppState, UserSuggestionsResponse, UserSuggestion, OnboardingSeedRequest,
     TagPreferencesDeltaRequest, GenrePreferencesRequest, GenrePreferencesResponse, require_internal_key,
-    is_valid_eth_address, MAX_GENRE_SLUGS, MAX_GENRE_SLUG_LEN,
+    is_valid_eth_address, MAX_GENRE_SLUGS, genre_slug,
 };
+
+/// The fixed onboarding-preset vocabulary: any string outside it would reach `seed_from_presets`
+/// as an unknown key, so the handler rejects it at the API boundary.
+pub(super) const VALID_PRESETS: &[&str] = &[
+    "art_lover", "music_fan", "movie_buff", "snap_creator", "collector",
+];
+
+/// Every preset name is in `VALID_PRESETS`.
+fn presets_are_known(presets: &[String]) -> bool {
+    presets.iter().all(|p| VALID_PRESETS.contains(&p.as_str()))
+}
+
+/// Why a request was refused (the HTTP status the handler answers with; always a bare status, no body).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Reject(pub(super) StatusCode);
+
+impl From<Reject> for StatusCode {
+    fn from(r: Reject) -> Self { r.0 }
+}
+
+const BAD_REQUEST: Reject = Reject(StatusCode::BAD_REQUEST);
+
+/// What a companion signal carries once validated.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ValidSignal {
+    /// `resolve_time_context`'s canonical value ("anytime" when omitted).
+    pub(super) time_context: String,
+}
+
+/// The pure checks of `POST /api/v1/companion-signal` (everything after the auth check), in the
+/// order the handler always ran them. Every refusal is a 400.
+pub(super) fn validate_companion_signal(req: &CompanionSignalRequest) -> Result<ValidSignal, Reject> {
+    if !is_valid_eth_address(&req.user_address) {
+        return Err(BAD_REQUEST);
+    }
+    if req.signal_type != "music_preference" {
+        return Err(BAD_REQUEST);
+    }
+    if req.companion_id.is_empty() || req.companion_id.len() > 64 {
+        return Err(BAD_REQUEST);
+    }
+    if !(0.0..=1.0).contains(&req.confidence) {
+        return Err(BAD_REQUEST);
+    }
+    // style_tags: max 5, each max 32 chars, alphanumeric + hyphens only
+    if req.style_tags.len() > 5
+        || req.style_tags.iter().any(|t| t.len() > 32 || !t.chars().all(|c| c.is_alphanumeric() || c == '-'))
+    {
+        return Err(BAD_REQUEST);
+    }
+    if req.genre_ids.len() > 3 {
+        return Err(BAD_REQUEST);
+    }
+    // time_context lands inside an nGQL string literal: strict shape. An omitted field
+    // (serde default "") = "anytime".
+    let Some(time_context) = resolve_time_context(&req.time_context).map(str::to_owned) else {
+        return Err(BAD_REQUEST);
+    };
+    if req.artist_affinity.len() > 5 || req.artist_affinity.iter().any(|a| !is_valid_eth_address(a)) {
+        return Err(BAD_REQUEST);
+    }
+    Ok(ValidSignal { time_context })
+}
+
+/// One step of what `POST /genre-preferences/{addr}` does after the body is validated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GenreWriteStep {
+    /// Read the OLD genre set, before the replace overwrites it.
+    ReadOldSet,
+    /// Drop the engine's genre-filtered feed caches scoped to the old set (skipped when it was empty).
+    InvalidateOldFeeds,
+    /// Spawn the replace of the declared edges.
+    SpawnReplace,
+    /// Drop the genre-preference read cache so the next feed request sees the new declaration.
+    InvalidatePrefsCache,
+}
+
+/// The write-order rule as a value. The old set must be read and its feed caches dropped BEFORE
+/// the replace is spawned (afterwards the old set is gone); the prefs cache is dropped last, and
+/// even without a graph.
+pub(super) fn genre_write_plan(has_graph: bool) -> Vec<GenreWriteStep> {
+    use GenreWriteStep::*;
+    if has_graph {
+        vec![ReadOldSet, InvalidateOldFeeds, SpawnReplace, InvalidatePrefsCache]
+    } else {
+        vec![InvalidatePrefsCache]
+    }
+}
 
 /// Companion signal payload from AiFriendz Puter AI extraction.
 ///
@@ -134,12 +222,8 @@ pub(super) async fn seed_onboarding_preferences(
     if req.presets.is_empty() || req.presets.len() > 10 {
         return Err(StatusCode::BAD_REQUEST);
     }
-    // Reject unknown preset names at the API boundary — the vocabulary is fixed and
-    // any string outside it would reach seed_from_presets as an unknown key.
-    const VALID_PRESETS: &[&str] = &[
-        "art_lover", "music_fan", "movie_buff", "snap_creator", "collector",
-    ];
-    if req.presets.iter().any(|p| !VALID_PRESETS.contains(&p.as_str())) {
+    // Reject unknown preset names at the API boundary (see `VALID_PRESETS`).
+    if !presets_are_known(&req.presets) {
         return Err(StatusCode::BAD_REQUEST);
     }
 
@@ -258,35 +342,7 @@ pub(super) async fn record_companion_signal(
 ) -> Result<StatusCode, StatusCode> {
     require_internal_key(&headers, state.internal_api_key.as_deref())?;
 
-    if !is_valid_eth_address(&req.user_address) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if req.signal_type != "music_preference" {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if req.companion_id.is_empty() || req.companion_id.len() > 64 {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if !(0.0..=1.0).contains(&req.confidence) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    // style_tags: max 5, each max 32 chars, alphanumeric + hyphens only
-    if req.style_tags.len() > 5
-        || req.style_tags.iter().any(|t| t.len() > 32 || !t.chars().all(|c| c.is_alphanumeric() || c == '-'))
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if req.genre_ids.len() > 3 {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    // time_context lands inside an nGQL string literal: strict shape, same
-    // 400 as the sibling checks. An omitted field (serde default "") = "anytime".
-    let Some(time_context) = resolve_time_context(&req.time_context).map(str::to_owned) else {
-        return Err(StatusCode::BAD_REQUEST);
-    };
-    if req.artist_affinity.len() > 5 || req.artist_affinity.iter().any(|a| !is_valid_eth_address(a)) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let ValidSignal { time_context } = validate_companion_signal(&req)?;
 
     if let Some(ref graph) = state.graph {
         let graph = Arc::clone(graph);
@@ -325,50 +381,41 @@ pub(super) async fn write_genre_preferences(
     if !is_valid_eth_address(&user_address) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    // Reject-on-overflow (not silent truncation) and strict kebab-case
-    // validation, matching CompanionSignalRequest.style_tags' validation
-    // style just above — the frontend's taxonomy already emits lowercase
-    // kebab-case slugs, so anything else indicates a contract mismatch worth
-    // surfacing as 400 rather than silently dropping.
-    if req.genre_slugs.len() > MAX_GENRE_SLUGS
-        || req.genre_slugs.iter().any(|s| {
-            s.is_empty()
-                || s.len() > MAX_GENRE_SLUG_LEN
-                || !s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        })
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let mut old_slugs: Vec<String> = Vec::new();
+    // Reject-on-overflow (not silent truncation) and strict kebab-case: see `genre_slug`.
+    genre_slug::parse_body(&req.genre_slugs).map_err(|_| StatusCode::BAD_REQUEST)?;
 
-    if let Some(ref graph) = state.graph {
-        // GENRE-02 follow-up: capture the OLD declared genre set before it's
-        // overwritten below, so the genre-filtered *recommendations* cache
-        // scoped to that old set can be invalidated too — otherwise a user
-        // who just edited their favorites could keep seeing results scored
-        // against their previous genre list until
-        // GENRE_ONDEMAND_TTL_MINS/GENRE_PREWARM_TTL_MINS lapses (see
-        // `RecommendationEngine::invalidate_genre_feed`). This is on top of,
-        // not instead of, the existing genre-preference read-cache
-        // invalidation below.
-        let old_prefs = graph.get_genre_preferences(&user_address).await;
-        if !old_prefs.is_empty() {
-            let old_slugs: Vec<String> = old_prefs.keys().map(|s| s.to_string()).collect();
-            state.engine.invalidate_genre_feed(&user_address, &old_slugs).await;
+    // GENRE-02 follow-up: the old declared set is read before the replace overwrites it, so the
+    // genre-filtered *recommendations* cache scoped to it can be invalidated too (see
+    // `RecommendationEngine::invalidate_genre_feed`). The order lives in `genre_write_plan`.
+    for step in genre_write_plan(state.graph.is_some()) {
+        match step {
+            GenreWriteStep::ReadOldSet => {
+                if let Some(ref graph) = state.graph {
+                    old_slugs = graph.get_genre_preferences(&user_address).await.keys().map(|s| s.to_string()).collect();
+                }
+            }
+            GenreWriteStep::InvalidateOldFeeds => {
+                if !old_slugs.is_empty() {
+                    state.engine.invalidate_genre_feed(&user_address, &old_slugs).await;
+                }
+            }
+            GenreWriteStep::SpawnReplace => {
+                if let Some(ref graph) = state.graph {
+                    let graph = Arc::clone(graph);
+                    let addr = user_address.clone();
+                    let genre_slugs = req.genre_slugs.clone();
+                    tokio::spawn(async move {
+                        graph.replace_declared_genre_preferences(&addr, &genre_slugs).await;
+                    });
+                }
+            }
+            GenreWriteStep::InvalidatePrefsCache => {
+                if let Some(cache) = state.engine.cache() {
+                    cache.delete_genre_preferences(&user_address).await;
+                }
+            }
         }
-
-        let graph = Arc::clone(graph);
-        let addr = user_address.clone();
-        let genre_slugs = req.genre_slugs.clone();
-        tokio::spawn(async move {
-            graph.replace_declared_genre_preferences(&addr, &genre_slugs).await;
-        });
-    }
-
-    // Invalidate the request-path genre-preference read cache so the next
-    // feed request picks up the new declaration within this call's lifetime
-    // rather than waiting out GENRE_PREFS_TTL.
-    if let Some(cache) = state.engine.cache() {
-        cache.delete_genre_preferences(&user_address).await;
     }
 
     Ok(StatusCode::CREATED)
@@ -603,5 +650,72 @@ mod seeded_user_vertex_tests {
         for bad in ["", "0xabc", "0xab5801a7d398351b8be11c439e05c5b3259aec9\"", "x\"; DROP SPACE theragraph; --"] {
             assert!(statements_for(bad).await.is_empty(), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod validator_tests {
+    use super::*;
+
+    fn req(json: serde_json::Value) -> CompanionSignalRequest {
+        serde_json::from_value(json).unwrap()
+    }
+    const ADDR: &str = "0xab5801a7d398351b8be11c439e05c5b3259aec9b";
+    fn base() -> serde_json::Value {
+        serde_json::json!({"user_address": ADDR, "companion_id": "c1", "signal_type": "music_preference", "confidence": 0.5})
+    }
+    fn with(k: &str, v: serde_json::Value) -> CompanionSignalRequest {
+        let mut b = base();
+        b[k] = v;
+        req(b)
+    }
+
+    #[test]
+    fn a_minimal_signal_is_valid_with_anytime() {
+        assert_eq!(validate_companion_signal(&req(base())), Ok(ValidSignal { time_context: "anytime".into() }));
+    }
+
+    #[test]
+    fn companion_signal_refusals_are_all_400() {
+        let bad = [
+            with("user_address", "0xnope".into()),
+            with("signal_type", "other".into()),
+            with("companion_id", "".into()),
+            with("companion_id", "x".repeat(65).into()),
+            with("confidence", 1.5.into()),
+            with("confidence", (-0.1).into()),
+            with("style_tags", serde_json::json!(["a", "b", "c", "d", "e", "f"])),
+            with("style_tags", serde_json::json!(["has space"])),
+            with("style_tags", serde_json::json!(["x".repeat(33)])),
+            with("genre_ids", serde_json::json!([1, 2, 3, 4])),
+            with("time_context", "no\"quote".into()),
+            with("artist_affinity", serde_json::json!(["0xnope"])),
+            with("artist_affinity", serde_json::json!([ADDR, ADDR, ADDR, ADDR, ADDR, ADDR])),
+        ];
+        for (i, r) in bad.iter().enumerate() {
+            assert_eq!(validate_companion_signal(r), Err(Reject(StatusCode::BAD_REQUEST)), "case {i}");
+        }
+    }
+
+    #[test]
+    fn companion_signal_accepts_the_edges_and_resolves_time() {
+        let ok = with("style_tags", serde_json::json!(["a", "b", "c", "d", "e"]));
+        assert!(validate_companion_signal(&ok).is_ok());
+        assert_eq!(validate_companion_signal(&with("time_context", "night".into())).unwrap().time_context, "night");
+        assert_eq!(validate_companion_signal(&with("confidence", 1.0.into())).map(|_| ()), Ok(()));
+    }
+
+    #[test]
+    fn presets_are_a_closed_list() {
+        assert!(presets_are_known(&["art_lover".to_string(), "collector".to_string()]));
+        assert!(!presets_are_known(&["art_lover".to_string(), "hacker".to_string()]));
+        assert_eq!(VALID_PRESETS.len(), 5);
+    }
+
+    #[test]
+    fn genre_write_order_reads_old_set_before_the_replace_and_clears_prefs_last() {
+        use GenreWriteStep::*;
+        assert_eq!(genre_write_plan(true), vec![ReadOldSet, InvalidateOldFeeds, SpawnReplace, InvalidatePrefsCache]);
+        assert_eq!(genre_write_plan(false), vec![InvalidatePrefsCache]);
     }
 }
