@@ -22,8 +22,8 @@ use crate::recommendation::schema_consts::{
     comment_rank, ensure_post_vertex_nql, ensure_user_vertex_nql, CommentPreview, EventId,
     GenreSlug, PostId, ReactionType, StyleTag, TimeContext, ValidAddr, EDGE_BOOKMARKED,
     EDGE_COMMENTS_ON, EDGE_CREATOR_AFFINITY, EDGE_FOLLOWS, EDGE_GENRE_PREFERENCE, EDGE_LIKES,
-    EDGE_MUSIC_LISTEN, EDGE_PURCHASES, EDGE_STYLE_PREFERENCE, EDGE_VID_WATCH, EDGE_VIEW_EVENT,
-    PROP_AFFINITY_SCORE, PROP_CONFIDENCE, PROP_DURATION_SECONDS, PROP_EVENT_ID, PROP_EVENT_TIME,
+    EDGE_MUSIC_LISTEN, EDGE_PURCHASES, EDGE_SHARED, EDGE_STYLE_PREFERENCE, EDGE_VID_WATCH, EDGE_VIEW_EVENT,
+    PROP_AFFINITY_SCORE, PROP_CONFIDENCE, PROP_COPIES_MINTED, PROP_MAX_COPIES, PROP_PRICE, PROP_DURATION_SECONDS, PROP_EVENT_ID, PROP_EVENT_TIME,
     PROP_LAST_INTERACTION_AT, PROP_LISTENED_AT, PROP_PCT_PLAYED, PROP_REWATCH_COUNT,
     PROP_SIGNAL_SOURCE, PROP_TIME_CONTEXT, PROP_TOTAL_DURATION_SECS, PROP_TOTAL_VIEWS,
     PROP_WATCHED_AT, PROP_WEIGHT, SPACE_THERAGRAPH,
@@ -40,6 +40,7 @@ const COMMENT_EDGE_PROPS: &str = "event_id, comment_text, commented_at";
 const LIKES_EDGE_PROPS: &str = "event_id, liked_at, reaction_type, weight";
 const PURCHASES_EDGE_PROPS: &str = "event_id, purchased_at, weight";
 const BOOKMARK_EDGE_PROPS: &str = "event_id, bookmarked_at";
+const SHARED_EDGE_PROPS: &str = "event_id, shared_at, weight";
 
 /// One end of an edge: a user or a post vertex.
 enum Endpoint<'a> {
@@ -190,6 +191,21 @@ pub(crate) fn creator_affinity(viewer: UserRef<'_>, creator: UserRef<'_>, durati
 
 // ── INSERT EDGE ───────────────────────────────────────────────────────────────
 
+/// `INSERT EDGE [IF NOT EXISTS] {edge}({props}) VALUES "src" -> "dst"[@rank]:({values});` (no preamble).
+fn insert_edge_stmt(
+    edge: &'static str,
+    props: &'static str,
+    if_not_exists: bool,
+    src: &Endpoint<'_>,
+    dst: &Endpoint<'_>,
+    rank: Option<i64>,
+    values: &str,
+) -> String {
+    let kw = if if_not_exists { "INSERT EDGE IF NOT EXISTS" } else { "INSERT EDGE" };
+    let rank_sfx = rank.map(|r| format!("@{r}")).unwrap_or_default();
+    format!("{kw} {edge}({props}) VALUES \"{}\" -> \"{}\"{rank_sfx}:({values});", src.vid(), dst.vid())
+}
+
 /// `USE;\n{src ensure}\n{dst ensure}\nINSERT EDGE [IF NOT EXISTS] {edge}({props}) VALUES "src" -> "dst"[@rank]:({values});`
 fn insert_edge(
     edge: &'static str,
@@ -200,14 +216,11 @@ fn insert_edge(
     rank: Option<i64>,
     values: &str,
 ) -> String {
-    let kw = if if_not_exists { "INSERT EDGE IF NOT EXISTS" } else { "INSERT EDGE" };
-    let rank_sfx = rank.map(|r| format!("@{r}")).unwrap_or_default();
     in_space(&format!(
-        "{}\n{}\n{kw} {edge}({props}) VALUES \"{}\" -> \"{}\"{rank_sfx}:({values});",
+        "{}\n{}\n{}",
         src.ensure(),
         dst.ensure(),
-        src.vid(),
-        dst.vid(),
+        insert_edge_stmt(edge, props, if_not_exists, &src, &dst, rank, values),
     ))
 }
 
@@ -262,6 +275,50 @@ pub(crate) fn bookmarked(user: UserRef<'_>, post: PostRef<'_>, event: &EventId) 
     )
 }
 
+/// `shared` (user -> post), weight 1.5, insert-if-absent so reconciler replays keep `shared_at`.
+pub(crate) fn shared(user: UserRef<'_>, post: PostRef<'_>, event: &EventId) -> String {
+    insert_edge(
+        EDGE_SHARED, SHARED_EDGE_PROPS, true,
+        Endpoint::User(user), Endpoint::Post(post), None,
+        &format!("\"{}\", now(), 1.5", event.as_str()),
+    )
+}
+
+/// The Kafka-path purchase: one batch of the `likes` (reaction "purchase") edge, the
+/// `purchases` edge (both insert-if-absent, weight `weight`), and `copies_minted + 1`
+/// on the original post vertex.
+pub(crate) fn purchase_batch(buyer: UserRef<'_>, post: PostRef<'_>, event: &EventId, weight: f64) -> String {
+    let (usr, pst) = (Endpoint::User(buyer), Endpoint::Post(post));
+    let purchase = ReactionType::purchase();
+    let likes_stmt = insert_edge_stmt(
+        EDGE_LIKES, LIKES_EDGE_PROPS, true, &usr, &pst, None,
+        &format!("\"{}\", now(), \"{}\", {weight}", event.as_str(), purchase.as_str()),
+    );
+    let purchases_stmt = insert_edge_stmt(
+        EDGE_PURCHASES, PURCHASES_EDGE_PROPS, true, &usr, &pst, None,
+        &format!("\"{}\", now(), {weight}", event.as_str()),
+    );
+    in_space(&format!(
+        "{}\n{}\n{likes_stmt}\n{purchases_stmt}\nUPDATE VERTEX ON post \"{}\" SET {PROP_COPIES_MINTED} = {PROP_COPIES_MINTED} + 1;",
+        usr.ensure(),
+        pst.ensure(),
+        pst.vid(),
+    ))
+}
+
+// ── UPDATE VERTEX (post listing terms) ────────────────────────────────────────
+
+/// Ensure the post vertex, then set its listing `price` (and `max_copies` when given).
+pub(crate) fn post_listing(post: &PostId, price: f64, max_copies: Option<i64>) -> String {
+    let pst = Endpoint::Post((post, false));
+    let max = max_copies.map(|m| format!(", {PROP_MAX_COPIES} = {m}")).unwrap_or_default();
+    in_space(&format!(
+        "{}\nUPDATE VERTEX ON post \"{}\" SET {PROP_PRICE} = {price}{max};",
+        pst.ensure(),
+        pst.vid(),
+    ))
+}
+
 // ── DELETE EDGE ───────────────────────────────────────────────────────────────
 
 fn delete_edge(edge: &'static str, src_vid: &str, dst_vid: &str) -> String {
@@ -271,6 +328,11 @@ fn delete_edge(edge: &'static str, src_vid: &str, dst_vid: &str) -> String {
 /// Remove the `follows` edge.
 pub(crate) fn delete_follows(follower: &ValidAddr, followee: &ValidAddr) -> String {
     delete_edge(EDGE_FOLLOWS, &follower.vid(), &followee.vid())
+}
+
+/// Remove the `likes` edge.
+pub(crate) fn delete_likes(user: &ValidAddr, post: &PostId) -> String {
+    delete_edge(EDGE_LIKES, &user.vid(), &post.vid())
 }
 
 /// Remove the `bookmarked` edge.
@@ -424,6 +486,9 @@ mod tests {
         let migrated = [
             ("graph_client/edges.rs", include_str!("edges.rs")),
             ("graph_sync/media_ops.rs", include_str!("../../event_processor/graph_sync/media_ops.rs")),
+            ("graph_sync/social_ops.rs", include_str!("../../event_processor/graph_sync/social_ops.rs")),
+            ("graph_sync/engagement_ops.rs", include_str!("../../event_processor/graph_sync/engagement_ops.rs")),
+            ("graph_sync/content_ops.rs", include_str!("../../event_processor/graph_sync/content_ops.rs")),
         ];
         let forbidden = ["vid_user(", "vid_post(", "vid_genre(", "ensure_user_vertex_nql(", "ensure_post_vertex_nql(", "is_safe_"];
         for (name, src) in migrated {

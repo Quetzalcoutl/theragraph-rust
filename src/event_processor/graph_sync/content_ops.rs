@@ -10,12 +10,8 @@
 //! find live price/supply data. See migration 26
 //! (`theragraph-nebula/init/26-add-nft-listing-fields.ngql`).
 
-use crate::recommendation::graph_client::GraphTransport;
-use crate::recommendation::schema_consts::{
-    SPACE_THERAGRAPH, PROP_PRICE, PROP_MAX_COPIES,
-    vid_post, is_safe_post_vid_id,
-    ensure_post_vertex_nql,
-};
+use crate::recommendation::graph_client::{nql, GraphTransport};
+use crate::recommendation::schema_consts::PostId;
 use tracing::{info, instrument};
 
 use super::{GraphSync, GraphSyncError};
@@ -40,35 +36,27 @@ impl<T: GraphTransport> GraphSync<T> {
     ) -> Result<(), GraphSyncError> {
         const OP: &str = "sync_content_minted";
 
-        if !is_safe_post_vid_id(token_id) {
+        let Some(post) = PostId::parse(token_id) else {
             return Err(GraphSyncError::InvalidInput {
                 operation: OP,
                 detail: format!("token_id={token_id}"),
             });
-        }
+        };
 
-        self.with_retry(OP, || self.inner_sync_content_minted(token_id, price))
+        self.with_retry(OP, || self.inner_sync_content_minted(&post, price))
             .await
     }
 
     async fn inner_sync_content_minted(
         &self,
-        token_id: &str,
+        post: &PostId,
         price: f64,
     ) -> Result<(), GraphSyncError> {
         const OP: &str = "sync_content_minted";
-        let post_vid = vid_post(token_id);
-        let query = format!(
-            "USE {space};\n{upsert_post}\nUPDATE VERTEX ON post \"{post_vid}\" SET {p_price} = {price};",
-            space = SPACE_THERAGRAPH,
-            upsert_post = ensure_post_vertex_nql(&post_vid, token_id),
-            p_price = PROP_PRICE,
-            post_vid = post_vid,
-            price = price,
-        );
+        let query = nql::post_listing(post, price, None);
 
         self.run_write(OP, &query).await?;
-        info!("GraphSync: content_minted price written post={} price={}", token_id, price);
+        info!("GraphSync: content_minted price written post={} price={}", post.as_str(), price);
         Ok(())
     }
 
@@ -94,40 +82,30 @@ impl<T: GraphTransport> GraphSync<T> {
     ) -> Result<(), GraphSyncError> {
         const OP: &str = "sync_listing_updated";
 
-        if !is_safe_post_vid_id(token_id) {
+        let Some(post) = PostId::parse(token_id) else {
             return Err(GraphSyncError::InvalidInput {
                 operation: OP,
                 detail: format!("token_id={token_id}"),
             });
-        }
+        };
 
-        self.with_retry(OP, || self.inner_sync_listing_updated(token_id, price, max_copies))
+        self.with_retry(OP, || self.inner_sync_listing_updated(&post, price, max_copies))
             .await
     }
 
     async fn inner_sync_listing_updated(
         &self,
-        token_id: &str,
+        post: &PostId,
         price: f64,
         max_copies: i64,
     ) -> Result<(), GraphSyncError> {
         const OP: &str = "sync_listing_updated";
-        let post_vid = vid_post(token_id);
-        let query = format!(
-            "USE {space};\n{upsert_post}\nUPDATE VERTEX ON post \"{post_vid}\" SET {p_price} = {price}, {p_max_copies} = {max_copies};",
-            space = SPACE_THERAGRAPH,
-            upsert_post = ensure_post_vertex_nql(&post_vid, token_id),
-            p_price = PROP_PRICE,
-            p_max_copies = PROP_MAX_COPIES,
-            post_vid = post_vid,
-            price = price,
-            max_copies = max_copies,
-        );
+        let query = nql::post_listing(post, price, Some(max_copies));
 
         self.run_write(OP, &query).await?;
         info!(
             "GraphSync: listing_updated post={} price={} max_copies={}",
-            token_id, price, max_copies
+            post.as_str(), price, max_copies
         );
         Ok(())
     }

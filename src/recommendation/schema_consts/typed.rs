@@ -174,6 +174,18 @@ impl ReactionType {
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The fixed reaction the Kafka-path `sync_like` writes.
+    #[allow(dead_code)] // bin crate only (event_processor::graph_sync)
+    pub(crate) fn like() -> Self {
+        Self("like".to_string())
+    }
+
+    /// The fixed reaction the Kafka-path `sync_purchase` writes on the `likes` edge.
+    #[allow(dead_code)] // bin crate only
+    pub(crate) fn purchase() -> Self {
+        Self("purchase".to_string())
+    }
 }
 
 #[cfg(test)]
