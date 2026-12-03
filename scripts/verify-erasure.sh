@@ -9,11 +9,12 @@
 # DIRECTLY after every call, so "200 but still there" is a loud FAIL.
 #
 # Usage (nothing is started for you; Nebula and the Rust service must already be running):
-#   INTERNAL_API_KEY=... NEBULA_HOST=127.0.0.1 NEBULA_PASSWORD=... scripts/verify-erasure.sh [--force]
-# Env:
-#   INTERNAL_API_KEY  required, the same value the running Rust service was started with
-#   NEBULA_HOST       required (the Rust service defaults to "graphd", which only resolves in Docker)
-#   NEBULA_PASSWORD   required
+#   scripts/verify-erasure.sh [--force]          (local dev: everything below has a default)
+# Env (all optional for local dev):
+#   INTERNAL_API_KEY  default: the INTERNAL_API_KEY line of ./.env (read here, never printed); it must be the
+#                     same value the running Rust service was started with
+#   NEBULA_HOST       default 127.0.0.1 (the service itself defaults to "graphd", which only resolves in Docker)
+#   NEBULA_PASSWORD   default "nebula" (the same dev default as the service and theragraph-nebula's init script)
 #   NEBULA_PORT       default 9669      NEBULA_USER default root     (same names/defaults as the service)
 #   RUST_URL          default http://localhost:8080 (the service's API_PORT default)
 # --force: run even if the fake test vertices already have edges (they are deleted at the end anyway).
@@ -38,6 +39,12 @@ RUST_URL=${RUST_URL:-http://localhost:8080}
 RUST_URL=${RUST_URL%/}
 NEBULA_PORT=${NEBULA_PORT:-9669}
 NEBULA_USER=${NEBULA_USER:-root}
+NEBULA_HOST=${NEBULA_HOST:-127.0.0.1}
+NEBULA_PASSWORD=${NEBULA_PASSWORD:-nebula}
+# The key: environment first, else the repo's own .env (the file the running service reads in dev).
+if [ -z "${INTERNAL_API_KEY:-}" ] && [ -f "$(dirname "$0")/../.env" ]; then
+  INTERNAL_API_KEY=$(grep -E '^INTERNAL_API_KEY=' "$(dirname "$0")/../.env" | tail -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")
+fi
 SPACE=theragraph
 
 T=0x00000000000000000000000000000000000d1e5e      # test user
@@ -52,7 +59,7 @@ for v in INTERNAL_API_KEY NEBULA_HOST NEBULA_PASSWORD; do
 done
 if [ -n "$missing" ]; then
   echo "verify-erasure: missing env var(s):$missing" >&2
-  echo "  run: INTERNAL_API_KEY=<service key> NEBULA_HOST=127.0.0.1 NEBULA_PASSWORD=<pw> scripts/verify-erasure.sh" >&2
+  echo "  run: INTERNAL_API_KEY=<service key> scripts/verify-erasure.sh   (or put INTERNAL_API_KEY=... in ./.env)" >&2
   echo "  (INTERNAL_API_KEY: the key the Rust service was started with, see scripts/restart-dev.sh)" >&2
   exit 2
 fi
