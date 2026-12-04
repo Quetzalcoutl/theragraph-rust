@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "owner": "theragraph-indexer priv/seed_markers.json; byte-identical copy theragraph-rust/scripts/seed-markers.json (registered in therawallet scripts/fixtures-registry.ts; indexer test/theragraph/seed_markers_test.exs fails on drift or on a seed script using an address not listed)",
+  "kinds": "prefix = every address starting with value; user = this exact account address; contract = this exact seeded NFT contract (also a seed address)",
+  "markers": [
+    {"kind": "prefix", "value": "0x00000000000000000000b3c0", "source": "theragraph-rust/scripts/bench-feed.sh: Nebula bench users (0x...b3c0 + 16 hex)"},
+    {"kind": "prefix", "value": "0x0000000000000000000000000000000000", "source": "any address with 34+ leading zeros after 0x (every seed fits; a keccak-derived address never does)"},
+    {"kind": "user", "value": "0x0000000000000000000000000000000000000000", "source": "the zero address (bench-feed trending pool)"},
+    {"kind": "user", "value": "0x0000000000000000000000000000000000aaa001", "source": "mix theragraph.seed_mock_nfts: signal user 1"},
+    {"kind": "user", "value": "0x0000000000000000000000000000000000aaa002", "source": "mix theragraph.seed_mock_nfts: signal user 2"},
+    {"kind": "user", "value": "0x0000000000000000000000000000000000aaa003", "source": "mix theragraph.seed_mock_nfts: signal user 3"},
+    {"kind": "user", "value": "0x0000000000000000000000000000000000aaa004", "source": "mix theragraph.seed_mock_nfts: signal user 4"},
+    {"kind": "user", "value": "0x0000000000000000000000000000000000aaa005", "source": "mix theragraph.seed_mock_nfts: signal user 5"},
+    {"kind": "contract", "value": "0x00000000000000000000000000000000b3c0b3c0", "source": "theragraph-rust/scripts/bench-feed.sh: seeded nfts marker contract"},
+    {"kind": "contract", "value": "0x0000000000000000000000000000000000f11700", "source": "mix theragraph.seed_mock_nfts: vid contract"},
+    {"kind": "contract", "value": "0x0000000000000000000000000000000000405100", "source": "mix theragraph.seed_mock_nfts: music contract"}
+  ]
+}

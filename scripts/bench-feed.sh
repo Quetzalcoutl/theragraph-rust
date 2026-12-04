@@ -51,6 +51,14 @@ RUST_URL=${RUST_URL%/}
 SPACE=theragraph
 BATCH=100
 MARKER=0x00000000000000000000000000000000b3c0b3c0
+# The indexer hides seed accounts from every people list by ONE list (theragraph-indexer priv/seed_markers.json). This script
+# cannot read it, so it carries a byte-identical copy (scripts/seed-markers.json; the indexer's seed_markers_test.exs fails on
+# drift) and refuses to seed an address the list does not hold: a user nobody told the indexer about would show up as a person.
+BENCH_PREFIX=0x00000000000000000000b3c0
+SEED_MARKERS="$(dirname "$0")/seed-markers.json"
+for v in "$BENCH_PREFIX" "$MARKER"; do
+  grep -q "\"value\": \"$v\"" "$SEED_MARKERS" 2>/dev/null || { echo "bench-feed: $v is not in $SEED_MARKERS; add it to theragraph-indexer priv/seed_markers.json first (and copy the file here)" >&2; exit 2; }
+done
 PSQL=${PSQL:-$(command -v psql || ls /usr/local/opt/postgresql/bin/psql /opt/homebrew/bin/psql 2>/dev/null | head -1)}
 case "$NEBULA_HOST" in 127.0.0.1|localhost|::1) ;; *) echo "bench-feed: refusing NEBULA_HOST=$NEBULA_HOST (local dev Nebula only)" >&2; exit 2 ;; esac
 
