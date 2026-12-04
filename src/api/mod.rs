@@ -216,6 +216,13 @@ pub struct UserSuggestionsResponse {
 pub struct UserSuggestion {
     pub address: String,
     pub score: f64,
+    /// Machine reason code (`followed_by_your_follows`, `engaged_by_your_follows`,
+    /// `follows_you`, `you_engaged`). Added field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// People in the viewer's circle behind the suggestion (0 for direct-edge reasons).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connectors: Option<u32>,
 }
 
 /// Request body for cold-start preference seeding (called at onboarding completion).

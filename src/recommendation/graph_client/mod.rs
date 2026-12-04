@@ -9,6 +9,7 @@ pub use super::graph_transport::{GraphTransport, NebulaConsoleTransport};
 use super::graph_transport::NebulaPoolTransport;
 
 use super::cache::RecCache;
+use super::follow_suggestions::RankedSuggestion;
 use super::graph_dlq;
 
 mod circuit_breaker;
@@ -70,15 +71,16 @@ pub trait GraphTraversal: Send + Sync {
     // Called via dyn GraphTraversal in the API router — compiler can't trace through dynamic dispatch.
     #[allow(dead_code)]
     async fn write_purchases_edge(&self, buyer: &str, post_id: &str, event_id: &str);
-    /// Return user suggestions for the "Who to Follow" strip on a creator's profile.
+    /// Follow suggestions from the viewer's own graph (see `follow_suggestions`); empty when
+    /// there is no evidence. `viewing_creator` is an optional extra boost signal.
     // Called via dyn GraphTraversal in the API router — compiler can't trace through dynamic dispatch.
     #[allow(dead_code)]
-    async fn get_viewer_based_user_suggestions(
+    async fn get_viewer_suggestions(
         &self,
         viewer_address: &str,
-        viewing_creator: &str,
+        viewing_creator: Option<&str>,
         limit: usize,
-    ) -> Vec<(String, f64)>;
+    ) -> Vec<RankedSuggestion>;
     /// Batch-write `recommended_to` edges after serving a feed.
     ///
     /// Each `(nft_id, score)` pair records that the engine served this NFT to
@@ -583,16 +585,16 @@ impl<T: GraphTransport + 'static> GraphTraversal for GraphClient<T> {
         }
     }
 
-    async fn get_viewer_based_user_suggestions(
+    async fn get_viewer_suggestions(
         &self,
         viewer_address: &str,
-        viewing_creator: &str,
+        viewing_creator: Option<&str>,
         limit: usize,
-    ) -> Vec<(String, f64)> {
-        unwrap_fof(
-            GraphClient::get_viewer_based_user_suggestions(self, viewer_address, viewing_creator, limit).await,
-            "get_viewer_based_user_suggestions",
-        )
+    ) -> Vec<RankedSuggestion> {
+        match GraphClient::get_viewer_suggestions(self, viewer_address, viewing_creator, limit).await {
+            Ok(v) => v,
+            Err(e) => { warn!("GraphTraversal::get_viewer_suggestions failed: {e}"); Vec::new() }
+        }
     }
 
     async fn write_recommended_to_batch(&self, user_address: &str, served: &[(Box<str>, f32)]) -> Result<()> {

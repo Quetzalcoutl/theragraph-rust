@@ -3,9 +3,10 @@ use std::collections::{HashMap, HashSet};
 use tracing::{debug, error, warn};
 
 use super::{nql_read, GraphClient, GraphTransport, FofBucket, Stmt, normalize_address};
+use crate::recommendation::follow_suggestions::{self, rank_suggestions, RankedSuggestion, SuggestionSignals};
 use crate::recommendation::graph_transport::parse_nebula_table;
 use crate::recommendation::schema_consts::{
-    PostId, ValidAddr,
+    PostId, ValidAddr, EDGE_GENRE_PREFERENCE, EDGE_STYLE_PREFERENCE,
     EDGE_PURCHASES, EDGE_COMMENTS_ON, EDGE_BOOKMARKED, EDGE_SHARED, EDGE_VID_WATCH,
     PROP_COMMENTED_AT, PROP_PURCHASED_AT, PROP_SHARED_AT, PROP_BOOKMARKED_AT, PROP_WATCHED_AT,
 };
@@ -191,92 +192,78 @@ impl<T: GraphTransport> GraphClient<T> {
         self.fof_traverse(user_address, &query, FofBucket::ViewEvent).await
     }
 
-    /// Graph-walked user suggestions for the "Who to Follow" surface on a profile page.
-    ///
-    /// Strategy: people who have viewed `viewing_creator`'s content are the audience
-    /// most likely to also enjoy related creators. We walk their follow edges to surface
-    /// users not yet followed by `viewer_address`. Ranked by how many of the creator's
-    /// audience follow them — a proxy for "well-known in this community."
-    ///
-    /// Two-pass approach eliminates the last remaining MATCH query:
-    /// Pass 1 (GO FROM viewer OVER follows) builds a Rust HashSet of already-followed VIDs.
-    /// Pass 2 (GO FROM creator OVER creator_affinity REVERSELY → follows) finds suggested users.
-    /// Rust-side filter replaces the MATCH WITH-collect anti-join, which was 3-5× slower
-    /// than VID-indexed GO FROM traversals (Vesoft benchmark).
-    pub async fn get_viewer_based_user_suggestions(
+    /// Follow suggestions from the VIEWER'S OWN graph (design and scoring: see
+    /// `recommendation::follow_suggestions`). One `follows_of` read (the exclusion set; failing
+    /// it fails the call, because suggesting someone already followed is a visible bug) plus six
+    /// independent signal reads run concurrently; a failed signal read is logged and counts as
+    /// no evidence from that signal. No evidence at all gives an empty list, never a fallback.
+    /// `viewing_creator` is optional: when given, that creator's audience is ONE boost signal
+    /// and the creator is excluded from the result.
+    pub async fn get_viewer_suggestions(
         &self,
         viewer_address: &str,
-        viewing_creator: &str,
+        viewing_creator: Option<&str>,
         limit: usize,
-    ) -> Result<Vec<(String, f64)>> {
-        let viewer  = checked_address(viewer_address,  "get_viewer_based_user_suggestions")?;
-        let creator = checked_address(viewing_creator, "get_viewer_based_user_suggestions")?;
-        let viewer_address  = viewer.as_str();
-        let viewing_creator = creator.as_str();
-        let safe_limit = limit.min(50);
+    ) -> Result<Vec<RankedSuggestion>> {
+        let viewer = checked_address(viewer_address, "get_viewer_suggestions")?;
+        let creator = match viewing_creator {
+            Some(c) => Some(checked_address(c, "get_viewer_suggestions")?),
+            None => None,
+        };
+        let safe_limit = limit.min(follow_suggestions::MAX_RESULTS);
 
-        if let Some(ref cache) = self.cache {
-            if let Some(cached) = cache.get_user_suggestions(viewer_address, viewing_creator).await {
-                return Ok(cached.into_iter().map(|(k, v)| (k, v as f64)).collect());
+        // NEBULA-005: uncached, so the exclusion set reflects the current follow graph.
+        let following_out = self.execute_query_uncached(&nql_read::follows_of(&viewer)).await?;
+        let already_following: HashSet<String> = follow_suggestions::parse_vid_column(&following_out);
+
+        let q_fof = nql_read::suggest_followed_by_follows(&viewer);
+        let q_eng = nql_read::suggest_engaged_by_follows(&viewer);
+        let q_fol = nql_read::suggest_followers_of_viewer(&viewer);
+        let q_you = nql_read::suggest_viewer_engaged(&viewer);
+        let q_sty = nql_read::suggest_shared_interests(&viewer, EDGE_STYLE_PREFERENCE);
+        let q_gen = nql_read::suggest_shared_interests(&viewer, EDGE_GENRE_PREFERENCE);
+        let q_aud = creator.as_ref().map(nql_read::creator_audience_follows);
+
+        let (fof, eng, fol, you, sty, gen, aud) = tokio::join!(
+            self.signal_rows(&q_fof, "followed_by_follows"),
+            self.signal_rows(&q_eng, "engaged_by_follows"),
+            self.signal_rows(&q_fol, "follows_you"),
+            self.signal_rows(&q_you, "you_engaged"),
+            self.signal_rows(&q_sty, "style_interests"),
+            self.signal_rows(&q_gen, "genre_interests"),
+            async {
+                match &q_aud {
+                    Some(q) => self.signal_rows(q, "audience").await,
+                    None => Vec::new(),
+                }
+            },
+        );
+        let mut shared_interests = sty;
+        shared_interests.extend(gen);
+
+        let signals = SuggestionSignals {
+            viewer_vid: viewer.vid(),
+            viewing_creator_vid: creator.as_ref().map(|c| c.vid()),
+            already_following,
+            followed_by_follows: fof,
+            engaged_by_follows: eng,
+            follows_you: fol,
+            you_engaged: you,
+            shared_interests,
+            audience_follows: aud,
+        };
+        Ok(rank_suggestions(&signals, safe_limit))
+    }
+
+    /// One `(cand, n)` signal table; a failed read is no evidence, not an error.
+    async fn signal_rows(&self, q: &Stmt, signal: &'static str) -> Vec<(String, f64)> {
+        match self.execute_query_uncached(q).await {
+            Ok(out) => parse_nebula_table(&out, 1, 2),
+            Err(e) => {
+                warn!(signal, "follow-suggestion signal read failed: {e}");
+                Vec::new()
             }
         }
-
-        let viewer_vid = viewer.vid();
-
-        // Pass 1: collect the set of VIDs the viewer already follows.
-        // Direct VID-indexed scan — no index planner overhead.
-        let query1 = nql_read::follows_of(&viewer);
-        // NEBULA-005: get_viewer_based_user_suggestions must use execute_query_uncached
-        // so each call reflects the current follow graph — a cached stale result would
-        // filter the wrong "already following" set and surface users the viewer just
-        // followed. fof_traverse already uses execute_query_uncached; align here.
-        let output1 = self.execute_query_uncached(&query1).await?;
-        let already_following: HashSet<String> = output1
-            .lines()
-            .filter_map(|line| {
-                let line = line.trim();
-                if line.starts_with('+') || line.is_empty() {
-                    return None;
-                }
-                let mut it = line.split('|').map(str::trim);
-                let _ = it.next();
-                let Some(cell) = it.next() else { return None; };
-                let vid = cell.trim_matches('"');
-                if vid.is_empty() || vid.contains(' ') {
-                    None
-                } else {
-                    Some(vid.to_string())
-                }
-            })
-            .collect();
-
-        // Pass 2: walk from the creator via creator_affinity REVERSELY to find viewers
-        // of their content, then follow those viewers' follows edges to surface suggested
-        // users. REVERSELY uses storaged's incoming-edge scan — no additional index required.
-        // Fetch safe_limit*4 candidates so the Rust filter has enough to fill safe_limit slots.
-        let query2 = nql_read::creator_audience_follows(&creator, safe_limit);
-        let output2 = self.execute_query_uncached(&query2).await?;
-        let raw = parse_nebula_table(&output2, 1, 2);
-
-        // Rust-side anti-join: remove already-followed users, the viewer themselves,
-        // and the creator whose profile the viewer is already on (suggesting "follow
-        // this person" while you're browsing their profile is redundant and confusing).
-        let creator_vid = creator.vid();
-        let results: Vec<(String, f64)> = raw
-            .into_iter()
-            .filter(|(id, _)| {
-                id.as_str() != viewer_vid.as_str()
-                    && id.as_str() != creator_vid.as_str()
-                    && !already_following.contains(id.as_str())
-            })
-            .take(safe_limit)
-            .collect();
-
-        if let Some(ref cache) = self.cache {
-            cache.set_user_suggestions(viewer_address, viewing_creator, &results).await;
-        }
-
-        Ok(results)
     }
 
     /// Parameterised scaffold shared by comment/purchase/share/bookmark FoF methods.

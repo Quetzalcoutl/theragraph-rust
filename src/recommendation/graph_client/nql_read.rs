@@ -6,6 +6,7 @@
 //! from the `EDGE_*`/`PROP_*` constants in `traversal.rs`, never from request input.
 
 use super::stmt::Stmt;
+use crate::recommendation::follow_suggestions as fs;
 use crate::recommendation::schema_consts::{
     PostId, ValidAddr, EDGE_COMMENTS_ON, PROP_COMMENTED_AT, EDGE_CREATOR_AFFINITY, EDGE_FOLLOWS, EDGE_GENRE_PREFERENCE, EDGE_LIKES,
     EDGE_RECOMMENDED_TO, EDGE_STYLE_PREFERENCE, EDGE_VIEW_EVENT, PROP_COMPUTED_AT, PROP_CONFIDENCE,
@@ -103,27 +104,141 @@ GO 1 STEPS FROM "{viewer_vid}" OVER {e_follows}
         ))
 }
 
-/// Pass 2 of the viewer suggestions: who the creator's audience follows.
-pub(crate) fn creator_audience_follows(creator: &ValidAddr, safe_limit: usize) -> Stmt {
-    let creator_vid = creator.vid();
+/// Viewer-suggestion signals. Every builder yields a table `(cand, n)`: `cand` is a user VID,
+/// `n` the evidence count (distinct connectors, or 1 for a direct edge). The shapes, fan-out
+/// ceilings (`follow_suggestions::*`) and ordering (`n DESC, cand ASC`) are pinned by the tests
+/// at the bottom of this file. Only validated `ValidAddr` reaches the text.
+///
+/// Signal 1: follows-of-follows. `n` = distinct people the viewer follows who follow `cand`.
+pub(crate) fn suggest_followed_by_follows(viewer: &ValidAddr) -> Stmt {
     Stmt::built(format!(
-            r#"USE {space};
+        r#"USE {space};
+GO 1 STEPS FROM "{viewer_vid}" OVER {e_follows}
+  YIELD dst(edge) AS c_vid
+  ORDER BY {e_follows}.{p_weight} DESC
+  LIMIT {fan}
+| GO 1 STEPS FROM $-.c_vid OVER {e_follows}
+  YIELD $-.c_vid AS c_vid, dst(edge) AS cand
+  LIMIT {rows}
+| GROUP BY $-.cand
+  YIELD $-.cand AS cand,
+        toFloat(count(DISTINCT $-.c_vid)) AS n
+| ORDER BY $-.n DESC, $-.cand ASC LIMIT {cap};"#,
+        space = SPACE_THERAGRAPH,
+        viewer_vid = viewer.vid(),
+        e_follows = EDGE_FOLLOWS,
+        p_weight = PROP_WEIGHT,
+        fan = fs::CONNECTOR_FANOUT,
+        rows = fs::SECOND_HOP_ROWS,
+        cap = fs::SIGNAL_CANDIDATE_CAP,
+    ))
+}
+
+/// Signal 2: accounts the viewer's follows engaged with (`creator_affinity` = viewed/liked/
+/// collected their work). `n` = distinct people the viewer follows.
+pub(crate) fn suggest_engaged_by_follows(viewer: &ValidAddr) -> Stmt {
+    Stmt::built(format!(
+        r#"USE {space};
+GO 1 STEPS FROM "{viewer_vid}" OVER {e_follows}
+  YIELD dst(edge) AS c_vid
+  ORDER BY {e_follows}.{p_weight} DESC
+  LIMIT {fan}
+| GO 1 STEPS FROM $-.c_vid OVER {e_affinity}
+  YIELD $-.c_vid AS c_vid, dst(edge) AS cand
+  LIMIT {rows}
+| GROUP BY $-.cand
+  YIELD $-.cand AS cand,
+        toFloat(count(DISTINCT $-.c_vid)) AS n
+| ORDER BY $-.n DESC, $-.cand ASC LIMIT {cap};"#,
+        space = SPACE_THERAGRAPH,
+        viewer_vid = viewer.vid(),
+        e_follows = EDGE_FOLLOWS,
+        e_affinity = EDGE_CREATOR_AFFINITY,
+        p_weight = PROP_WEIGHT,
+        fan = fs::CONNECTOR_FANOUT,
+        rows = fs::SECOND_HOP_ROWS,
+        cap = fs::SIGNAL_CANDIDATE_CAP,
+    ))
+}
+
+/// Signal 3: people who follow the viewer (reciprocal closeness). `n` is 1.
+pub(crate) fn suggest_followers_of_viewer(viewer: &ValidAddr) -> Stmt {
+    Stmt::built(format!(
+        r#"USE {space};
+GO 1 STEPS FROM "{viewer_vid}" OVER {e_follows} REVERSELY
+  YIELD src(edge) AS cand, 1.0 AS n
+  LIMIT {cap};"#,
+        space = SPACE_THERAGRAPH,
+        viewer_vid = viewer.vid(),
+        e_follows = EDGE_FOLLOWS,
+        cap = fs::SIGNAL_CANDIDATE_CAP,
+    ))
+}
+
+/// Signal 4: accounts the viewer's own engagement points at. `n` is 1.
+pub(crate) fn suggest_viewer_engaged(viewer: &ValidAddr) -> Stmt {
+    Stmt::built(format!(
+        r#"USE {space};
+GO 1 STEPS FROM "{viewer_vid}" OVER {e_affinity}
+  YIELD dst(edge) AS cand, 1.0 AS n
+  LIMIT {cap};"#,
+        space = SPACE_THERAGRAPH,
+        viewer_vid = viewer.vid(),
+        e_affinity = EDGE_CREATOR_AFFINITY,
+        cap = fs::SIGNAL_CANDIDATE_CAP,
+    ))
+}
+
+/// Boost signal 5: users sharing the viewer's declared tags. `tag_edge` is one of
+/// `EDGE_STYLE_PREFERENCE` / `EDGE_GENRE_PREFERENCE` (a `&'static str` constant, never input).
+/// `n` = shared tags.
+pub(crate) fn suggest_shared_interests(viewer: &ValidAddr, tag_edge: &'static str) -> Stmt {
+    Stmt::built(format!(
+        r#"USE {space};
+GO 1 STEPS FROM "{viewer_vid}" OVER {tag_edge}
+  YIELD dst(edge) AS tag_vid
+  ORDER BY {tag_edge}.{p_conf} DESC
+  LIMIT {tags}
+| GO 1 STEPS FROM $-.tag_vid OVER {tag_edge} REVERSELY
+  YIELD $-.tag_vid AS tag_vid, src(edge) AS cand
+  LIMIT {rows}
+| GROUP BY $-.cand
+  YIELD $-.cand AS cand,
+        toFloat(count(DISTINCT $-.tag_vid)) AS n
+| ORDER BY $-.n DESC, $-.cand ASC LIMIT {cap};"#,
+        space = SPACE_THERAGRAPH,
+        viewer_vid = viewer.vid(),
+        tag_edge = tag_edge,
+        p_conf = PROP_CONFIDENCE,
+        tags = fs::INTEREST_TAGS,
+        rows = fs::INTEREST_ROWS,
+        cap = fs::SIGNAL_CANDIDATE_CAP,
+    ))
+}
+
+/// Boost signal 6: who the viewed creator's audience follows. `n` = distinct audience members.
+/// Never a source of candidates on its own (see `follow_suggestions`).
+pub(crate) fn creator_audience_follows(creator: &ValidAddr) -> Stmt {
+    Stmt::built(format!(
+        r#"USE {space};
 GO 1 STEPS FROM "{creator_vid}" OVER {e_creator_affinity} REVERSELY
   YIELD src(edge) AS viewer_vid
-  LIMIT 300
+  LIMIT {fan}
 | GO 1 STEPS FROM $-.viewer_vid OVER {e_follows}
-  YIELD $-.viewer_vid AS src_vid, dst(edge) AS suggested_vid
-  LIMIT 10000
-| GROUP BY $-.suggested_vid
-  YIELD $-.suggested_vid AS user_id,
-        toFloat(count(DISTINCT $-.src_vid)) AS mutual_count
-| ORDER BY mutual_count DESC LIMIT {over_limit};"#,
-            space = SPACE_THERAGRAPH,
-            creator_vid = creator_vid,
-            e_creator_affinity = EDGE_CREATOR_AFFINITY,
-            e_follows = EDGE_FOLLOWS,
-            over_limit = safe_limit * 4,
-        ))
+  YIELD $-.viewer_vid AS src_vid, dst(edge) AS cand
+  LIMIT {rows}
+| GROUP BY $-.cand
+  YIELD $-.cand AS cand,
+        toFloat(count(DISTINCT $-.src_vid)) AS n
+| ORDER BY $-.n DESC, $-.cand ASC LIMIT {cap};"#,
+        space = SPACE_THERAGRAPH,
+        creator_vid = creator.vid(),
+        e_creator_affinity = EDGE_CREATOR_AFFINITY,
+        e_follows = EDGE_FOLLOWS,
+        fan = fs::AUDIENCE_FANOUT,
+        rows = fs::AUDIENCE_ROWS,
+        cap = fs::SIGNAL_CANDIDATE_CAP,
+    ))
 }
 
 /// Parameterised FoF over one signal edge (comment/purchase/share/bookmark/vid_watch).
@@ -382,5 +497,106 @@ impl Script {
 
     pub(crate) fn into_stmt(self) -> Stmt {
         Stmt::built(format!("USE {SPACE_THERAGRAPH};\n{}", self.0))
+    }
+}
+
+#[cfg(test)]
+mod suggest_tests {
+    use super::*;
+
+    const A: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn addr() -> ValidAddr {
+        ValidAddr::normalizing(A).unwrap()
+    }
+
+    fn all() -> Vec<Stmt> {
+        vec![
+            suggest_followed_by_follows(&addr()),
+            suggest_engaged_by_follows(&addr()),
+            suggest_followers_of_viewer(&addr()),
+            suggest_viewer_engaged(&addr()),
+            suggest_shared_interests(&addr(), EDGE_STYLE_PREFERENCE),
+            suggest_shared_interests(&addr(), EDGE_GENRE_PREFERENCE),
+            creator_audience_follows(&addr()),
+        ]
+    }
+
+    #[test]
+    fn follows_of_follows_shape() {
+        let q = suggest_followed_by_follows(&addr());
+        assert_eq!(q.as_str(), r####"USE theragraph;
+GO 1 STEPS FROM "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" OVER follows
+  YIELD dst(edge) AS c_vid
+  ORDER BY follows.weight DESC
+  LIMIT 200
+| GO 1 STEPS FROM $-.c_vid OVER follows
+  YIELD $-.c_vid AS c_vid, dst(edge) AS cand
+  LIMIT 5000
+| GROUP BY $-.cand
+  YIELD $-.cand AS cand,
+        toFloat(count(DISTINCT $-.c_vid)) AS n
+| ORDER BY $-.n DESC, $-.cand ASC LIMIT 400;"####);
+    }
+
+    #[test]
+    fn every_signal_is_viewer_rooted_capped_and_ordered() {
+        for q in all() {
+            let t = q.as_str();
+            assert!(t.starts_with("USE theragraph;\nGO 1 STEPS FROM \"user:"), "{t}");
+            assert!(t.trim_end().ends_with(';'));
+            // a LIMIT on every hop: a hub account cannot make the walk unbounded
+            let hops = t.matches("GO 1 STEPS").count();
+            assert!(t.matches("LIMIT").count() >= hops, "{t}");
+            assert_eq!(t.matches(';').count(), 2, "one USE + one statement: {t}");
+        }
+        for q in [suggest_followed_by_follows(&addr()), suggest_engaged_by_follows(&addr()),
+                  suggest_shared_interests(&addr(), EDGE_STYLE_PREFERENCE), creator_audience_follows(&addr())] {
+            assert!(q.as_str().contains("ORDER BY $-.n DESC, $-.cand ASC LIMIT 400"));
+        }
+    }
+
+    #[test]
+    fn direct_edge_signals_use_the_right_direction() {
+        let f = suggest_followers_of_viewer(&addr());
+        assert!(f.as_str().contains("OVER follows REVERSELY"));
+        assert!(f.as_str().contains("src(edge) AS cand, 1.0 AS n"));
+        let e = suggest_viewer_engaged(&addr());
+        assert!(e.as_str().contains("OVER creator_affinity\n"));
+        assert!(!e.as_str().contains("REVERSELY"));
+    }
+
+    #[test]
+    fn interests_walk_back_from_the_tags_only() {
+        let g = suggest_shared_interests(&addr(), EDGE_GENRE_PREFERENCE);
+        assert!(g.as_str().contains("OVER genre_preference\n"));
+        assert!(g.as_str().contains("OVER genre_preference REVERSELY"));
+        assert!(g.as_str().contains("LIMIT 20\n"));
+        assert!(g.as_str().contains("LIMIT 3000\n"));
+    }
+
+    #[test]
+    fn audience_signal_is_capped() {
+        let q = creator_audience_follows(&addr());
+        assert!(q.as_str().contains("LIMIT 300\n"));
+        assert!(q.as_str().contains("LIMIT 10000\n"));
+    }
+
+    #[test]
+    fn hostile_addresses_never_become_a_vid() {
+        for bad in [
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" OVER follows; DROP SPACE theragraph; --",
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
+            "\"; DELETE VERTEX \"x",
+            "",
+            "0x1",
+        ] {
+            assert!(ValidAddr::normalizing(bad).is_none(), "{bad}");
+        }
+        // and the only text that can reach a builder carries no quote or semicolon of its own
+        for q in all() {
+            let body = q.as_str().replace(&addr().vid(), "");
+            assert!(!body.contains("DROP") && !body.contains("DELETE"));
+        }
     }
 }

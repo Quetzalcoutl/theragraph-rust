@@ -163,33 +163,50 @@ pub(super) async fn get_user_preferences(
     }
 }
 
-/// Graph-walked "Who to Follow" suggestions for the profile page.
+/// "Who to Follow" suggestions computed from the VIEWER'S OWN graph
+/// (`recommendation::follow_suggestions`: follows-of-follows, what the viewer's follows engage
+/// with, people who follow the viewer, the viewer's own engagement; interests and the viewed
+/// creator's audience only boost). `{creator_address}` is context, never the source (an app
+/// with no viewed creator may pass the viewer's own address: it is excluded anyway).
+/// No evidence in the viewer's graph gives an empty list, never a popularity fallback.
 ///
-/// Returns up to 20 users from the creator's audience graph that the viewer
-/// isn't already following. Score = number of the creator's viewers who follow
-/// the suggested user — a proxy for "well-known in this community."
+/// Response shape is backward compatible: `address` and `score` as before; `reason` (machine
+/// code) and `connectors` (people in the viewer's circle behind it) are added fields.
 pub(super) async fn get_user_suggestions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path((viewer_address, creator_address)): Path<(String, String)>,
 ) -> Result<Json<UserSuggestionsResponse>, StatusCode> {
+    suggestions_response(state, headers, viewer_address, Some(creator_address)).await
+}
+
+async fn suggestions_response(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    viewer_address: String,
+    creator_address: Option<String>,
+) -> Result<Json<UserSuggestionsResponse>, StatusCode> {
     require_internal_key(&headers, state.internal_api_key.as_deref())?;
-    if !is_valid_eth_address(&viewer_address) || !is_valid_eth_address(&creator_address) {
+    if !is_valid_eth_address(&viewer_address)
+        || creator_address.as_deref().is_some_and(|c| !is_valid_eth_address(c))
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
 
     if let Some(ref graph) = state.graph {
-        let suggestions = graph
-            .get_viewer_based_user_suggestions(&viewer_address, &creator_address, 20)
+        let ranked = graph
+            .get_viewer_suggestions(&viewer_address, creator_address.as_deref(), 20)
             .await;
 
-        if !suggestions.is_empty() {
+        if !ranked.is_empty() {
             return Ok(Json(UserSuggestionsResponse {
-                suggestions: suggestions
+                suggestions: ranked
                     .into_iter()
-                    .map(|(addr, score)| UserSuggestion {
-                        address: addr.trim_start_matches("user:").to_owned(),
-                        score,
+                    .map(|r| UserSuggestion {
+                        address: r.vid.trim_start_matches("user:").to_owned(),
+                        score: r.score,
+                        reason: Some(r.reason.to_owned()),
+                        connectors: Some(r.connectors),
                     })
                     .collect(),
                 source: "graph".to_owned(),
@@ -197,7 +214,7 @@ pub(super) async fn get_user_suggestions(
         }
     }
 
-    // Fallback: empty list — callers should degrade to PostgreSQL-based suggestions.
+    // Nothing in the viewer's graph (or no graph): empty. Callers must not invent a list.
     Ok(Json(UserSuggestionsResponse {
         suggestions: vec![],
         source: "fallback".to_owned(),
