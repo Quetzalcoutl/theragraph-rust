@@ -32,6 +32,7 @@ pub mod engine;
 pub mod recommended_to_buffer;
 pub mod feature_extractor;
 pub mod feature_store;
+pub mod follow_suggestions;
 pub mod features;
 pub mod graph_client;
 pub mod graph_dlq;
