@@ -19,8 +19,9 @@ use crate::crypto::eth_signature;
 //
 // All three NIFs run on DirtyCpu: keygen ~0.1ms, sign ~0.5ms, verify ~0.7ms.
 // ML-DSA-65 (NIST FIPS 204) sizes: pubkey 1952 B, seckey 4032 B, signature 3293 B.
-// Note: function names use "ml_dsa65" to match the FIPS 204 standard. The HKDF
-// info string "theragraph-dilithium3-v1" is a protocol constant and must NOT change.
+// Note: function names use "ml_dsa65" to match the FIPS 204 standard. (The old
+// HKDF-from-secp256k1 key derivation was removed 2026-12-04; client keys are random
+// per device, the server only verifies. See docs/adr/0029-post-quantum-posture.md.)
 
 /// Generate a fresh ML-DSA-65 keypair.
 /// Returns `{public_key_bytes, secret_key_bytes}` allocated directly in BEAM heap.
