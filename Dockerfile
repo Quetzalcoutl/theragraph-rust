@@ -77,6 +77,11 @@ RUN touch src/main.rs \
   && mkdir -p /app/target/release/examples /app/examples \
   && [ -f /app/target/release/examples/consumer_nebula ] || touch /app/target/release/examples/consumer_nebula
 
+# Refuse to ship the dependency-cache stub. A real release binary is ~14 MB; the stub from the
+# dummy-main cache layer is ~300 KB, exits 0 and prints nothing, so the container restart-loops (2026-12-10).
+RUN test "$(stat -c%s /app/target/release/theragraph)" -gt 5000000 \
+  || { echo "=== /app/target/release/theragraph is a stub ($(stat -c%s /app/target/release/theragraph) bytes): rebuild without cache ==="; exit 1; }
+
 # nebula-console binary — extracted from the official Vesoft image
 FROM vesoft/nebula-console:v3.8.0 AS nebula-console
 
