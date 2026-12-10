@@ -116,7 +116,7 @@ RUN chmod +x /app/*.sh || true
 # Copy the compiled artifacts from builder
 COPY --from=builder /app/target/release/theragraph /app/theragraph
 COPY --from=builder /app/target/release/examples/consumer_nebula /app/consumer_nebula
-COPY --from=builder /app/examples/ /app/examples/
+COPY examples/ /app/examples/
 RUN ["/bin/sh","-c","[ -f /app/consumer_nebula ] && chmod +x /app/consumer_nebula || true; [ -f /app/theragraph ] && chmod +x /app/theragraph || true"]
 
 # Fail the BUILD, not the first start, if the binary needs a library (or a newer glibc) that this image does not have.
