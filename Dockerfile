@@ -65,6 +65,8 @@ RUN apt-get update -qq && apt-get install -y -qq \
 
 # Copy source and build the release binary
 COPY src ./src
+# src/config/chain_manifest.rs include_str!s manifest/100.json and manifest/11155111.json at compile time
+COPY manifest/ ./manifest/
 
 # (The queries are checked offline against the committed .sqlx data: SQLX_OFFLINE=1 above. Run `cargo sqlx prepare` on a developer machine
 # and commit .sqlx when a query changes.)
@@ -75,7 +77,9 @@ RUN touch src/main.rs \
        || { echo "=== release build FAILED: the first errors ==="; grep -nE '^error|error\[|error:|Killed|No space|fatal' /tmp/app-build.log | head -12; exit 1; } ) \
   && if [ -d examples ]; then cargo build --release --example consumer_nebula || true; fi \
   && mkdir -p /app/target/release/examples /app/examples \
-  && [ -f /app/target/release/examples/consumer_nebula ] || touch /app/target/release/examples/consumer_nebula
+  && { [ -f /app/target/release/examples/consumer_nebula ] || touch /app/target/release/examples/consumer_nebula; }
+# The braces matter: a bare `... && [ -f x ] || touch x` let any earlier failure (a failed cargo build)
+# fall through to `touch` and succeed, which is how the stub binary shipped.
 
 # Refuse to ship the dependency-cache stub. A real release binary is ~14 MB; the stub from the
 # dummy-main cache layer is ~300 KB, exits 0 and prints nothing, so the container restart-loops (2026-12-10).
