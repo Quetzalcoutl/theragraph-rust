@@ -28,7 +28,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 rdkafka = { version = "0.39", features = ["cmake-build", "ssl", "sasl"] }
 
 # Database - sqlx with connection pooling and migrations
-sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring", "postgres", "json", "chrono", "uuid", "migrate"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "json", "chrono", "uuid", "migrate"] }
 
 # Web framework - axum with full features
 axum = { version = "0.8", features = ["json", "query", "tracing", "macros"] }
