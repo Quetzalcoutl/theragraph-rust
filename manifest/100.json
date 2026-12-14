@@ -3,6 +3,7 @@
   "contracts": {
     "adminSafe": null,
     "deliveryFloat": null,
+    "freezeBrake": null,
     "moderator": null,
     "ownerPolicy": null,
     "ownerPolicySetup": null,

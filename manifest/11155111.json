@@ -3,6 +3,7 @@
   "contracts": {
     "adminSafe": "0xcc8755Cc335d144605Ed138Aaf91De47ba6629F4",
     "deliveryFloat": null,
+    "freezeBrake": null,
     "moderator": "0xcc8755Cc335d144605Ed138Aaf91De47ba6629F4",
     "ownerPolicy": "0xFDDd787511f6a9D39Ffa67887D5F46dD92376820",
     "ownerPolicySetup": "0x7742385ef991A3F06BECa6eB475aBa87300338f3",
