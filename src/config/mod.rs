@@ -187,7 +187,7 @@ pub const THERA_FRIENDZ: &str = "0x11d0e8f0ed3e7bbbf2fd4ca33ad9cd9aa798b0e8";
 // (ticket 037, `crate::token_id`) and a redeploy replaces it, so its address comes from the chain manifest (`chain_manifest::marketplace`, the same
 // file the app, the indexer and the bundler read). `THERA_FRIENDZ_V2_ADDRESS` in the environment still wins; a stale override beats the manifest,
 // so do not leave one set after a redeploy. A fresh cursor starts at `START_BLOCK`; set `START_BLOCK` to the manifest's
-// `theraFriendzV2StartBlock` to begin at the deployment instead of replaying older blocks.
+// `marketStartBlock` to begin at the deployment instead of replaying older blocks.
 
 /// Starting block for TheraFriendz contract indexing (sepolia — 2026-09-21 redeploy)
 pub const START_BLOCK: u64 = 11748133;

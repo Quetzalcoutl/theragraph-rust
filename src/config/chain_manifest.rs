@@ -19,10 +19,10 @@ fn manifest(chain_id: u64) -> Option<Value> {
     serde_json::from_str(raw).ok()
 }
 
-/// The marketplace (`contracts.theraFriendzV2`) the manifest names for `chain_id`, lower-cased. `None`: an unknown chain, or a chain where
+/// The marketplace (`contracts.market`) the manifest names for `chain_id`, lower-cased. `None`: an unknown chain, or a chain where
 /// no market is deployed yet (the manifest says `null`).
 pub fn marketplace(chain_id: u64) -> Option<String> {
-    manifest(chain_id)?["contracts"]["theraFriendzV2"].as_str().map(str::to_lowercase)
+    manifest(chain_id)?["contracts"]["market"].as_str().map(str::to_lowercase)
 }
 
 #[cfg(test)]
