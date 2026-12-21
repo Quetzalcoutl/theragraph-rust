@@ -19,9 +19,11 @@ mod edges;
 mod taste_erasure;
 pub(crate) mod nql;
 pub(crate) mod nql_read;
+mod schema_version;
 mod stmt;
 mod traversal;
 
+pub use schema_version::check_nebula_schema_version;
 pub use stmt::Stmt;
 
 // ── GraphTraversal trait ──────────────────────────────────────────────────────

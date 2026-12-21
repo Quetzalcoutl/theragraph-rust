@@ -23,28 +23,8 @@ use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
-mod address;
-mod api;
-mod boards;
-mod config;
-mod contract;
-mod crypto;
-mod database;
-mod error;
-mod event_processor;
-mod events;
-mod indexer;
-mod kafka;
-mod recommendation;
-mod state;
-mod token_id;
-
-pub use state::AppState;
-
-use config::Config;
-use database::Database;
-use error::Result;
-use kafka::KafkaProducer;
+// One declaration of the module tree: the lib crate owns it (lib.rs), this binary only wires it up.
+use theragraph::{api, database, event_processor, indexer, recommendation, AppState, Config, Database, KafkaProducer, Result};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -182,7 +162,7 @@ async fn main() -> Result<()> {
     // C4 / NASA-4: Schema version gate (hard).
     // Mismatched schema → startup fails unless NEBULA_SKIP_VERSION_CHECK=true
     // is set by an operator who explicitly acknowledges the risk.
-    if let Err(e) = check_nebula_schema_version(&graph_client).await {
+    if let Err(e) = recommendation::graph_client::check_nebula_schema_version(&graph_client).await {
         if std::env::var("NEBULA_SKIP_VERSION_CHECK").as_deref() == Ok("true") {
             warn!(
                 "⚠️  NEBULA_SKIP_VERSION_CHECK=true — proceeding despite schema mismatch: {}",
@@ -569,66 +549,6 @@ async fn run_score_update_cycle(
 
 /// Ensure recommendation tables exist on the given pool.
 /// Non-fatal: logs a warning and continues if migrations fail (prod DB isolation).
-/// NASA-4: Read the `schema_meta` vertex from Nebula and compare its `version`
-/// property to `NEBULA_SCHEMA_VERSION`.
-///
-/// Returns `Ok(())` when versions match or Nebula is unreachable (circuit open).
-/// Returns `Err(...)` when the version is explicitly wrong — startup must abort
-/// unless `NEBULA_SKIP_VERSION_CHECK=true` is set by a human operator.
-///
-/// Missing vertex (fresh cluster, `schema_meta` TAG not yet applied) → `Ok(())`
-/// with a WARN so a first-boot without the TAG doesn't block startup.
-async fn check_nebula_schema_version(
-    graph: &Arc<dyn recommendation::graph_client::GraphTraversal>,
-) -> anyhow::Result<()> {
-    use recommendation::schema_consts::{parse_schema_version_table, NEBULA_SCHEMA_VERSION};
-
-    let output = match graph.write_stmt(&recommendation::graph_client::nql_read::schema_meta_version()).await {
-        Ok(o) => o,
-        Err(e) => {
-            // Nebula unreachable (circuit open or not yet available): let the
-            // circuit-breaker handle recovery. Don't block startup.
-            warn!(
-                "⚠️ Nebula schema version check skipped — Nebula unreachable: {}. \
-                 Verify schema manually before serving traffic.",
-                e
-            );
-            return Ok(());
-        }
-    };
-
-    let nebula_version: Option<u32> = parse_schema_version_table(&output);
-
-    match nebula_version {
-        Some(v) if v == NEBULA_SCHEMA_VERSION => {
-            info!(
-                "✅ Nebula schema version {} matches expected (NEBULA_SCHEMA_VERSION={})",
-                v, NEBULA_SCHEMA_VERSION
-            );
-            Ok(())
-        }
-        Some(v) => {
-            anyhow::bail!(
-                "Nebula schema version mismatch — DB has v{}, code expects v{}. \
-                 Apply pending migrations in theragraph-nebula/init/ then restart. \
-                 See RUNBOOK.md § 'Schema version check fires'.",
-                v, NEBULA_SCHEMA_VERSION
-            )
-        }
-        None => {
-            // schema_meta vertex absent: fresh cluster or migration 16 not yet applied.
-            // Warn but allow startup — operators can apply migration 16 online.
-            warn!(
-                "⚠️ schema_meta vertex not found in Nebula (expected version {}). \
-                 Re-run init-entrypoint.sh to write it. \
-                 Set NEBULA_SKIP_VERSION_CHECK=true to silence this warning.",
-                NEBULA_SCHEMA_VERSION
-            );
-            Ok(())
-        }
-    }
-}
-
 async fn ensure_recommendation_tables(pool: &sqlx::PgPool) {
     info!("📦 Applying recommendation tables...");
     match database::run_migrations(pool).await {
@@ -737,23 +657,5 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
-    }
-}
-
-#[cfg(test)]
-mod schema_version_fetch_tests {
-    use super::*;
-    use recommendation::graph_client::test_support::CannedTransport;
-    use recommendation::graph_client::GraphClient;
-
-    #[tokio::test]
-    async fn golden_schema_version_fetch_statement() {
-        let (t, log) = CannedTransport::new("");
-        let graph: Arc<dyn recommendation::graph_client::GraphTraversal> = Arc::new(GraphClient::with_transport(t));
-        check_nebula_schema_version(&graph).await.unwrap();
-        assert_eq!(
-            log.lock().unwrap().clone(),
-            vec!["USE theragraph; FETCH PROP ON schema_meta \"schema_meta\" YIELD properties(vertex).version AS version;".to_string()]
-        );
     }
 }

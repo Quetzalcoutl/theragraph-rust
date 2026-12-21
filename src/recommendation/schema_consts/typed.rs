@@ -35,7 +35,6 @@ impl ValidAddr {
 
     /// Validate as-is: mixed case is REJECTED. This is what the Kafka-path
     /// `graph_sync` writers have always done.
-    #[allow(dead_code)] // used by event_processor::graph_sync, which only the bin crate compiles
     pub(crate) fn strict(raw: &str) -> Option<Self> {
         EthAddress::canonical(raw).map(Self)
     }
@@ -175,13 +174,11 @@ impl ReactionType {
     }
 
     /// The fixed reaction the Kafka-path `sync_like` writes.
-    #[allow(dead_code)] // bin crate only (event_processor::graph_sync)
     pub(crate) fn like() -> Self {
         Self("like".to_string())
     }
 
     /// The fixed reaction the Kafka-path `sync_purchase` writes on the `likes` edge.
-    #[allow(dead_code)] // bin crate only
     pub(crate) fn purchase() -> Self {
         Self("purchase".to_string())
     }

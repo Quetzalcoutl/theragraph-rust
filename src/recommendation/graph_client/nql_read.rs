@@ -461,7 +461,6 @@ pub(crate) fn stale_edges_lookup(which: StaleEdge, cutoff: u64) -> Stmt {
 }
 
 /// The startup schema gate: `FETCH PROP` of the `schema_meta` vertex's `version`. No inputs.
-#[allow(dead_code)] // used by the bin crate only (api/profile.rs, main.rs)
 pub(crate) fn schema_meta_version() -> Stmt {
     Stmt::built(format!(
         "USE {SPACE_THERAGRAPH}; FETCH PROP ON schema_meta \"schema_meta\" YIELD properties(vertex).version AS version;"

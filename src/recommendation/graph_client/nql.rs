@@ -281,7 +281,6 @@ pub(crate) fn bookmarked(user: UserRef<'_>, post: PostRef<'_>, event: &EventId) 
 }
 
 /// `shared` (user -> post), weight 1.5, insert-if-absent so reconciler replays keep `shared_at`.
-#[allow(dead_code)] // used by event_processor::graph_sync, which only the bin crate compiles
 pub(crate) fn shared(user: UserRef<'_>, post: PostRef<'_>, event: &EventId) -> Stmt {
     insert_edge(
         EDGE_SHARED, SHARED_EDGE_PROPS, true,
@@ -293,7 +292,6 @@ pub(crate) fn shared(user: UserRef<'_>, post: PostRef<'_>, event: &EventId) -> S
 /// The Kafka-path purchase: one batch of the `likes` (reaction "purchase") edge, the
 /// `purchases` edge (both insert-if-absent, weight `weight`), and `copies_minted + 1`
 /// on the original post vertex.
-#[allow(dead_code)] // used by event_processor::graph_sync, which only the bin crate compiles
 pub(crate) fn purchase_batch(buyer: UserRef<'_>, post: PostRef<'_>, event: &EventId, weight: f64) -> Stmt {
     let (usr, pst) = (Endpoint::User(buyer), Endpoint::Post(post));
     let purchase = ReactionType::purchase();
@@ -316,7 +314,6 @@ pub(crate) fn purchase_batch(buyer: UserRef<'_>, post: PostRef<'_>, event: &Even
 // ── UPDATE VERTEX (post listing terms) ────────────────────────────────────────
 
 /// Ensure the post vertex, then set its listing `price` (and `max_copies` when given).
-#[allow(dead_code)] // used by event_processor::graph_sync, which only the bin crate compiles
 pub(crate) fn post_listing(post: &PostId, price: f64, max_copies: Option<i64>) -> Stmt {
     let pst = Endpoint::Post((post, false));
     let max = max_copies.map(|m| format!(", {PROP_MAX_COPIES} = {m}")).unwrap_or_default();
@@ -339,7 +336,6 @@ pub(crate) fn delete_follows(follower: &ValidAddr, followee: &ValidAddr) -> Stmt
 }
 
 /// Remove the `likes` edge.
-#[allow(dead_code)] // used by event_processor::graph_sync, which only the bin crate compiles
 pub(crate) fn delete_likes(user: &ValidAddr, post: &PostId) -> Stmt {
     delete_edge(EDGE_LIKES, &user.vid(), &post.vid())
 }
@@ -475,7 +471,6 @@ pub(crate) fn forget_user(user: &ValidAddr) -> Stmt {
 
 /// `USE {space}; INSERT VERTEX IF NOT EXISTS user(...)`: the single-statement ensure the
 /// onboarding seed runs (note the space after `USE {space};`, unlike `in_space`).
-#[allow(dead_code)] // used by the bin crate only (api/profile.rs, main.rs)
 pub(crate) fn ensure_user_vertex(user: &ValidAddr) -> Stmt {
     Stmt::built(format!("USE {SPACE_THERAGRAPH}; {}", ensure_user_vertex_nql(&user.vid(), user.as_str())))
 }
