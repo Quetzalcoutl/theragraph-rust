@@ -2,7 +2,7 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use tracing::{debug, error, warn};
 
-use super::{nql_read, GraphClient, GraphTransport, FofBucket, Stmt, normalize_address};
+use super::{nql_read, GraphClient, GraphTransport, FofBucket, Stmt};
 use crate::recommendation::follow_suggestions::{self, rank_suggestions, RankedSuggestion, SuggestionSignals};
 use crate::recommendation::graph_transport::parse_nebula_table;
 use crate::recommendation::schema_consts::{
@@ -86,7 +86,7 @@ fn build_recommended_to_body(user_address: &str, served: &[(Box<str>, f32)]) -> 
 /// Returns the validated address on success, bails with a contextual message on failure.
 fn checked_address(raw: &str, fn_name: &str) -> anyhow::Result<ValidAddr> {
     ValidAddr::normalizing(raw).ok_or_else(|| {
-        anyhow::anyhow!("{fn_name}: invalid address: {}", normalize_address(raw))
+        anyhow::anyhow!("{fn_name}: invalid address: {}", raw)
     })
 }
 

@@ -251,16 +251,6 @@ impl<T: GraphTransport> Clone for GraphClient<T> {
     }
 }
 
-/// Normalise an Ethereum address to lowercase so VIDs are always consistent.
-///
-/// VID-CASE-001: callers must normalise before building any `format!("user:{addr}")`
-/// VID string.  `is_safe_address` now only accepts lowercase hex, so any address
-/// that passes validation is already lowercase — but explicit normalisation at each
-/// write-path call site makes the invariant visible and guards against future refactors.
-pub fn normalize_address(addr: &str) -> String {
-    addr.to_lowercase()
-}
-
 /// Map a reaction type string to a recommendation signal weight.
 /// Used by both the API interaction handler and the Kafka event processor
 /// so both write paths produce consistent weight values on likes edges.

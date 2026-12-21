@@ -70,61 +70,6 @@
         assert_eq!(classify_event_type("CONTENTLIKED"), None); // case-sensitive
     }
 
-    // ── normalise_address ───────────────────────────────────────────────────
-
-    #[test]
-    fn normalise_address_lowercases() {
-        assert_eq!(
-            normalise_address("0xABCDEF"),
-            Some("0xabcdef".to_string())
-        );
-    }
-
-    #[test]
-    fn normalise_address_already_lowercase_unchanged() {
-        assert_eq!(
-            normalise_address("0xdeadbeef"),
-            Some("0xdeadbeef".to_string())
-        );
-    }
-
-    #[test]
-    fn normalise_address_empty_returns_none() {
-        assert_eq!(normalise_address(""), None);
-        assert_eq!(normalise_address("   "), None);
-    }
-
-    // ── extract_follow_addrs ────────────────────────────────────────────────
-
-    #[test]
-    fn extract_follow_addrs_happy_path() {
-        let data = serde_json::json!({
-            "follower": "0xALICE",
-            "target":   "0xBOB"
-        });
-        let (f, t) = extract_follow_addrs(&data).unwrap();
-        assert_eq!(f, "0xalice");
-        assert_eq!(t, "0xbob");
-    }
-
-    #[test]
-    fn extract_follow_addrs_missing_follower_returns_none() {
-        let data = serde_json::json!({ "target": "0xBOB" });
-        assert!(extract_follow_addrs(&data).is_none());
-    }
-
-    #[test]
-    fn extract_follow_addrs_missing_target_returns_none() {
-        let data = serde_json::json!({ "follower": "0xALICE" });
-        assert!(extract_follow_addrs(&data).is_none());
-    }
-
-    #[test]
-    fn extract_follow_addrs_empty_strings_return_none() {
-        let data = serde_json::json!({ "follower": "", "target": "0xBOB" });
-        assert!(extract_follow_addrs(&data).is_none());
-    }
-
     // ── follow / unfollow score delta arithmetic ────────────────────────────
     // The SQL uses LEAST/GREATEST to clamp.  Mirror the arithmetic here so
     // the test documents the intended semantics regardless of DB.

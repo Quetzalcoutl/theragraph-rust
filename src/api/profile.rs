@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
+use crate::address::EthAddress;
 use crate::recommendation::{
     model::EurekaPayload,
     preferences::{seed_from_genesis_eureka, write_tag_preferences_delta},
@@ -16,7 +17,7 @@ use crate::recommendation::{
 use super::{
     AppState, UserSuggestionsResponse, UserSuggestion, OnboardingSeedRequest,
     TagPreferencesDeltaRequest, GenrePreferencesRequest, GenrePreferencesResponse, require_internal_key,
-    is_valid_eth_address, MAX_GENRE_SLUGS, genre_slug,
+    parse_address, MAX_GENRE_SLUGS, genre_slug,
 };
 
 /// The fixed onboarding-preset vocabulary: any string outside it would reach `seed_from_presets`
@@ -45,14 +46,14 @@ const BAD_REQUEST: Reject = Reject(StatusCode::BAD_REQUEST);
 pub(super) struct ValidSignal {
     /// `resolve_time_context`'s canonical value ("anytime" when omitted).
     pub(super) time_context: String,
+    /// The person the signal is about, parsed once at the edge.
+    pub(super) user: EthAddress,
 }
 
 /// The pure checks of `POST /api/v1/companion-signal` (everything after the auth check), in the
 /// order the handler always ran them. Every refusal is a 400.
 pub(super) fn validate_companion_signal(req: &CompanionSignalRequest) -> Result<ValidSignal, Reject> {
-    if !is_valid_eth_address(&req.user_address) {
-        return Err(BAD_REQUEST);
-    }
+    let user = parse_address(&req.user_address).map_err(Reject)?;
     if req.signal_type != "music_preference" {
         return Err(BAD_REQUEST);
     }
@@ -76,10 +77,10 @@ pub(super) fn validate_companion_signal(req: &CompanionSignalRequest) -> Result<
     let Some(time_context) = resolve_time_context(&req.time_context).map(str::to_owned) else {
         return Err(BAD_REQUEST);
     };
-    if req.artist_affinity.len() > 5 || req.artist_affinity.iter().any(|a| !is_valid_eth_address(a)) {
+    if req.artist_affinity.len() > 5 || req.artist_affinity.iter().any(|a| parse_address(a).is_err()) {
         return Err(BAD_REQUEST);
     }
-    Ok(ValidSignal { time_context })
+    Ok(ValidSignal { time_context, user })
 }
 
 /// One step of what `POST /genre-preferences/{addr}` does after the body is validated.
@@ -145,13 +146,11 @@ pub(super) async fn get_user_preferences(
     Path(user_address): Path<String>,
 ) -> Result<Json<crate::recommendation::UserPreferences>, StatusCode> {
     require_internal_key(&headers, state.internal_api_key.as_deref())?;
-    if !is_valid_eth_address(&user_address) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let user_address = parse_address(&user_address)?;
     match crate::recommendation::preferences::get_or_create_preferences(
         &state.pool,
         state.engine.cache(),
-        &user_address,
+        user_address.as_str(),
     )
     .await
     {
@@ -187,15 +186,12 @@ async fn suggestions_response(
     creator_address: Option<String>,
 ) -> Result<Json<UserSuggestionsResponse>, StatusCode> {
     require_internal_key(&headers, state.internal_api_key.as_deref())?;
-    if !is_valid_eth_address(&viewer_address)
-        || creator_address.as_deref().is_some_and(|c| !is_valid_eth_address(c))
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let viewer_address = parse_address(&viewer_address)?;
+    let creator_address = creator_address.as_deref().map(parse_address).transpose()?;
 
     if let Some(ref graph) = state.graph {
         let ranked = graph
-            .get_viewer_suggestions(&viewer_address, creator_address.as_deref(), 20)
+            .get_viewer_suggestions(viewer_address.as_str(), creator_address.as_ref().map(EthAddress::as_str), 20)
             .await;
 
         if !ranked.is_empty() {
@@ -233,9 +229,7 @@ pub(super) async fn seed_onboarding_preferences(
     axum::Json(req): axum::Json<OnboardingSeedRequest>,
 ) -> Result<StatusCode, StatusCode> {
     require_internal_key(&headers, state.internal_api_key.as_deref())?;
-    if !is_valid_eth_address(&req.user_address) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let user = parse_address(&req.user_address)?;
     if req.presets.is_empty() || req.presets.len() > 10 {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -248,7 +242,7 @@ pub(super) async fn seed_onboarding_preferences(
     crate::recommendation::preferences::seed_from_presets(
         &state.pool,
         state.engine.cache(),
-        &req.user_address,
+        user.as_str(),
         &req.presets,
     )
     .await
@@ -260,7 +254,7 @@ pub(super) async fn seed_onboarding_preferences(
     // Ensure the user vertex exists in Nebula so future edge writes have a valid src VID.
     if let Some(ref graph) = state.graph {
         let graph = Arc::clone(graph);
-        let addr = req.user_address.clone();
+        let addr = user.to_string();
         tokio::spawn(async move {
             if let Err(e) = ensure_seeded_user_vertex(graph.as_ref(), &addr).await {
                 warn!("[seed_onboarding] user vertex upsert failed (CB open?): {e}");
@@ -273,7 +267,7 @@ pub(super) async fn seed_onboarding_preferences(
 
 /// `INSERT VERTEX IF NOT EXISTS user ...` for an onboarding-seeded user.
 ///
-/// The address is lower-cased first (`ValidAddr::normalizing`): `is_valid_eth_address` accepts a
+/// The address is lower-cased first (`ValidAddr::normalizing`): `parse_address` accepts a
 /// checksummed address, but every other writer uses the lowercase vertex id, so a mixed-case
 /// vertex would be a second, orphaned user.
 async fn ensure_seeded_user_vertex(
@@ -294,14 +288,12 @@ pub(super) async fn seed_genesis_preferences(
     axum::Json(payload): axum::Json<EurekaPayload>,
 ) -> Result<impl axum::response::IntoResponse, StatusCode> {
     require_internal_key(&headers, state.internal_api_key.as_deref())?;
-    if !is_valid_eth_address(&addr) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let addr = parse_address(&addr)?;
 
     let result = seed_from_genesis_eureka(
         &state.pool,
         state.engine.cache(),
-        &addr,
+        addr.as_str(),
         payload,
     )
     .await
@@ -329,19 +321,17 @@ pub(super) async fn write_tag_preferences(
     axum::Json(req): axum::Json<TagPreferencesDeltaRequest>,
 ) -> Result<StatusCode, StatusCode> {
     require_internal_key(&headers, state.internal_api_key.as_deref())?;
-    if !is_valid_eth_address(&req.user_address) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let user = parse_address(&req.user_address)?;
 
     write_tag_preferences_delta(
         &state.pool,
         state.engine.cache(),
-        &req.user_address,
+        user.as_str(),
         req.tag_preferences,
     )
     .await
     .map_err(|e| {
-        warn!("write_tag_preferences_delta failed for {}: {:?}", req.user_address, e);
+        warn!("write_tag_preferences_delta failed for {user}: {e:?}");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
@@ -359,11 +349,11 @@ pub(super) async fn record_companion_signal(
 ) -> Result<StatusCode, StatusCode> {
     require_internal_key(&headers, state.internal_api_key.as_deref())?;
 
-    let ValidSignal { time_context } = validate_companion_signal(&req)?;
+    let ValidSignal { time_context, user } = validate_companion_signal(&req)?;
 
     if let Some(ref graph) = state.graph {
         let graph = Arc::clone(graph);
-        let user = req.user_address.clone();
+        let user = user.to_string();
         let style_tags = req.style_tags.clone();
         let genre_ids = req.genre_ids.clone();
         let confidence = req.confidence;
@@ -395,9 +385,7 @@ pub(super) async fn write_genre_preferences(
     axum::Json(req): axum::Json<GenrePreferencesRequest>,
 ) -> Result<StatusCode, StatusCode> {
     require_internal_key(&headers, state.internal_api_key.as_deref())?;
-    if !is_valid_eth_address(&user_address) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let user_address = parse_address(&user_address)?;
     let mut old_slugs: Vec<String> = Vec::new();
     // Reject-on-overflow (not silent truncation) and strict kebab-case: see `genre_slug`.
     genre_slug::parse_body(&req.genre_slugs).map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -409,18 +397,18 @@ pub(super) async fn write_genre_preferences(
         match step {
             GenreWriteStep::ReadOldSet => {
                 if let Some(ref graph) = state.graph {
-                    old_slugs = graph.get_genre_preferences(&user_address).await.keys().map(|s| s.to_string()).collect();
+                    old_slugs = graph.get_genre_preferences(user_address.as_str()).await.keys().map(|s| s.to_string()).collect();
                 }
             }
             GenreWriteStep::InvalidateOldFeeds => {
                 if !old_slugs.is_empty() {
-                    state.engine.invalidate_genre_feed(&user_address, &old_slugs).await;
+                    state.engine.invalidate_genre_feed(user_address.as_str(), &old_slugs).await;
                 }
             }
             GenreWriteStep::SpawnReplace => {
                 if let Some(ref graph) = state.graph {
                     let graph = Arc::clone(graph);
-                    let addr = user_address.clone();
+                    let addr = user_address.to_string();
                     let genre_slugs = req.genre_slugs.clone();
                     tokio::spawn(async move {
                         graph.replace_declared_genre_preferences(&addr, &genre_slugs).await;
@@ -429,7 +417,7 @@ pub(super) async fn write_genre_preferences(
             }
             GenreWriteStep::InvalidatePrefsCache => {
                 if let Some(cache) = state.engine.cache() {
-                    cache.delete_genre_preferences(&user_address).await;
+                    cache.delete_genre_preferences(user_address.as_str()).await;
                 }
             }
         }
@@ -454,12 +442,9 @@ pub(super) async fn get_genre_preferences(
     Path(user_address): Path<String>,
 ) -> Result<Json<GenrePreferencesResponse>, StatusCode> {
     require_internal_key(&headers, state.internal_api_key.as_deref())?;
-    if !is_valid_eth_address(&user_address) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let address = user_address.to_lowercase();
+    let address = parse_address(&user_address)?;
     let slugs = match state.graph {
-        Some(ref graph) => graph.get_declared_genre_slugs(&address).await.ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
+        Some(ref graph) => graph.get_declared_genre_slugs(address.as_str()).await.ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
         None => Vec::new(),
     };
     Ok(Json(declared_slugs_response(slugs)))
@@ -648,13 +633,11 @@ pub(super) async fn rebuild_preferences(
     Path(user_address): Path<String>,
 ) -> Result<Json<crate::recommendation::UserPreferences>, StatusCode> {
     require_internal_key(&headers, state.internal_api_key.as_deref())?;
-    if !is_valid_eth_address(&user_address) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let user_address = parse_address(&user_address)?;
     match crate::recommendation::preferences::rebuild_user_preferences(
         &state.pool,
         state.engine.cache(),
-        &user_address,
+        user_address.as_str(),
     )
     .await
     {
@@ -801,7 +784,9 @@ mod validator_tests {
 
     #[test]
     fn a_minimal_signal_is_valid_with_anytime() {
-        assert_eq!(validate_companion_signal(&req(base())), Ok(ValidSignal { time_context: "anytime".into() }));
+        let ok = validate_companion_signal(&req(base())).unwrap();
+        assert_eq!(ok.time_context, "anytime");
+        assert_eq!(ok.user.as_str(), ADDR);
     }
 
     #[test]

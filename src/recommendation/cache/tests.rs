@@ -842,6 +842,27 @@ use super::*;
         );
     }
 
+    // ── every address-keyed constructor folds a checksummed address ─────────
+    // The Redis boundary lowercases for itself (its callers include the Kafka paths and tests with
+    // short addresses), so a checksummed spelling and its lowercase form are the SAME key. Pinned
+    // as literals: a changed key string is a cold cache for everybody.
+
+    #[test]
+    fn every_address_keyed_constructor_pins_the_lowercase_key_for_a_checksummed_address() {
+        const MIXED: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+        const L: &str = "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed";
+        assert_eq!(CacheKey::prefs(MIXED), format!("rec:prefs:v2:{L}"));
+        assert_eq!(CacheKey::recs(MIXED, "enhanced"), format!("rec:results:v2:{L}:enhanced"));
+        assert_eq!(CacheKey::rec_dirty(MIXED), format!("rec:dirty:v1:{L}"));
+        assert_eq!(CacheKey::session(MIXED), format!("rec:session:v2:{L}"));
+        assert_eq!(CacheKey::style_prefs(MIXED), format!("rec:style_prefs:v1:{L}"));
+        assert_eq!(CacheKey::genre_prefs(MIXED), format!("rec:genre_prefs:v1:{L}"));
+        assert_eq!(CacheKey::user_suggestions(MIXED, MIXED), format!("rec:suggestions:v2:{L}:{L}"));
+        assert_eq!(CacheKey::topic_affinity(MIXED, "Jazz"), format!("topic_affinity:{L}:jazz"));
+        assert_eq!(CacheKey::following(MIXED), CacheKey::following(L));
+        assert_eq!(CacheKey::seen(MIXED), CacheKey::seen(L));
+    }
+
     // ── compile-time guarantee note ──────────────────────────────────────────
 
     // There are no hardcoded prefix strings scattered in the rest of the codebase.

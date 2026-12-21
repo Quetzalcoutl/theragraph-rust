@@ -9,7 +9,7 @@ use tracing::{error, warn};
 use crate::recommendation::{FeedSource, ScoredNft, types::ContentType};
 use super::{
     AppState, FeedQuery, FeedResponse, RecommendationsQuery, RequestId,
-    require_internal_key, is_valid_eth_address, build_feed_response, clamp_query, MAX_LIMIT,
+    require_internal_key, parse_address, build_feed_response, clamp_query, MAX_LIMIT,
     parse_genre_slugs,
 };
 
@@ -57,15 +57,13 @@ pub(super) async fn get_following_feed(
     // BUG-003: require internal key — these endpoints return per-user personalized data.
     require_internal_key(&headers, state.internal_api_key.as_deref())?;
     tracing::Span::current().record("request_id", req_id.0.as_str());
-    if !is_valid_eth_address(&user_address) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let user_address = parse_address(&user_address)?;
     let (limit, _offset) = clamp_query(query.limit, query.offset);
     // M3: fallback chain — following → trending. A DB hiccup never returns 500.
     let items = feed_with_fallback(
         state.following_feed.as_ref(),
         state.trending_feed.as_ref(),
-        &user_address,
+        user_address.as_str(),
         limit,
         query.contract_type.as_deref(),
     ).await;
@@ -84,9 +82,7 @@ pub(super) async fn get_enhanced_feed(
     // BUG-003: require internal key — personalized per-user data.
     require_internal_key(&headers, state.internal_api_key.as_deref())?;
     tracing::Span::current().record("request_id", req_id.0.as_str());
-    if !is_valid_eth_address(&user_address) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let user_address = parse_address(&user_address)?;
     if let Some(ref ct) = query.contract_type {
         if ContentType::from_str(ct).is_none() {
             return Err(StatusCode::BAD_REQUEST);
@@ -101,7 +97,7 @@ pub(super) async fn get_enhanced_feed(
     let items = feed_with_fallback(
         state.enhanced_feed.as_ref(),
         state.trending_feed.as_ref(),
-        &user_address,
+        user_address.as_str(),
         limit,
         query.contract_type.as_deref(),
     ).await;
@@ -120,9 +116,7 @@ pub(super) async fn get_recommendations(
     // BUG-003: require internal key — personalized per-user data.
     require_internal_key(&headers, state.internal_api_key.as_deref())?;
     tracing::Span::current().record("request_id", req_id.0.as_str());
-    if !is_valid_eth_address(&user_address) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let user_address = parse_address(&user_address)?;
     if let Some(ref ct) = query.contract_type {
         if ContentType::from_str(ct).is_none() {
             return Err(StatusCode::BAD_REQUEST);
@@ -146,7 +140,7 @@ pub(super) async fn get_recommendations(
     let result = state
         .engine
         .get_recommendations_coalesced(
-            &user_address,
+            user_address.as_str(),
             limit,
             query.contract_type.as_deref(),
             query.exclude_seen,
@@ -160,7 +154,7 @@ pub(super) async fn get_recommendations(
             // recommended_to edge feedback loop is closed at serve time.
             if let Some(ref graph) = state.graph {
                 let graph = Arc::clone(graph);
-                let addr = user_address.clone();
+                let addr = user_address.to_string();
                 let nft_ids: Vec<String> = items.iter().map(|s| s.nft_id.to_string()).collect();
                 // S24-BATCH: single nGQL round-trip instead of N sequential subprocess spawns.
                 let mark_fut = async move {

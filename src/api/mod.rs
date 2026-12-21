@@ -168,8 +168,12 @@ fn build_feed_response(items: Vec<ScoredNft>, limit: usize, has_more_override: O
     FeedResponse { items, total, has_more }
 }
 
-fn is_valid_eth_address(addr: &str) -> bool {
-    addr.parse::<EthAddress>().is_ok()
+/// The handler edge for an address: parse once (`EthAddress`: lowercased, `0x` + 40 hex, a
+/// checksummed spelling is accepted), refuse with 400 otherwise, and pass the lowercase form
+/// down. The callees below still fold to lowercase themselves (cache keys, SQL binds, VIDs);
+/// that is idempotent on an `EthAddress`, and keeps them safe for the Kafka paths that call them.
+fn parse_address(raw: &str) -> Result<EthAddress, StatusCode> {
+    raw.parse::<EthAddress>().map_err(|_| StatusCode::BAD_REQUEST)
 }
 
 /// Response for feed endpoints

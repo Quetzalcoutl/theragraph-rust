@@ -415,29 +415,6 @@ pub(crate) fn classify_event_type(event_type: &str) -> Option<&'static str> {
     }
 }
 
-/// Normalise a blockchain address for storage: lowercase, empty-string guard.
-/// Returns `None` when the input is blank (or only whitespace after trim).
-#[allow(dead_code)]
-pub(crate) fn normalise_address(raw: &str) -> Option<String> {
-    let lower = raw.to_lowercase();
-    if lower.trim().is_empty() {
-        None
-    } else {
-        Some(lower)
-    }
-}
-
-/// Extract the follow-event actor addresses from a JSON data payload.
-/// Returns `(follower, target)`, both normalised, or `None` if either is absent.
-#[allow(dead_code)]
-pub(crate) fn extract_follow_addrs(
-    data: &serde_json::Value,
-) -> Option<(String, String)> {
-    let follower = normalise_address(data.get("follower")?.as_str()?)?;
-    let target = normalise_address(data.get("target")?.as_str()?)?;
-    Some((follower, target))
-}
-
 // ── Unit tests ──────────────────────────────────────────────────────────────
 
 

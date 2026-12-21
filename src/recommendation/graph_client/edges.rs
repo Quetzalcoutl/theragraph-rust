@@ -1,6 +1,6 @@
 use tracing::warn;
 
-use super::{nql, GraphClient, GraphTransport, normalize_address, map_reaction_weight};
+use super::{nql, GraphClient, GraphTransport, map_reaction_weight};
 use crate::recommendation::schema_consts::{
     CommentPreview, EventId, GenreSlug, PostId, ReactionType, StyleTag, TimeContext, ValidAddr,
 };
@@ -92,7 +92,7 @@ impl<T: GraphTransport> GraphClient<T> {
         let (Some(viewer), Some(post), Some(event)) =
             (ValidAddr::normalizing(viewer), PostId::parse(post_id), EventId::parse(event_id))
         else {
-            warn!("write_view_event: invalid input — viewer={} post_id={post_id}", normalize_address(viewer));
+            warn!("write_view_event: invalid input — viewer={} post_id={post_id}", viewer);
             return;
         };
         if duration_seconds == 0 {
@@ -129,8 +129,8 @@ impl<T: GraphTransport> GraphClient<T> {
         else {
             warn!(
                 "write_creator_affinity: invalid input — viewer={} creator={}",
-                normalize_address(viewer),
-                normalize_address(creator)
+                viewer,
+                creator
             );
             return;
         };
@@ -166,7 +166,7 @@ impl<T: GraphTransport> GraphClient<T> {
         let (Some(listener), Some(post), Some(event)) =
             (ValidAddr::normalizing(listener), PostId::parse(post_id), EventId::parse(event_id))
         else {
-            warn!("write_music_listen_edge: invalid input — listener={} post_id={post_id}", normalize_address(listener));
+            warn!("write_music_listen_edge: invalid input — listener={} post_id={post_id}", listener);
             return;
         };
         if duration_seconds == 0 {
@@ -200,7 +200,7 @@ impl<T: GraphTransport> GraphClient<T> {
         let (Some(viewer), Some(post), Some(event)) =
             (ValidAddr::normalizing(viewer), PostId::parse(post_id), EventId::parse(event_id))
         else {
-            warn!("write_vid_watch_edge: invalid input — viewer={} post={post_id}", normalize_address(viewer));
+            warn!("write_vid_watch_edge: invalid input — viewer={} post={post_id}", viewer);
             return;
         };
         let dur = duration_seconds.min(7200);
@@ -230,8 +230,8 @@ impl<T: GraphTransport> GraphClient<T> {
         else {
             warn!(
                 "write_music_creator_affinity: invalid input — listener={} creator={}",
-                normalize_address(listener),
-                normalize_address(creator)
+                listener,
+                creator
             );
             return;
         };
@@ -264,7 +264,7 @@ impl<T: GraphTransport> GraphClient<T> {
         time_context: &str,
     ) {
         let Some(user) = ValidAddr::normalizing(user) else {
-            warn!("write_companion_preference_edges: invalid user={}", normalize_address(user));
+            warn!("write_companion_preference_edges: invalid user={}", user);
             return;
         };
         // Omitted time_context (serde default "") means "anytime". Anything
@@ -313,7 +313,7 @@ impl<T: GraphTransport> GraphClient<T> {
     /// sanitize to empty are skipped. Best-effort; never propagates errors.
     pub async fn write_genre_preference_edges(&self, user: &str, genre_slugs: &[String]) {
         let Some(user) = ValidAddr::normalizing(user) else {
-            warn!("write_genre_preference_edges: invalid user={}", normalize_address(user));
+            warn!("write_genre_preference_edges: invalid user={}", user);
             return;
         };
         let usr_vid = user.vid();
@@ -335,8 +335,7 @@ impl<T: GraphTransport> GraphClient<T> {
     /// declared set cannot be read, nothing is deleted. Best-effort; never propagates errors.
     pub async fn replace_declared_genre_edges(&self, user: &str, genre_slugs: &[String]) {
         self.write_genre_preference_edges(user, genre_slugs).await;
-        let user_norm = normalize_address(user);
-        if let Some(user) = ValidAddr::normalizing(&user_norm) {
+        if let Some(user) = ValidAddr::normalizing(user) {
             let kept: std::collections::HashSet<String> =
                 genre_slugs.iter().filter_map(|s| GenreSlug::sanitize(s)).map(|g| g.as_str().to_string()).collect();
             match self.get_declared_genre_slugs(user.as_str()).await {
@@ -355,7 +354,7 @@ impl<T: GraphTransport> GraphClient<T> {
         }
         // The recommender's cached read of this user's genre preferences is now stale.
         if let Some(ref cache) = self.cache {
-            cache.delete_genre_preferences(&user_norm).await;
+            cache.delete_genre_preferences(user).await;
         }
     }
 
@@ -371,7 +370,7 @@ impl<T: GraphTransport> GraphClient<T> {
         let (Some(commenter), Some(post), Some(event)) =
             (ValidAddr::normalizing(commenter), PostId::parse(post_id), EventId::parse(event_id))
         else {
-            warn!("write_comments_on: invalid input — commenter={} post_id={post_id}", normalize_address(commenter));
+            warn!("write_comments_on: invalid input — commenter={} post_id={post_id}", commenter);
             return;
         };
         // Truncated to 120 chars with every character that could break an nGQL string stripped.
@@ -404,7 +403,7 @@ impl<T: GraphTransport> GraphClient<T> {
         ) else {
             warn!(
                 "write_likes_edge: invalid input — liker={} post_id={post_id} reaction_type={reaction_type}",
-                normalize_address(liker)
+                liker
             );
             return;
         };
@@ -437,7 +436,7 @@ impl<T: GraphTransport> GraphClient<T> {
         let (Some(buyer), Some(post), Some(event)) =
             (ValidAddr::normalizing(buyer), PostId::parse(post_id), EventId::parse(event_id))
         else {
-            warn!("write_purchases_edge: invalid input — buyer={} post_id={post_id}", normalize_address(buyer));
+            warn!("write_purchases_edge: invalid input — buyer={} post_id={post_id}", buyer);
             return;
         };
         let buyer_vid = buyer.vid();
@@ -465,7 +464,7 @@ impl<T: GraphTransport> GraphClient<T> {
         let (Some(user), Some(post), Some(event)) =
             (ValidAddr::normalizing(user), PostId::parse(post_id), EventId::parse(event_id))
         else {
-            warn!("write_bookmark_edge: invalid input — user={} post_id={post_id}", normalize_address(user));
+            warn!("write_bookmark_edge: invalid input — user={} post_id={post_id}", user);
             return;
         };
         let usr_vid = user.vid();
@@ -480,7 +479,7 @@ impl<T: GraphTransport> GraphClient<T> {
     /// Delete the `bookmarked` edge when a user removes a save via the REST API.
     pub async fn delete_bookmark_edge(&self, user: &str, post_id: &str) {
         let (Some(user), Some(post)) = (ValidAddr::normalizing(user), PostId::parse(post_id)) else {
-            warn!("delete_bookmark_edge: invalid input — user={} post_id={post_id}", normalize_address(user));
+            warn!("delete_bookmark_edge: invalid input — user={} post_id={post_id}", user);
             return;
         };
         let query = nql::delete_bookmarked(&user, &post);

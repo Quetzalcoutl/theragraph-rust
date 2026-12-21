@@ -1,9 +1,14 @@
-/// Validated, normalized Ethereum address.
+/// Validated, normalized Ethereum address: the ONE rule for what an address is.
 ///
 /// Invariant: always lowercase, always `0x` + 40 hex chars.
-/// Construct via [`EthAddress::try_from`] or [`EthAddress::from_str`].
-/// Nothing in this crate should call `.to_lowercase()` on a raw address
-/// string — use this type at the seam instead.
+/// Construct via [`EthAddress::try_from`] or [`EthAddress::from_str`] (REST path: fold to
+/// lowercase first, then check) or [`EthAddress::canonical`] (Kafka path: the input must
+/// already be the canonical spelling, a checksummed or `0X` spelling is refused).
+/// Both ends of the rule live here; `schema_consts::is_safe_address` and `ValidAddr` sit on
+/// top of it. A REST handler parses once at its edge and passes the lowercase `&str` down,
+/// so nothing below it re-lowercases a value that is already an `EthAddress`.
+/// The shared vectors (`tests/fixtures/address-vectors-v1.json`) pin the rule against the
+/// app, the indexer and the bundler.
 use std::fmt;
 use std::str::FromStr;
 
@@ -17,17 +22,28 @@ pub enum AddressError {
     Invalid(String),
 }
 
-#[allow(dead_code)]
+/// Already the canonical spelling: `0x` + exactly 40 lowercase hex digits (ASCII).
+///
+/// Nothing is folded: a mixed-case or `0X` spelling is NOT canonical. Safe to embed in a
+/// Nebula VID or property string (the VID space is FIXED_STRING(64), `user:` + 42 fits).
+#[inline]
+pub(crate) fn is_canonical(addr: &str) -> bool {
+    addr.starts_with("0x")
+        && addr.len() == 42
+        && addr[2..].bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+#[allow(dead_code)] // the bin crate does not use every accessor
 impl EthAddress {
     /// Inner normalized string reference.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// Normalize a raw string without length check (for internal use where
-    /// addresses have already been validated upstream).
-    pub fn normalize_unchecked(raw: &str) -> String {
-        raw.to_lowercase()
+    /// Take `raw` as-is: `Some` only when it is already canonical (see [`is_canonical`]).
+    /// This is what the Kafka-path `graph_sync` writers have always done.
+    pub(crate) fn canonical(raw: &str) -> Option<Self> {
+        is_canonical(raw).then(|| Self(raw.to_owned()))
     }
 }
 
@@ -35,15 +51,7 @@ impl FromStr for EthAddress {
     type Err = AddressError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let lower = s.to_lowercase();
-        if lower.len() == 42
-            && lower.starts_with("0x")
-            && lower[2..].chars().all(|c| c.is_ascii_hexdigit())
-        {
-            Ok(Self(lower))
-        } else {
-            Err(AddressError::Invalid(s.to_owned()))
-        }
+        Self::canonical(&s.to_lowercase()).ok_or_else(|| AddressError::Invalid(s.to_owned()))
     }
 }
 

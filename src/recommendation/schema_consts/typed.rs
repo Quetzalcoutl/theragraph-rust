@@ -14,37 +14,39 @@
 //! builder to `graph_client::nql` instead. `vid_genre` has no raw form any more.
 //! The migrated files are held to this by `migrated_files_have_no_raw_vid_calls`.
 
+use crate::address::EthAddress;
+
 use super::{
     is_safe_address, is_safe_id, is_safe_post_vid_id, resolve_time_context, sanitize_genre_slug,
     vid_genre, vid_post, vid_user,
 };
 
-/// A lowercase `0x` + 40 hex user address (the user VID is `user:{addr}`).
+/// A lowercase `0x` + 40 hex user address (the user VID is `user:{addr}`). It is an
+/// `EthAddress` (`crate::address`): the rule is written there once.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ValidAddr(String);
+pub(crate) struct ValidAddr(EthAddress);
 
 impl ValidAddr {
     /// Lowercase first, then validate (EIP-55 checksummed input is accepted).
     /// This is what the REST-path writers have always done.
     pub(crate) fn normalizing(raw: &str) -> Option<Self> {
-        let lower = crate::recommendation::graph_client::normalize_address(raw);
-        is_safe_address(&lower).then_some(Self(lower))
+        raw.parse::<EthAddress>().ok().map(Self)
     }
 
     /// Validate as-is: mixed case is REJECTED. This is what the Kafka-path
     /// `graph_sync` writers have always done.
     #[allow(dead_code)] // used by event_processor::graph_sync, which only the bin crate compiles
     pub(crate) fn strict(raw: &str) -> Option<Self> {
-        is_safe_address(raw).then(|| Self(raw.to_string()))
+        EthAddress::canonical(raw).map(Self)
     }
 
     pub(crate) fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 
     /// `user:{addr}`
     pub(crate) fn vid(&self) -> String {
-        vid_user(&self.0)
+        vid_user(self.0.as_str())
     }
 }
 

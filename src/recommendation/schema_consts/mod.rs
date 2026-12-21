@@ -363,14 +363,13 @@ pub const REDIS_TOPIC_AFFINITY_PREFIX: &str = "topic_affinity";
 // These functions are the authoritative VID-safety contract for the whole crate.
 
 /// Validate a user address for safe embedding in a Nebula VID or property string.
-/// Requires "0x" prefix, exactly 42 chars, lowercase hex only.
-/// EIP-55 checksummed addresses (mixed-case) must be normalised with
-/// `normalize_address` before calling this function.
+/// Requires "0x" prefix, exactly 42 chars, lowercase hex only. The rule is written once, in
+/// `crate::address::is_canonical`.
+/// EIP-55 checksummed addresses (mixed-case) must be lowercased first
+/// (`ValidAddr::normalizing` / `EthAddress::from_str`) before calling this function.
 #[inline]
 pub(crate) fn is_safe_address(addr: &str) -> bool {
-    addr.starts_with("0x")
-        && addr.len() == 42
-        && addr[2..].bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    crate::address::is_canonical(addr)
 }
 
 /// Validate a generic event/tx ID for safe embedding in a Nebula property string.

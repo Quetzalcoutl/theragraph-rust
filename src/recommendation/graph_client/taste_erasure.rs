@@ -12,7 +12,7 @@ use anyhow::{anyhow, Result};
 use tracing::warn;
 
 use super::nql_read::TasteEdge;
-use super::{nql, nql_read, normalize_address, GraphClient, GraphTransport};
+use super::{nql, nql_read, GraphClient, GraphTransport};
 use crate::recommendation::schema_consts::{EdgeKey, GraphVid, ValidAddr};
 
 /// The `src, dst, rank` rows of a `taste_edges` read, as keys safe to write back into a `DELETE EDGE`.
@@ -86,7 +86,7 @@ impl<T: GraphTransport> GraphClient<T> {
     /// and the next call (the caller retries on error) reads what is left and finishes.
     pub async fn erase_companion_taste(&self, user_address: &str) -> Result<usize> {
         let user = ValidAddr::normalizing(user_address)
-            .ok_or_else(|| anyhow!("erase_companion_taste: invalid address: {}", normalize_address(user_address)))?;
+            .ok_or_else(|| anyhow!("erase_companion_taste: invalid address: {}", user_address))?;
         // Read and vet BOTH kinds before deleting anything: a read that cannot be trusted stops the whole erase.
         let mut reads = Vec::with_capacity(2);
         for which in [TasteEdge::Style, TasteEdge::CompanionGenre] {
@@ -110,7 +110,7 @@ impl<T: GraphTransport> GraphClient<T> {
     /// write for a re-registered address re-creates the vertex. Succeeds when the user is not in the graph.
     pub async fn forget_user_vertex(&self, user_address: &str) -> Result<()> {
         let user = ValidAddr::normalizing(user_address)
-            .ok_or_else(|| anyhow!("forget_user: invalid address: {}", normalize_address(user_address)))?;
+            .ok_or_else(|| anyhow!("forget_user: invalid address: {}", user_address))?;
         self.execute_write(&nql::forget_user(&user)).await?;
         if let Some(ref cache) = self.cache {
             cache.forget_vertex_seen(&user.vid()).await;

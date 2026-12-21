@@ -14,7 +14,7 @@ use crate::recommendation::{
 };
 use super::{
     AppState, InteractionBatchRequest, InteractionRequest,
-    require_internal_key, is_valid_eth_address,
+    require_internal_key, parse_address,
     MAX_NFT_ID_LEN, MAX_SOURCE_LEN, MAX_CONTRACT_TYPE_LEN, MAX_TAG_LEN, MAX_TAGS,
     MAX_COMMENT_TEXT_LEN,
 };
@@ -22,14 +22,12 @@ use super::{
 /// Validate one interaction request and return its parsed type. Shared by the single and the batch handler so both
 /// enforce exactly the same limits (addresses, duration cap, UUID, field lengths, listen minimums).
 fn validate_interaction(req: &InteractionRequest) -> Result<InteractionType, StatusCode> {
-    // Validate required address fields
-    if !is_valid_eth_address(&req.user_address) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    // Validate required address fields. Only validated here: the request's own spelling keeps
+    // flowing on, because the graph event ids built from it (`lk:{user}:{nft}`, ...) are persisted
+    // idempotency keys and folding the case would change them for a checksummed caller.
+    parse_address(&req.user_address)?;
     if let Some(ref creator) = req.nft_creator_address {
-        if !is_valid_eth_address(creator) {
-            return Err(StatusCode::BAD_REQUEST);
-        }
+        parse_address(creator)?;
     }
     // Reject negative durations and cap at 1 hour. Without the upper bound,
     // a large i64 literal (valid JSON) causes a silent as-u32 wrap after / 1000,
