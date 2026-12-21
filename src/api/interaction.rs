@@ -1,6 +1,6 @@
 use axum::{
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
 };
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use crate::recommendation::{
 };
 use super::{
     AppState, InteractionBatchRequest, InteractionRequest,
-    require_internal_key, parse_address,
+    parse_address,
     MAX_NFT_ID_LEN, MAX_SOURCE_LEN, MAX_CONTRACT_TYPE_LEN, MAX_TAG_LEN, MAX_TAGS,
     MAX_COMMENT_TEXT_LEN,
 };
@@ -84,10 +84,8 @@ fn validate_interaction(req: &InteractionRequest) -> Result<InteractionType, Sta
 /// Record a user interaction
 pub(super) async fn record_user_interaction(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     axum::Json(req): axum::Json<InteractionRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     let interaction_type = validate_interaction(&req)?;
 
     let event = InteractionEvent {
@@ -144,10 +142,8 @@ pub(super) async fn record_user_interaction(
 /// how many were recorded and how many skipped. A batch with nothing valid is a 400.
 pub(super) async fn record_user_view_batch(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     axum::Json(batch): axum::Json<InteractionBatchRequest>,
 ) -> Result<(StatusCode, axum::Json<serde_json::Value>), StatusCode> {
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     if batch.interactions.is_empty() || batch.interactions.len() > MAX_VIEW_BATCH {
         return Err(StatusCode::BAD_REQUEST);
     }

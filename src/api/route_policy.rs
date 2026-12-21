@@ -8,9 +8,17 @@
 //! * `InternalOnly` everything the door never forwards: refused when the request carries a marker of having passed through a browser-facing proxy (see `looks_proxied`).
 //! * `Unknown`      not a route of this service: 404.
 //!
+//! Each route also says how it is guarded (`Auth`), and `enforce` does that check, once, for the whole router, so no handler repeats it:
+//!
+//! * `Public`      no key: anyone who gets past the policy above may call it.
+//! * `NeedsKey`    the `x-api-key` header must match `INTERNAL_API_KEY` (constant time; an unset or empty key matches nothing). Refused with a bare 401, after the 404 rules above.
+//! * `OwnSecret`   the handler checks its own secret (`/metrics` the `x-metrics-secret`, `/admin/phase-shadow` a non-empty `x-api-key`); `enforce` leaves it alone.
+//!
 //! `ROUTES` is checked against the router's own `.route(...)` lines by a test, so a route added to the router fails the build until it is classified here.
 
-use axum::extract::Request;
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -22,45 +30,65 @@ pub enum RoutePolicy {
     Unknown,
 }
 
-/// `(method, pattern, policy)`. `{}`-style segments match any one non-empty segment. HEAD is treated as GET.
-pub const ROUTES: &[(&str, &str, RoutePolicy)] = &[
-    allowed("GET", "/health"),
-    allowed("GET", "/readyz"),
-    allowed("GET", "/api/v1/feed/{user_address}"),
-    allowed("GET", "/api/v1/enhanced-feed/{user_address}"),
-    allowed("GET", "/api/v1/recommendations/{user_address}"),
-    allowed("GET", "/api/v1/trending"),
-    allowed("POST", "/api/v1/interactions"),
-    allowed("POST", "/api/v1/interactions/batch"),
-    allowed("GET", "/api/v1/preferences/{user_address}"),
-    allowed("GET", "/api/v1/boards/topics"),
-    allowed("POST", "/api/v1/companion-signal"),
-    allowed("DELETE", "/api/v1/companion-signal"),
-    allowed("GET", "/api/v1/genre-preferences/{user_address}"),
-    allowed("POST", "/api/v1/genre-preferences/{user_address}"),
-    internal("POST", "/api/v1/crypto/dilithium/verify"),
-    internal("POST", "/api/v1/crypto/eth/verify"),
-    internal("GET", "/api/v1/users/suggestions/{viewer_address}/{creator_address}"),
-    internal("GET", "/metrics"),
-    internal("POST", "/api/v1/preferences/seed"),
-    internal("POST", "/api/v1/users/{addr}/genesis_seed"),
-    internal("DELETE", "/api/v1/users/{user_address}"),
-    internal("POST", "/api/v1/preferences/tags"),
-    internal("POST", "/admin/phase-shadow"),
-    internal("POST", "/admin/rebuild-preferences/{user_address}"),
-    internal("POST", "/admin/rebuild-preferences"),
-    internal("POST", "/admin/backfill-nft-tags"),
-    internal("GET", "/api/v1/boards/topics/{slug}/posts"),
-    internal("GET", "/api/v1/boards/posts/{id}"),
-    internal("GET", "/api/v1/boards/posts/{id}/replies"),
-];
-
-const fn allowed(method: &'static str, pattern: &'static str) -> (&'static str, &'static str, RoutePolicy) {
-    (method, pattern, RoutePolicy::Allowed)
+/// How `enforce` guards a route (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Auth {
+    Public,
+    NeedsKey,
+    OwnSecret,
 }
 
-const fn internal(method: &'static str, pattern: &'static str) -> (&'static str, &'static str, RoutePolicy) {
-    (method, pattern, RoutePolicy::InternalOnly)
+/// `INTERNAL_API_KEY` as `enforce` needs it: read once at startup, `None` when unset (then every `NeedsKey` route is refused: fail-closed).
+#[derive(Clone)]
+pub struct InternalKey(Option<Arc<str>>);
+
+impl InternalKey {
+    pub fn new(key: Option<String>) -> Self {
+        Self(key.map(Arc::from))
+    }
+}
+
+type Route = (&'static str, &'static str, RoutePolicy, Auth);
+
+/// `(method, pattern, policy, auth)`. `{}`-style segments match any one non-empty segment. HEAD is treated as GET.
+pub const ROUTES: &[Route] = &[
+    allowed("GET", "/health", Auth::Public),
+    allowed("GET", "/readyz", Auth::Public),
+    allowed("GET", "/api/v1/feed/{user_address}", Auth::NeedsKey),
+    allowed("GET", "/api/v1/enhanced-feed/{user_address}", Auth::NeedsKey),
+    allowed("GET", "/api/v1/recommendations/{user_address}", Auth::NeedsKey),
+    allowed("GET", "/api/v1/trending", Auth::Public),
+    allowed("POST", "/api/v1/interactions", Auth::NeedsKey),
+    allowed("POST", "/api/v1/interactions/batch", Auth::NeedsKey),
+    allowed("GET", "/api/v1/preferences/{user_address}", Auth::NeedsKey),
+    allowed("GET", "/api/v1/boards/topics", Auth::Public),
+    allowed("POST", "/api/v1/companion-signal", Auth::NeedsKey),
+    allowed("DELETE", "/api/v1/companion-signal", Auth::NeedsKey),
+    allowed("GET", "/api/v1/genre-preferences/{user_address}", Auth::NeedsKey),
+    allowed("POST", "/api/v1/genre-preferences/{user_address}", Auth::NeedsKey),
+    internal("POST", "/api/v1/crypto/dilithium/verify", Auth::NeedsKey),
+    internal("POST", "/api/v1/crypto/eth/verify", Auth::NeedsKey),
+    internal("GET", "/api/v1/users/suggestions/{viewer_address}/{creator_address}", Auth::NeedsKey),
+    internal("GET", "/metrics", Auth::OwnSecret),
+    internal("POST", "/api/v1/preferences/seed", Auth::NeedsKey),
+    internal("POST", "/api/v1/users/{addr}/genesis_seed", Auth::NeedsKey),
+    internal("DELETE", "/api/v1/users/{user_address}", Auth::NeedsKey),
+    internal("POST", "/api/v1/preferences/tags", Auth::NeedsKey),
+    internal("POST", "/admin/phase-shadow", Auth::OwnSecret),
+    internal("POST", "/admin/rebuild-preferences/{user_address}", Auth::NeedsKey),
+    internal("POST", "/admin/rebuild-preferences", Auth::NeedsKey),
+    internal("POST", "/admin/backfill-nft-tags", Auth::NeedsKey),
+    internal("GET", "/api/v1/boards/topics/{slug}/posts", Auth::Public),
+    internal("GET", "/api/v1/boards/posts/{id}", Auth::Public),
+    internal("GET", "/api/v1/boards/posts/{id}/replies", Auth::Public),
+];
+
+const fn allowed(method: &'static str, pattern: &'static str, auth: Auth) -> Route {
+    (method, pattern, RoutePolicy::Allowed, auth)
+}
+
+const fn internal(method: &'static str, pattern: &'static str, auth: Auth) -> Route {
+    (method, pattern, RoutePolicy::InternalOnly, auth)
 }
 
 /// The manifest the app tests against: every route with its policy (sorted by path, then method) and the contract constants, as pretty JSON with a trailing newline. Built only
@@ -71,7 +99,7 @@ pub(crate) fn route_manifest() -> String {
     use serde_json::json;
     let mut routes: Vec<(&str, &str, &str)> = ROUTES
         .iter()
-        .map(|(method, path, policy)| (*method, *path, match policy {
+        .map(|(method, path, policy, _)| (*method, *path, match policy {
             RoutePolicy::Allowed => "allowed",
             RoutePolicy::InternalOnly => "internal_only",
             RoutePolicy::Unknown => "unknown",
@@ -108,12 +136,23 @@ fn matches(pattern: &str, path: &str) -> bool {
     }
 }
 
-pub fn route_policy(method: &Method, path: &str) -> RoutePolicy {
+/// The policy and the guard of one request; an unlisted route is `Unknown` (and `enforce` answers 404 before the guard matters).
+fn classify(method: &Method, path: &str) -> (RoutePolicy, Auth) {
     let method = if method == Method::HEAD { "GET" } else { method.as_str() };
     ROUTES
         .iter()
-        .find(|(m, pattern, _)| *m == method && matches(pattern, path))
-        .map_or(RoutePolicy::Unknown, |(_, _, policy)| *policy)
+        .find(|(m, pattern, _, _)| *m == method && matches(pattern, path))
+        .map_or((RoutePolicy::Unknown, Auth::Public), |(_, _, policy, auth)| (*policy, *auth))
+}
+
+#[cfg(test)]
+pub fn route_policy(method: &Method, path: &str) -> RoutePolicy {
+    classify(method, path).0
+}
+
+#[cfg(test)]
+pub fn route_auth(method: &Method, path: &str) -> Auth {
+    classify(method, path).1
 }
 
 /// Headers a request only has when it came through a browser-facing hop: a reverse proxy (`x-forwarded-*`, `x-real-ip`, `forwarded`), a browser (`origin`) or a `fetch()`
@@ -122,13 +161,21 @@ pub fn looks_proxied(headers: &HeaderMap) -> bool {
     ["sec-fetch-mode", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded", "origin"].iter().any(|h| headers.contains_key(*h))
 }
 
-/// Middleware: unknown route -> 404; an internal-only route reached through a proxy hop -> 404 (indistinguishable from not existing). Everything else is untouched.
-pub async fn enforce(req: Request, next: Next) -> Response {
-    match route_policy(req.method(), req.uri().path()) {
-        RoutePolicy::Allowed => next.run(req).await,
-        RoutePolicy::InternalOnly if !looks_proxied(req.headers()) => next.run(req).await,
-        _ => StatusCode::NOT_FOUND.into_response(),
+/// Middleware: unknown route -> 404; an internal-only route reached through a proxy hop -> 404 (indistinguishable from not existing); a `NeedsKey` route without the
+/// right `x-api-key` -> a bare 401. Everything else is untouched.
+pub async fn enforce(State(key): State<InternalKey>, req: Request, next: Next) -> Response {
+    let (policy, auth) = classify(req.method(), req.uri().path());
+    match policy {
+        RoutePolicy::Allowed => {}
+        RoutePolicy::InternalOnly if !looks_proxied(req.headers()) => {}
+        _ => return StatusCode::NOT_FOUND.into_response(),
     }
+    if auth == Auth::NeedsKey {
+        if let Err(refusal) = super::require_internal_key(req.headers(), key.0.as_deref()) {
+            return refusal.into_response();
+        }
+    }
+    next.run(req).await
 }
 
 #[cfg(test)]
@@ -194,7 +241,7 @@ mod tests {
     #[test]
     fn the_table_lists_no_route_the_router_does_not_have() {
         let reg = registered_routes();
-        for (method, pattern, _) in ROUTES {
+        for (method, pattern, _, _) in ROUTES {
             assert!(reg.iter().any(|(m, p)| m == method && p == pattern), "ROUTES has {method} {pattern} but the router does not");
         }
         assert_eq!(ROUTES.len(), reg.len(), "ROUTES and the router differ in size");
@@ -290,24 +337,123 @@ mod tests {
         assert!(!looks_proxied(&plain));
     }
 
-    async fn status(method: &str, path: &str, header: Option<(&str, &str)>) -> StatusCode {
+    /// One request through `enforce` in front of a handler that always says "ok", with `INTERNAL_API_KEY` set to `key`: the status and the body.
+    async fn door(method: &str, path: &str, headers: &[(&str, &str)], key: Option<&str>) -> (StatusCode, String) {
         use axum::{body::Body, routing::any, Router};
         use tower::ServiceExt;
-        let app = Router::new().route("/{*rest}", any(|| async { "ok" })).route("/health", any(|| async { "ok" })).layer(axum::middleware::from_fn(enforce));
+        let app = Router::new()
+            .route("/{*rest}", any(|| async { "ok" }))
+            .route("/health", any(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(InternalKey::new(key.map(str::to_owned)), enforce));
         let mut req = axum::http::Request::builder().method(method).uri(path);
-        if let Some((k, v)) = header {
-            req = req.header(k, v);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
         }
-        app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap().status()
+        let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    async fn status(method: &str, path: &str, header: Option<(&str, &str)>) -> StatusCode {
+        let headers: Vec<(&str, &str)> = header.into_iter().collect();
+        door(method, path, &headers, Some("s3cret")).await.0
     }
 
     #[tokio::test]
     async fn the_middleware_applies_the_policy() {
         assert_eq!(status("GET", "/health", None).await, StatusCode::OK);
         assert_eq!(status("GET", "/health", Some(("sec-fetch-mode", "cors"))).await, StatusCode::OK);
-        assert_eq!(status("POST", "/admin/rebuild-preferences", None).await, StatusCode::OK);
+        assert_eq!(status("POST", "/admin/rebuild-preferences", Some(("x-api-key", "s3cret"))).await, StatusCode::OK);
         assert_eq!(status("POST", "/admin/rebuild-preferences", Some(("sec-fetch-mode", "cors"))).await, StatusCode::NOT_FOUND);
         assert_eq!(status("POST", "/api/v1/crypto/eth/verify", Some(("x-forwarded-for", "1.2.3.4"))).await, StatusCode::NOT_FOUND);
         assert_eq!(status("GET", "/nope", None).await, StatusCode::NOT_FOUND);
+    }
+
+    // ── the key check (moved here from the handlers) ─────────────────────────────────────────────────────────
+
+    /// Every route that is not `NeedsKey`, and why. A route missing from this list that the table calls `Public` or `OwnSecret` fails the test below: opening a route to
+    /// callers without the key has to be written down twice, here and in `ROUTES`.
+    const NOT_NEEDING_THE_KEY: &[(&str, &str, Auth)] = &[
+        ("GET", "/health", Auth::Public),
+        ("GET", "/readyz", Auth::Public),
+        ("GET", "/api/v1/trending", Auth::Public), // RT-01: the same public feed for everyone
+        ("GET", "/api/v1/boards/topics", Auth::Public),
+        ("GET", "/api/v1/boards/topics/{slug}/posts", Auth::Public),
+        ("GET", "/api/v1/boards/posts/{id}", Auth::Public),
+        ("GET", "/api/v1/boards/posts/{id}/replies", Auth::Public),
+        ("GET", "/metrics", Auth::OwnSecret), // x-metrics-secret, checked by the handler
+        ("POST", "/admin/phase-shadow", Auth::OwnSecret), // the handler wants a non-empty x-api-key
+    ];
+
+    #[test]
+    fn only_the_listed_routes_skip_the_key() {
+        for (method, pattern, policy_auth) in ROUTES.iter().map(|(m, p, _, a)| (m, p, a)) {
+            let expected = NOT_NEEDING_THE_KEY.iter().find(|(m, p, _)| m == method && p == pattern).map_or(Auth::NeedsKey, |(_, _, a)| *a);
+            assert_eq!(*policy_auth, expected, "{method} {pattern}: ROUTES and the list of routes that skip the key disagree");
+            let m: Method = method.parse().unwrap();
+            assert_eq!(route_auth(&m, &concrete(pattern)), expected, "{method} {pattern}");
+        }
+        for (method, pattern, _) in NOT_NEEDING_THE_KEY {
+            assert!(ROUTES.iter().any(|(m, p, _, _)| m == method && p == pattern), "{method} {pattern} is listed as skipping the key but is not a route");
+        }
+    }
+
+    /// The check lives in `enforce` only. A handler that calls `require_internal_key` again would pass this table's check twice and hide a route that the table gets wrong.
+    #[test]
+    fn no_handler_checks_the_key_itself() {
+        for (file, src) in [
+            ("api/feed.rs", include_str!("feed.rs")),
+            ("api/interaction.rs", include_str!("interaction.rs")),
+            ("api/profile.rs", include_str!("profile.rs")),
+            ("boards/mod.rs", include_str!("../boards/mod.rs")),
+        ] {
+            assert!(!src.contains("require_internal_key("), "{file} checks the key itself: classify the route `NeedsKey` in ROUTES instead");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_needs_key_route_without_the_right_key_is_a_bare_401() {
+        for headers in [&[][..], &[("x-api-key", "s3creX")][..], &[("x-api-key", "s3cre")][..], &[("x-api-key", "")][..]] {
+            assert_eq!(door("POST", "/api/v1/interactions", headers, Some("s3cret")).await, (StatusCode::UNAUTHORIZED, String::new()), "{headers:?}");
+            assert_eq!(door("GET", "/api/v1/feed/0xabc", headers, Some("s3cret")).await, (StatusCode::UNAUTHORIZED, String::new()), "{headers:?}");
+            assert_eq!(door("POST", "/admin/rebuild-preferences", headers, Some("s3cret")).await, (StatusCode::UNAUTHORIZED, String::new()), "{headers:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_needs_key_route_with_the_key_passes() {
+        for (m, p) in [("POST", "/api/v1/interactions"), ("GET", "/api/v1/feed/0xabc"), ("POST", "/api/v1/crypto/eth/verify"), ("DELETE", "/api/v1/users/0xabc")] {
+            assert_eq!(door(m, p, &[("x-api-key", "s3cret")], Some("s3cret")).await, (StatusCode::OK, "ok".to_owned()), "{m} {p}");
+        }
+        // the Next door: an Allowed route reached with the proxy marker and the key
+        assert_eq!(door("POST", "/api/v1/interactions", &[("x-api-key", "s3cret"), ("sec-fetch-mode", "cors")], Some("s3cret")).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn the_404_rules_come_before_the_key_check() {
+        let proxied = [("x-api-key", "s3cret"), ("x-forwarded-for", "1.2.3.4")];
+        assert_eq!(door("POST", "/api/v1/crypto/eth/verify", &proxied, Some("s3cret")).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(door("POST", "/api/v1/crypto/eth/verify", &[("x-forwarded-for", "1.2.3.4")], Some("s3cret")).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(door("GET", "/nope", &[], Some("s3cret")).await.0, StatusCode::NOT_FOUND);
+    }
+
+    /// Fail-closed: no configured key, or an empty one, matches nothing, not even a request that sends no key.
+    #[tokio::test]
+    async fn an_unset_or_empty_key_opens_nothing() {
+        assert_eq!(door("POST", "/api/v1/interactions", &[("x-api-key", "anything")], None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(door("POST", "/api/v1/interactions", &[], None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(door("POST", "/api/v1/interactions", &[], Some("")).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(door("POST", "/api/v1/interactions", &[("x-api-key", "")], Some("")).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn public_and_own_secret_routes_are_not_touched() {
+        for (m, p) in [("GET", "/health"), ("GET", "/readyz"), ("GET", "/api/v1/trending"), ("GET", "/api/v1/boards/topics"), ("GET", "/metrics"), ("POST", "/admin/phase-shadow")] {
+            // no key, a wrong key and no configured key: `enforce` lets all of them through to the handler
+            for (headers, key) in [(&[][..], Some("s3cret")), (&[("x-api-key", "wrong")][..], Some("s3cret")), (&[][..], None)] {
+                assert_eq!(door(m, p, headers, key).await, (StatusCode::OK, "ok".to_owned()), "{m} {p} {headers:?} {key:?}");
+            }
+        }
     }
 }

@@ -1,6 +1,6 @@
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::Json,
 };
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use tracing::{error, warn};
 use crate::recommendation::{FeedSource, ScoredNft, types::ContentType};
 use super::{
     AppState, FeedQuery, FeedResponse, RecommendationsQuery, RequestId,
-    require_internal_key, parse_address, build_feed_response, clamp_query, MAX_LIMIT,
+    parse_address, build_feed_response, clamp_query, MAX_LIMIT,
     parse_genre_slugs,
 };
 
@@ -50,12 +50,9 @@ pub(super) async fn feed_with_fallback(
 pub(super) async fn get_following_feed(
     State(state): State<Arc<AppState>>,
     axum::Extension(req_id): axum::Extension<RequestId>,
-    headers: HeaderMap,
     Path(user_address): Path<String>,
     Query(query): Query<FeedQuery>,
 ) -> Result<Json<FeedResponse>, StatusCode> {
-    // BUG-003: require internal key — these endpoints return per-user personalized data.
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     tracing::Span::current().record("request_id", req_id.0.as_str());
     let user_address = parse_address(&user_address)?;
     let (limit, _offset) = clamp_query(query.limit, query.offset);
@@ -75,12 +72,9 @@ pub(super) async fn get_following_feed(
 pub(super) async fn get_enhanced_feed(
     State(state): State<Arc<AppState>>,
     axum::Extension(req_id): axum::Extension<RequestId>,
-    headers: HeaderMap,
     Path(user_address): Path<String>,
     Query(query): Query<FeedQuery>,
 ) -> Result<Json<FeedResponse>, StatusCode> {
-    // BUG-003: require internal key — personalized per-user data.
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     tracing::Span::current().record("request_id", req_id.0.as_str());
     let user_address = parse_address(&user_address)?;
     if let Some(ref ct) = query.contract_type {
@@ -109,12 +103,9 @@ pub(super) async fn get_enhanced_feed(
 pub(super) async fn get_recommendations(
     State(state): State<Arc<AppState>>,
     axum::Extension(req_id): axum::Extension<RequestId>,
-    headers: HeaderMap,
     Path(user_address): Path<String>,
     Query(query): Query<RecommendationsQuery>,
 ) -> Result<Json<FeedResponse>, StatusCode> {
-    // BUG-003: require internal key — personalized per-user data.
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     tracing::Span::current().record("request_id", req_id.0.as_str());
     let user_address = parse_address(&user_address)?;
     if let Some(ref ct) = query.contract_type {
@@ -179,7 +170,7 @@ pub(super) async fn get_recommendations(
 ///
 /// RT-01: Intentionally unauthenticated — returns the same public feed for all callers.
 /// No user-specific data is returned. If personalisation is ever added here,
-/// require_internal_key must be added before merging.
+/// its `ROUTES` entry in route_policy.rs must become `NeedsKey` before merging.
 #[tracing::instrument(skip(state), fields(request_id))]
 pub(super) async fn get_trending(
     State(state): State<Arc<AppState>>,

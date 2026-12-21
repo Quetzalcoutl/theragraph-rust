@@ -520,8 +520,8 @@ pub async fn start_server(
         .route("/admin/backfill-nft-tags", post(profile::backfill_nft_tags))
         // Board cache endpoints
         .merge(board_routes().with_state(board_cache))
-        // Route policy: unknown routes and proxied calls to internal-only routes are a 404 (see route_policy.rs).
-        .layer(middleware::from_fn(route_policy::enforce))
+        // Route policy: unknown routes and proxied calls to internal-only routes are a 404; routes that need the internal key are refused here with 401 (see route_policy.rs).
+        .layer(middleware::from_fn_with_state(route_policy::InternalKey::new(state.internal_api_key.clone()), route_policy::enforce))
         .layer(CompressionLayer::new())
         .layer(TimeoutLayer::with_status_code(axum::http::StatusCode::REQUEST_TIMEOUT, Duration::from_secs(30)))
         // INJECTION-01: limit request body to 64 KiB to prevent memory-exhaustion DoS.
@@ -566,7 +566,7 @@ async fn metrics_handler(
     )
 }
 
-/// Check `x-api-key` header against the expected key stored in `AppState`.
+/// Check `x-api-key` header against the expected key stored in `AppState`. Called once, by `route_policy::enforce`, for every `NeedsKey` route.
 /// Returns `Err(StatusCode::UNAUTHORIZED)` when key missing or wrong.
 /// If `INTERNAL_API_KEY` is not configured the call is denied (fail-closed).
 fn require_internal_key(headers: &HeaderMap, expected: Option<&str>) -> Result<(), StatusCode> {
@@ -594,13 +594,10 @@ fn secret_matches(provided: &str, expected: Option<&str>) -> bool {
 /// POST /api/v1/crypto/dilithium/verify
 ///
 /// Stateless Dilithium3 (ML-DSA-65) signature verification.
-/// INJECTION-02: requires internal API key — CPU-bound op, rate-limiting via key.
+/// INJECTION-02: needs the internal API key (CPU-bound op, rate-limiting via key); `route_policy::enforce` checks it.
 async fn dilithium_verify_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(body): Json<DilithiumVerifyRequest>,
 ) -> Result<Json<DilithiumVerifyResponse>, StatusCode> {
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     if body.message.len() > MAX_MSG_B64 || body.signature.len() > MAX_SIG_B64 || body.public_key.len() > MAX_PK_B64 {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
@@ -624,12 +621,8 @@ async fn dilithium_verify_handler(
 /// calls on the Elixir side. When `address` is omitted, `valid` is always `true` for a
 /// successfully recovered signature (pure recovery, no comparison).
 async fn eth_verify_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(body): Json<EthVerifyRequest>,
 ) -> Result<Json<EthVerifyResponse>, StatusCode> {
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
-
     if body.message.len() > MAX_ETH_MESSAGE_LEN
         || body.signature.len() > MAX_ETH_SIG_LEN
         || body.address.as_deref().map(str::len).unwrap_or(0) > MAX_ETH_ADDRESS_LEN

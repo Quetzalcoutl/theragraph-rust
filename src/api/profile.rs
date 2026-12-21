@@ -16,7 +16,7 @@ use crate::recommendation::{
 };
 use super::{
     AppState, UserSuggestionsResponse, UserSuggestion, OnboardingSeedRequest,
-    TagPreferencesDeltaRequest, GenrePreferencesRequest, GenrePreferencesResponse, require_internal_key,
+    TagPreferencesDeltaRequest, GenrePreferencesRequest, GenrePreferencesResponse,
     parse_address, MAX_GENRE_SLUGS, genre_slug,
 };
 
@@ -112,7 +112,7 @@ pub(super) fn genre_write_plan(has_graph: bool) -> Vec<GenreWriteStep> {
 ///
 /// AiFriendz fires this at session end when it detects musical preference language.
 /// Puter AI does the extraction — Rust receives structured tags, never raw text.
-/// Signed with COMPANION_SIGNAL_SECRET (checked via require_internal_key).
+/// Signed with COMPANION_SIGNAL_SECRET (the door checks the key: see `route_policy::ROUTES`).
 #[derive(Debug, Deserialize)]
 pub(super) struct CompanionSignalRequest {
     user_address: String,
@@ -142,10 +142,8 @@ pub(super) struct CompanionSignalRequest {
 /// Get user preferences (internal/admin only)
 pub(super) async fn get_user_preferences(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path(user_address): Path<String>,
 ) -> Result<Json<crate::recommendation::UserPreferences>, StatusCode> {
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     let user_address = parse_address(&user_address)?;
     match crate::recommendation::preferences::get_or_create_preferences(
         &state.pool,
@@ -173,19 +171,16 @@ pub(super) async fn get_user_preferences(
 /// code) and `connectors` (people in the viewer's circle behind it) are added fields.
 pub(super) async fn get_user_suggestions(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path((viewer_address, creator_address)): Path<(String, String)>,
 ) -> Result<Json<UserSuggestionsResponse>, StatusCode> {
-    suggestions_response(state, headers, viewer_address, Some(creator_address)).await
+    suggestions_response(state, viewer_address, Some(creator_address)).await
 }
 
 async fn suggestions_response(
     state: Arc<AppState>,
-    headers: HeaderMap,
     viewer_address: String,
     creator_address: Option<String>,
 ) -> Result<Json<UserSuggestionsResponse>, StatusCode> {
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     let viewer_address = parse_address(&viewer_address)?;
     let creator_address = creator_address.as_deref().map(parse_address).transpose()?;
 
@@ -225,10 +220,8 @@ async fn suggestions_response(
 /// Protected by INTERNAL_API_KEY.
 pub(super) async fn seed_onboarding_preferences(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     axum::Json(req): axum::Json<OnboardingSeedRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     let user = parse_address(&req.user_address)?;
     if req.presets.is_empty() || req.presets.len() > 10 {
         return Err(StatusCode::BAD_REQUEST);
@@ -283,11 +276,9 @@ async fn ensure_seeded_user_vertex(
 /// Auth: internal API key (called from Elixir GenesisSeedController).
 pub(super) async fn seed_genesis_preferences(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path(addr): Path<String>,
     axum::Json(payload): axum::Json<EurekaPayload>,
 ) -> Result<impl axum::response::IntoResponse, StatusCode> {
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     let addr = parse_address(&addr)?;
 
     let result = seed_from_genesis_eureka(
@@ -317,10 +308,8 @@ pub(super) async fn seed_genesis_preferences(
 /// Auth: internal API key (called from Elixir AiSignals context).
 pub(super) async fn write_tag_preferences(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     axum::Json(req): axum::Json<TagPreferencesDeltaRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     let user = parse_address(&req.user_address)?;
 
     write_tag_preferences_delta(
@@ -344,10 +333,8 @@ pub(super) async fn write_tag_preferences(
 /// Auth: internal API key (Puter AI service signs with COMPANION_SIGNAL_SECRET).
 pub(super) async fn record_companion_signal(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     axum::Json(req): axum::Json<CompanionSignalRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
 
     let ValidSignal { time_context, user } = validate_companion_signal(&req)?;
 
@@ -380,11 +367,9 @@ pub(super) async fn record_companion_signal(
 /// Auth: internal API key.
 pub(super) async fn write_genre_preferences(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path(user_address): Path<String>,
     axum::Json(req): axum::Json<GenrePreferencesRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     let user_address = parse_address(&user_address)?;
     let mut old_slugs: Vec<String> = Vec::new();
     // Reject-on-overflow (not silent truncation) and strict kebab-case: see `genre_slug`.
@@ -438,10 +423,8 @@ pub(super) fn declared_slugs_response(slugs: Vec<String>) -> GenrePreferencesRes
 /// A graph that cannot be read: 503 (so the app retries rather than reading "none").
 pub(super) async fn get_genre_preferences(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path(user_address): Path<String>,
 ) -> Result<Json<GenrePreferencesResponse>, StatusCode> {
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     let address = parse_address(&user_address)?;
     let slugs = match state.graph {
         Some(ref graph) => graph.get_declared_genre_slugs(address.as_str()).await.ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
@@ -487,10 +470,8 @@ pub(super) fn erased_response(outcome: Option<usize>) -> Result<ErasedResponse, 
 /// Auth: internal API key. No graph configured: 200 `{"deleted":0}`. Graph unreachable: 503.
 pub(super) async fn erase_companion_signal(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Query(q): Query<CompanionErasureQuery>,
 ) -> Result<Json<ErasedResponse>, StatusCode> {
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     let user = erasure_target(&q.user_address)?;
     let Some(ref graph) = state.graph else {
         return Ok(Json(ErasedResponse { deleted: 0 }));
@@ -510,10 +491,8 @@ pub(super) async fn erase_companion_signal(
 /// Graph unreachable: 503 (the caller retries). No graph configured: 204.
 pub(super) async fn forget_user(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path(user_address): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     let user = erasure_target(&user_address)?;
     let forgotten = match state.graph {
         Some(ref graph) => graph.forget_user(user.as_str()).await,
@@ -629,10 +608,8 @@ pub(super) async fn start_phase_shadow(
 /// permanent user_interactions log" insurance policy.
 pub(super) async fn rebuild_preferences(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Path(user_address): Path<String>,
 ) -> Result<Json<crate::recommendation::UserPreferences>, StatusCode> {
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     let user_address = parse_address(&user_address)?;
     match crate::recommendation::preferences::rebuild_user_preferences(
         &state.pool,
@@ -661,9 +638,7 @@ pub(super) struct RebuildAllResponse {
 
 pub(super) async fn rebuild_all_preferences(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
 ) -> Result<Json<RebuildAllResponse>, StatusCode> {
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     match crate::recommendation::preferences::rebuild_all_user_preferences(
         &state.pool,
         state.engine.cache(),
@@ -698,9 +673,7 @@ pub(super) struct BackfillNftTagsResponse {
 
 pub(super) async fn backfill_nft_tags(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
 ) -> Result<Json<BackfillNftTagsResponse>, StatusCode> {
-    require_internal_key(&headers, state.internal_api_key.as_deref())?;
     match crate::event_processor::elixir_db::backfill_historical_nft_tags(&state.pool, &state.pool).await {
         Ok(stats) => Ok(Json(BackfillNftTagsResponse {
             nfts_considered: stats.nfts_considered,
