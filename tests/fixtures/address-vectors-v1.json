@@ -1,0 +1,111 @@
+{
+  "version": 1,
+  "about": "What a user-supplied Ethereum address is on the wire, as data. Hand-written in therawallet/protocol; vendored to the app, the indexer, theragraph-rust and the bundler by scripts/sync-vendored-fixtures.ts; each side runs it in its own tests. Same job as token-id-vectors-v1.json.",
+  "grammar": "normalize: lowercase the input first, then it must be exactly 0x + 40 hex digits (ASCII, nothing before, nothing after, no newline, no whitespace). canonical: the input is ALREADY 0x + 40 lowercase hex, nothing to fold: a mixed-case or 0X spelling is refused, not folded.",
+  "normalize": [
+    {
+      "input": "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed",
+      "output": "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed",
+      "note": "already lowercase"
+    },
+    {
+      "input": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+      "output": "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed",
+      "note": "EIP-55 checksummed: folded to lowercase"
+    },
+    {
+      "input": "0X5AAEB6053F3E94C9B9A09F33669435E7EF1BEAED",
+      "output": "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed",
+      "note": "0X prefix: all parsers lowercase first, so it folds"
+    },
+    {
+      "input": "0x0000000000000000000000000000000000000000",
+      "output": "0x0000000000000000000000000000000000000000",
+      "note": "the zero address is still an address"
+    },
+    {
+      "input": "",
+      "output": null
+    },
+    {
+      "input": "0x",
+      "output": null
+    },
+    {
+      "input": "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beae",
+      "output": null,
+      "note": "39 hex digits"
+    },
+    {
+      "input": "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaeda",
+      "output": null,
+      "note": "41 hex digits"
+    },
+    {
+      "input": "5aaeb6053f3e94c9b9a09f33669435e7ef1beaed",
+      "output": null,
+      "note": "no 0x prefix"
+    },
+    {
+      "input": "0xgaaeb6053f3e94c9b9a09f33669435e7ef1beaed",
+      "output": null,
+      "note": "not hex"
+    },
+    {
+      "input": "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed\n",
+      "output": null,
+      "note": "trailing newline: PCRE $ would let it through"
+    },
+    {
+      "input": " 0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed",
+      "output": null,
+      "note": "leading space"
+    },
+    {
+      "input": "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed ",
+      "output": null,
+      "note": "trailing space"
+    },
+    {
+      "input": "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed00",
+      "output": null,
+      "note": "a 32-byte word is not an address"
+    },
+    {
+      "input": "0x５aaeb6053f3e94c9b9a09f33669435e7ef1beaed",
+      "output": null,
+      "note": "full-width digit, not ASCII"
+    }
+  ],
+  "canonical": [
+    {
+      "input": "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed",
+      "canonical": true
+    },
+    {
+      "input": "0x0000000000000000000000000000000000000000",
+      "canonical": true
+    },
+    {
+      "input": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+      "canonical": false,
+      "note": "checksummed spelling is a different string for the same account"
+    },
+    {
+      "input": "0X5aaeb6053f3e94c9b9a09f33669435e7ef1beaed",
+      "canonical": false
+    },
+    {
+      "input": "0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed\n",
+      "canonical": false
+    },
+    {
+      "input": "5aaeb6053f3e94c9b9a09f33669435e7ef1beaed",
+      "canonical": false
+    },
+    {
+      "input": "",
+      "canonical": false
+    }
+  ]
+}
