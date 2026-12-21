@@ -19,7 +19,7 @@ use tracing::{info, warn};
 
 use super::elixir_db;
 use super::graph_sync::GraphSync;
-use super::interaction::enrich_and_record_pools;
+use super::interaction::{enrich_and_record_pools, extract_generic_user};
 use crate::recommendation::graph_client::DynGraphTransport;
 
 /// Processes blockchain events directly into the recommendation DB and Nebula.
@@ -104,31 +104,15 @@ impl DirectHandlers {
         });
     }
 
-    /// Route a parsed blockchain event to the appropriate handler.
+    /// Route a parsed blockchain event to the appropriate handler (by `EventKind::of`, the one table of event names).
     pub async fn dispatch(&self, event: &BlockchainEvent) -> Result<()> {
-        match event.event_type.as_str() {
-            "Followed" => self.handle_follow(event).await,
-            "Unfollowed" => self.handle_unfollow(event).await,
-            "SnapLiked"
-            | "ArtLiked"
-            | "MusicLiked"
-            | "VidLiked" => self.handle_like(event, InteractionType::Like).await,
-            "SnapUnliked"
-            | "ArtUnliked"
-            | "MusicUnliked"
-            | "VidUnliked" => self.handle_like(event, InteractionType::Unlike).await,
-            "ContentCopyMinted"
-            | "SnapBoughtAndMinted"
-            | "ArtBoughtAndMinted"
-            | "MusicBoughtAndMinted"
-            | "VidBoughtAndMinted" => self.handle_purchase(event).await,
-            "SnapCommented"
-            | "ArtCommented"
-            | "MusicCommented"
-            | "VidCommented" => self.handle_generic_interaction(event, InteractionType::Comment, "feed").await,
-            "ContentBookmarked" => self.handle_generic_interaction(event, InteractionType::Save, "feed").await,
-            "ContentShared" => self.handle_generic_interaction(event, InteractionType::Share, "feed").await,
-            _ => Ok(()),
+        match EventKind::of(&event.event_type) {
+            Some(EventKind::Follow) => self.handle_follow(event).await,
+            Some(EventKind::Unfollow) => self.handle_unfollow(event).await,
+            Some(EventKind::Like(interaction)) => self.handle_like(event, interaction).await,
+            Some(EventKind::Purchase) => self.handle_purchase(event).await,
+            Some(EventKind::Generic(interaction)) => self.handle_generic_interaction(event, interaction, "feed").await,
+            None => Ok(()),
         }
     }
 
@@ -325,14 +309,8 @@ impl DirectHandlers {
         source: &str,
     ) -> Result<()> {
         let data = match &event.data { Some(d) => d, None => return Ok(()) };
-        let user = data.get("user")
-            .or_else(|| data.get("commenter"))
-            .or_else(|| data.get("sharer"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_lowercase();
+        let Some(user) = extract_generic_user(data) else { return Ok(()) };
         let token_id = data.get("tokenId").and_then(|v| v.as_str()).unwrap_or("");
-        if user.is_empty() { return Ok(()); }
 
         let (nft_uuid, meta) = match elixir_db::lookup_nft_with_metadata(
             &self.elixir_pool, &event.contract_address, token_id,
@@ -385,33 +363,35 @@ impl DirectHandlers {
     }
 }
 
-// ── Pure helpers (no I/O) — extracted for testability ─────────────────────────
+// ── The event-name table ──────────────────────────────────────────────────────
 
-/// Categorise an event_type string into the handler group dispatch() would use.
-/// Returns `None` for unknown / ignored event types.
-#[allow(dead_code)]
-pub(crate) fn classify_event_type(event_type: &str) -> Option<&'static str> {
-    match event_type {
-        "Followed" => Some("follow"),
-        "Unfollowed" => Some("unfollow"),
-        "SnapLiked" | "ArtLiked" | "MusicLiked" | "VidLiked" => {
-            Some("like")
-        }
-        "SnapUnliked" | "ArtUnliked" | "MusicUnliked" | "VidUnliked" => {
-            Some("unlike")
-        }
-        "ContentCopyMinted"
-        | "SnapBoughtAndMinted"
-        | "ArtBoughtAndMinted"
-        | "MusicBoughtAndMinted"
-        | "VidBoughtAndMinted" => Some("purchase"),
-        "SnapCommented"
-        | "ArtCommented"
-        | "MusicCommented"
-        | "VidCommented" => Some("comment"),
-        "ContentBookmarked" => Some("save"),
-        "ContentShared" => Some("share"),
-        _ => None,
+/// What an event name asks of the direct handlers: the ONE table `dispatch` routes by and the tests read (a copy of it in a test would pass while `dispatch` drifted).
+/// A name that is not here is ignored. The `InteractionType` is the row the handler records.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum EventKind {
+    Follow,
+    Unfollow,
+    /// A like or an unlike of a content (`InteractionType::Like` / `Unlike`): also writes the Nebula edge.
+    Like(InteractionType),
+    /// A purchase of a copy, from any content type.
+    Purchase,
+    /// A comment, a bookmark or a share: recorded as that interaction, no Nebula edge here.
+    Generic(InteractionType),
+}
+
+impl EventKind {
+    pub(crate) fn of(event_type: &str) -> Option<Self> {
+        Some(match event_type {
+            "Followed" => Self::Follow,
+            "Unfollowed" => Self::Unfollow,
+            "SnapLiked" | "ArtLiked" | "MusicLiked" | "VidLiked" => Self::Like(InteractionType::Like),
+            "SnapUnliked" | "ArtUnliked" | "MusicUnliked" | "VidUnliked" => Self::Like(InteractionType::Unlike),
+            "ContentCopyMinted" | "SnapBoughtAndMinted" | "ArtBoughtAndMinted" | "MusicBoughtAndMinted" | "VidBoughtAndMinted" => Self::Purchase,
+            "SnapCommented" | "ArtCommented" | "MusicCommented" | "VidCommented" => Self::Generic(InteractionType::Comment),
+            "ContentBookmarked" => Self::Generic(InteractionType::Save),
+            "ContentShared" => Self::Generic(InteractionType::Share),
+            _ => return None,
+        })
     }
 }
 

@@ -427,7 +427,7 @@ impl EventDispatcher {
 
             let (nft_uuid, meta) = lookup_nft_or_skip!(&self.elixir_pool, &event.contract_address, token_id, "bookmark");
 
-            let itype = if bookmarked { InteractionType::Save } else { InteractionType::Unsave };
+            let itype = bookmark_to_interaction(bookmarked);
             enrich_and_record(self, &nft_uuid, Some(meta), user, itype, "feed", event).await?;
 
             // TAG-S29-04: bookmark/unbookmark Nebula edge — highest-intent signal.
@@ -652,11 +652,9 @@ pub(crate) async fn enrich_and_record_pools(
     Ok(())
 }
 
-// ── Pure helpers (no I/O) — extracted for testability ─────────────────────────
+// ── Pure helpers (no I/O): the Kafka handlers and `direct` both call them ─────
 
-/// Map the `bookmarked` boolean carried by a `ContentBookmarked` event to the
-/// appropriate `InteractionType`.  Mirrors the inline logic in `handle_bookmark`.
-#[allow(dead_code)]
+/// The interaction a `ContentBookmarked` event records: `Save` when `bookmarked`, else `Unsave`.
 pub(crate) fn bookmark_to_interaction(bookmarked: bool) -> InteractionType {
     if bookmarked {
         InteractionType::Save
@@ -665,30 +663,17 @@ pub(crate) fn bookmark_to_interaction(bookmarked: bool) -> InteractionType {
     }
 }
 
-/// Resolve the user field from a generic interaction data payload.
-/// Falls back through "user" → "commenter" → "sharer" → "" and lowercases.
-/// Returns `None` when all keys are absent or the result is empty.
-#[allow(dead_code)]
+/// The user of a comment / bookmark / share payload, lowercased: the first of "user", "commenter", "sharer" that is present.
+/// `None` when none is, or the one found is empty (the caller skips the event: no garbage rows).
 pub(crate) fn extract_generic_user(data: &serde_json::Value) -> Option<String> {
-    let raw = data
+    let user = data
         .get("user")
         .or_else(|| data.get("commenter"))
         .or_else(|| data.get("sharer"))
         .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let lower = raw.to_lowercase();
-    if lower.trim().is_empty() {
-        None
-    } else {
-        Some(lower)
-    }
-}
-
-/// Returns `true` when the interaction is a positive like (not an unlike).
-/// Mirrors the `is_like` guard used before Nebula edge writes.
-#[allow(dead_code)]
-pub(crate) fn is_positive_like(t: &InteractionType) -> bool {
-    matches!(t, InteractionType::Like)
+        .unwrap_or("")
+        .to_lowercase();
+    (!user.is_empty()).then_some(user)
 }
 
 // ── Unit tests ──────────────────────────────────────────────────────────────

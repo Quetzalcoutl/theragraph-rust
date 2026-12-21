@@ -13,32 +13,6 @@ use super::*;
         assert_eq!(bookmark_to_interaction(false), InteractionType::Unsave);
     }
 
-    // ── is_positive_like ────────────────────────────────────────────────────
-
-    #[test]
-    fn like_is_positive() {
-        assert!(is_positive_like(&InteractionType::Like));
-    }
-
-    #[test]
-    fn unlike_is_not_positive() {
-        assert!(!is_positive_like(&InteractionType::Unlike));
-    }
-
-    #[test]
-    fn other_types_are_not_positive_like() {
-        for t in &[
-            InteractionType::Comment,
-            InteractionType::Purchase,
-            InteractionType::Share,
-            InteractionType::Save,
-            InteractionType::Unsave,
-            InteractionType::View,
-        ] {
-            assert!(!is_positive_like(t), "expected false for {:?}", t);
-        }
-    }
-
     // ── extract_generic_user ────────────────────────────────────────────────
 
     #[test]

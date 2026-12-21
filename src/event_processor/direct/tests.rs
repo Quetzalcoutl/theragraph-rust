@@ -1,73 +1,43 @@
     use super::*;
 
-    // ── classify_event_type ─────────────────────────────────────────────────
+    // ── EventKind: the table `dispatch` routes by ───────────────────────────
 
+    /// Every event name `dispatch` handles, with what it asks: pinned from the dispatch that shipped before the table existed.
     #[test]
-    fn classify_follow_variants() {
-        assert_eq!(classify_event_type("Followed"), Some("follow"));
-    }
-
-    #[test]
-    fn classify_unfollow_variants() {
-        assert_eq!(classify_event_type("Unfollowed"), Some("unfollow"));
-    }
-
-    #[test]
-    fn classify_like_variants() {
-        for ev in &["SnapLiked", "ArtLiked", "MusicLiked", "VidLiked"] {
-            assert_eq!(classify_event_type(ev), Some("like"), "failed for {ev}");
+    fn every_event_name_has_its_kind() {
+        let table: &[(&str, EventKind)] = &[
+            ("Followed", EventKind::Follow),
+            ("Unfollowed", EventKind::Unfollow),
+            ("SnapLiked", EventKind::Like(InteractionType::Like)),
+            ("ArtLiked", EventKind::Like(InteractionType::Like)),
+            ("MusicLiked", EventKind::Like(InteractionType::Like)),
+            ("VidLiked", EventKind::Like(InteractionType::Like)),
+            ("SnapUnliked", EventKind::Like(InteractionType::Unlike)),
+            ("ArtUnliked", EventKind::Like(InteractionType::Unlike)),
+            ("MusicUnliked", EventKind::Like(InteractionType::Unlike)),
+            ("VidUnliked", EventKind::Like(InteractionType::Unlike)),
+            ("ContentCopyMinted", EventKind::Purchase),
+            ("SnapBoughtAndMinted", EventKind::Purchase),
+            ("ArtBoughtAndMinted", EventKind::Purchase),
+            ("MusicBoughtAndMinted", EventKind::Purchase),
+            ("VidBoughtAndMinted", EventKind::Purchase),
+            ("SnapCommented", EventKind::Generic(InteractionType::Comment)),
+            ("ArtCommented", EventKind::Generic(InteractionType::Comment)),
+            ("MusicCommented", EventKind::Generic(InteractionType::Comment)),
+            ("VidCommented", EventKind::Generic(InteractionType::Comment)),
+            ("ContentBookmarked", EventKind::Generic(InteractionType::Save)),
+            ("ContentShared", EventKind::Generic(InteractionType::Share)),
+        ];
+        for (name, kind) in table {
+            assert_eq!(EventKind::of(name), Some(*kind), "{name}");
         }
     }
 
     #[test]
-    fn classify_unlike_variants() {
-        for ev in &[
-            "SnapUnliked",
-            "ArtUnliked",
-            "MusicUnliked",
-            "VidUnliked",
-        ] {
-            assert_eq!(classify_event_type(ev), Some("unlike"), "failed for {ev}");
+    fn other_names_are_ignored() {
+        for name in ["ContentMinted", "UserFollowed_typo", "", "CONTENTLIKED", "snapliked", "SnapLiked ", "ListingUpdated"] {
+            assert_eq!(EventKind::of(name), None, "{name:?}");
         }
-    }
-
-    #[test]
-    fn classify_purchase_variants() {
-        for ev in &[
-            "ContentCopyMinted",
-            "SnapBoughtAndMinted",
-            "ArtBoughtAndMinted",
-            "MusicBoughtAndMinted",
-            "VidBoughtAndMinted",
-        ] {
-            assert_eq!(classify_event_type(ev), Some("purchase"), "failed for {ev}");
-        }
-    }
-
-    #[test]
-    fn classify_comment_variants() {
-        for ev in &[
-            "SnapCommented",
-            "ArtCommented",
-            "MusicCommented",
-            "VidCommented",
-        ] {
-            assert_eq!(classify_event_type(ev), Some("comment"), "failed for {ev}");
-        }
-    }
-
-    #[test]
-    fn classify_bookmark_share() {
-        assert_eq!(classify_event_type("ContentBookmarked"), Some("save"));
-        assert_eq!(classify_event_type("ContentShared"), Some("share"));
-    }
-
-    #[test]
-    fn classify_unknown_returns_none() {
-        assert_eq!(classify_event_type("ContentMinted"), None);
-        assert_eq!(classify_event_type("UserFollowed_typo"), None);
-        assert_eq!(classify_event_type(""), None);
-        assert_eq!(classify_event_type("CONTENTLIKED"), None); // case-sensitive
     }
 
     // ── follow / unfollow score delta arithmetic ────────────────────────────
