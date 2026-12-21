@@ -562,7 +562,6 @@ mod tests {
             ("graph_client/edges.rs", include_str!("edges.rs")),
             ("graph_client/traversal.rs", include_str!("traversal.rs")),
             ("graph_client/nql_read.rs", include_str!("nql_read.rs")),
-            ("graph_sync/media_ops.rs", include_str!("../../event_processor/graph_sync/media_ops.rs")),
             ("graph_sync/social_ops.rs", include_str!("../../event_processor/graph_sync/social_ops.rs")),
             ("graph_sync/engagement_ops.rs", include_str!("../../event_processor/graph_sync/engagement_ops.rs")),
             ("graph_sync/content_ops.rs", include_str!("../../event_processor/graph_sync/content_ops.rs")),

@@ -30,23 +30,6 @@ use super::*;
     }
 
     #[test]
-    fn test_blockchain_event() {
-        let event = BlockchainEvent::new(
-            "SnapMinted",
-            "0x1234567890123456789012345678901234567890",
-            "snap",
-            12345,
-            "0xabcdef",
-        )
-        .with_log_index(0)
-        .with_data(serde_json::json!({"token_id": 1}));
-
-        assert_eq!(event.event_type, "SnapMinted");
-        assert_eq!(event.block_number, 12345);
-        assert!(event.data.is_some());
-    }
-
-    #[test]
     fn test_producer_stats() {
         let metrics = KafkaProducerMetrics::new();
         metrics.messages_sent.fetch_add(10, Ordering::Relaxed);

@@ -33,7 +33,6 @@ pub(crate) fn is_canonical(addr: &str) -> bool {
         && addr[2..].bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-#[allow(dead_code)] // the bin crate does not use every accessor
 impl EthAddress {
     /// Inner normalized string reference.
     pub fn as_str(&self) -> &str {
@@ -80,43 +79,6 @@ impl AsRef<str> for EthAddress {
         &self.0
     }
 }
-
-/// Typed cache key constructors — thin delegates to the canonical
-/// `crate::recommendation::cache::CacheKey` so address.rs callers
-/// don't need to import the recommendation module directly.
-///
-/// The recommendation module owns the PREFIX_* constants; these wrappers
-/// simply forward calls so both call sites stay in sync automatically.
-#[allow(dead_code)]
-pub struct CacheKey;
-
-#[allow(dead_code)]
-impl CacheKey {
-    pub fn user_prefs(addr: &str) -> String {
-        crate::recommendation::cache::CacheKey::prefs(addr)
-    }
-
-    pub fn user_recommendations(addr: &str, feed_type: &str) -> String {
-        crate::recommendation::cache::CacheKey::recs(addr, feed_type)
-    }
-
-    pub fn user_following(addr: &str) -> String {
-        crate::recommendation::cache::CacheKey::following(addr)
-    }
-
-    pub fn user_seen(addr: &str) -> String {
-        crate::recommendation::cache::CacheKey::seen(addr)
-    }
-
-    pub fn nft_features(nft_id: &str) -> String {
-        crate::recommendation::cache::CacheKey::features(nft_id)
-    }
-
-    pub fn nebula_query(query_hash: &str) -> String {
-        crate::recommendation::cache::CacheKey::nebula(query_hash)
-    }
-}
-
 
 #[cfg(test)]
 mod tests;

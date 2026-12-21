@@ -3,9 +3,8 @@
 //! Lazy-mint economy (2026-09-13): `ContentMinted`'s `price` is no longer
 //! always 0, and the new `ListingUpdated` event carries the creator's
 //! price/max_copies for a voucher-based listing. Distinct from `social_ops`
-//! (signals BETWEEN a user and a post: follow/like/comment/purchase) and
-//! `media_ops` (consumption signals) — these operations write directly onto
-//! the `post` vertex itself, persisting the creator's own listing terms so a
+//! (signals BETWEEN a user and a post: follow/like/comment/purchase) — these
+//! operations write directly onto the `post` vertex itself, persisting the creator's own listing terms so a
 //! future price-aware scoring pass (or a direct graph read) has somewhere to
 //! find live price/supply data. See migration 26
 //! (`theragraph-nebula/init/26-add-nft-listing-fields.ngql`).

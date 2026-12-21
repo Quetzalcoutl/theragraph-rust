@@ -19,7 +19,6 @@ use tracing::warn;
 
 mod social_ops;
 mod engagement_ops;
-mod media_ops;
 mod content_ops;
 
 // ── Error type ────────────────────────────────────────────────────────────────

@@ -337,15 +337,6 @@ use super::*;
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn golden_sync_music_listen() {
-        let (s, c) = capture_sync();
-        s.sync_music_listen(POST_UUID, FOLLOWER, TX, 45, 0.5).await.unwrap();
-        assert_eq!(c.only(), format!(
-            "USE theragraph;\n{}\n{}\nUPSERT EDGE ON music_listen \"user:{FOLLOWER}\" -> \"post:{POST_UUID}\"\nSET event_id = \"{TX}\",\n    listened_at = now(),\n    duration_seconds = duration_seconds + 45,\n    pct_played = sqrt(pct_played * 0.5000),\n    weight = 1.0;",
-            g_uv(FOLLOWER), g_pv(POST_UUID)));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn golden_sync_content_minted_and_listing_updated() {
         let (s, c) = capture_sync();
         s.sync_content_minted(POST_UUID, 2.5).await.unwrap();
@@ -372,7 +363,6 @@ use super::*;
         assert!(s.sync_bookmark(bad_post, FOLLOWER, TX).await.is_err());
         assert!(s.sync_unbookmark(POST_UUID, bad_addr).await.is_err());
         assert!(s.sync_share(POST_UUID, FOLLOWER, bad_post).await.is_err());
-        assert!(s.sync_music_listen(bad_post, FOLLOWER, TX, 5, 0.5).await.is_err());
         assert!(s.sync_content_minted(bad_post, 1.0).await.is_err());
         assert!(s.sync_listing_updated(bad_post, 1.0, 1).await.is_err());
         assert!(c.0.lock().unwrap().is_empty());

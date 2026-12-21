@@ -140,11 +140,6 @@ impl KafkaProducerMetrics {
 }
 
 impl KafkaProducer {
-    #[allow(dead_code)]
-    fn config_send_max_attempts(&self) -> u32 { self.send_max_attempts }
-    #[allow(dead_code)]
-    fn config_send_backoff_base_ms(&self) -> u64 { self.send_backoff_base_ms }
-
     /// Create a new Kafka producer from configuration
     pub fn new(config: &KafkaConfig) -> Result<Self> {
         if !config.enabled {
@@ -498,52 +493,6 @@ pub struct BlockchainEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
 }
-
-/// User action event message
-#[allow(dead_code)]
-#[derive(Debug, Clone, Serialize)]
-pub struct UserActionEvent {
-    pub action_type: String,
-    pub user_address: String,
-    pub nft_id: Option<String>,
-    pub contract_type: Option<String>,
-    pub timestamp: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<serde_json::Value>,
-}
-
-#[allow(dead_code)]
-impl BlockchainEvent {
-    pub fn new(
-        event_type: impl Into<String>,
-        contract_address: impl Into<String>,
-        contract_type: impl Into<String>,
-        block_number: u64,
-        transaction_hash: impl Into<String>,
-    ) -> Self {
-        Self {
-            event_type: event_type.into(),
-            contract_address: contract_address.into(),
-            contract_type: contract_type.into(),
-            block_number,
-            transaction_hash: transaction_hash.into(),
-            log_index: 0,
-            timestamp: chrono::Utc::now().timestamp(),
-            data: None,
-        }
-    }
-
-    pub fn with_data(mut self, data: serde_json::Value) -> Self {
-        self.data = Some(data);
-        self
-    }
-
-    pub fn with_log_index(mut self, log_index: u64) -> Self {
-        self.log_index = log_index;
-        self
-    }
-}
-
 
 #[cfg(test)]
 mod tests;

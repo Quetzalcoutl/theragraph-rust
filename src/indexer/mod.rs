@@ -24,7 +24,7 @@ pub mod thera_social;
 
 use crate::error::{Error, Result};
 use crate::kafka::KafkaProducer;
-use alloy::primitives::{Address, U256};
+use alloy::primitives::Address;
 use alloy::network::Ethereum;
 use alloy::providers::{Provider, RootProvider};
 use alloy::rpc::types::{Filter, Log};
@@ -225,28 +225,9 @@ impl<C: ContractType> GenericIndexer<C> {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    async fn process_log(&self, log: &Log) -> Result<()> {
-        Self::process_log_static(log, self.contract.event_parse_type(), &self.kafka, self.direct.as_ref()).await
-    }
-
-    /// Static helper so concurrent log processing can share a cloned `KafkaProducer`
-    /// without borrowing `self` across multiple futures simultaneously.
-    async fn process_log_static(
-        log: &Log,
-        parse_type: &'static str,
-        kafka: &KafkaProducer,
-        direct: Option<&Arc<crate::event_processor::DirectHandlers>>,
-    ) -> Result<()> {
-        let parsed = crate::events::parse_log(log, parse_type)?;
-        Self::dispatch_parsed_event(parsed, kafka, direct).await
-    }
-
     /// Send one already-parsed event to Kafka (or the direct-handler path when
-    /// Kafka is disabled). Split out of `process_log_static` so `parse_logs`
-    /// (which may synthesize an event from more than one raw log, or emit zero
-    /// events for a log that doesn't produce one) can share the same dispatch
-    /// path as the single-log default.
+    /// Kafka is disabled). Shared by every `parse_logs` result (which may synthesize an event from
+    /// more than one raw log, or emit zero events for a log that doesn't produce one).
     async fn dispatch_parsed_event(
         parsed: crate::events::ParsedEvent,
         kafka: &KafkaProducer,
@@ -275,27 +256,6 @@ impl<C: ContractType> GenericIndexer<C> {
         let kafka_key = crate::events::event_kafka_key(&parsed);
         kafka.send_event(parsed.kafka_topic, &kafka_key, &parsed).await
     }
-}
-
-/// Common configuration for indexers
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub struct IndexerConfig {
-    pub name: &'static str,
-    pub contract_address: Address,
-    pub poll_interval: Duration,
-    pub batch_size: u64,
-    pub max_retries: u32,
-    pub retry_delay: Duration,
-}
-
-/// Indexer state stored in database
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub struct IndexerState {
-    pub contract_address: String,
-    pub contract_type: String,
-    pub last_block: u64,
 }
 
 pub async fn get_last_indexed_block(
@@ -424,81 +384,3 @@ pub fn parse_address(addr: &str) -> Result<Address> {
         address: addr.to_string(),
     })
 }
-
-/// Format address for logging (truncated)
-#[allow(dead_code)]
-pub fn format_address(addr: &Address) -> String {
-    let s = format!("{:?}", addr);
-    if s.len() > 12 {
-        format!("{}...{}", &s[..8], &s[s.len() - 4..])
-    } else {
-        s
-    }
-}
-
-/// Decode uint256 from log data
-#[allow(dead_code)]
-pub fn decode_uint256(data: &[u8], offset: usize) -> Result<U256> {
-    if data.len() < offset + 32 {
-        return Err(Error::EventDecode {
-            event: "uint256",
-            message: "Insufficient data".into(),
-        });
-    }
-    Ok(U256::from_be_slice(&data[offset..offset + 32]))
-}
-
-/// Decode address from log data
-#[allow(dead_code)]
-pub fn decode_address_from_data(data: &[u8], offset: usize) -> Result<Address> {
-    if data.len() < offset + 32 {
-        return Err(Error::EventDecode {
-            event: "address",
-            message: "Insufficient data".into(),
-        });
-    }
-    // Address is in the last 20 bytes of the 32-byte word
-    Ok(Address::from_slice(&data[offset + 12..offset + 32]))
-}
-
-/// Decode string from log data (dynamic type)
-#[allow(dead_code)]
-pub fn decode_string(data: &[u8], offset: usize) -> Result<String> {
-    if data.len() < offset + 32 {
-        return Err(Error::EventDecode {
-            event: "string",
-            message: "Insufficient data for string offset".into(),
-        });
-    }
-
-    // Read offset to string data
-    let string_offset = U256::from_be_slice(&data[offset..offset + 32]).to::<usize>();
-
-    if data.len() < string_offset + 32 {
-        return Err(Error::EventDecode {
-            event: "string",
-            message: "Insufficient data for string length".into(),
-        });
-    }
-
-    // Read string length
-    let length = U256::from_be_slice(&data[string_offset..string_offset + 32]).to::<usize>();
-
-    if data.len() < string_offset + 32 + length {
-        return Err(Error::EventDecode {
-            event: "string",
-            message: "Insufficient data for string content".into(),
-        });
-    }
-
-    // Read string data
-    let string_data = &data[string_offset + 32..string_offset + 32 + length];
-    String::from_utf8(string_data.to_vec()).map_err(|_| Error::EventDecode {
-        event: "string",
-        message: "Invalid UTF-8 string".into(),
-    })
-}
-
-
-#[cfg(test)]
-mod tests;

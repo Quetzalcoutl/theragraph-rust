@@ -16,13 +16,6 @@
         assert!("abcd1234abcd1234abcd1234abcd1234abcd1234ab".parse::<EthAddress>().is_err());
     }
 
-    #[test]
-    fn cache_keys_are_lowercase() {
-        let key = CacheKey::user_prefs("0xABCD1234abcd1234ABCD1234abcd1234ABCD1234");
-        assert!(key.contains("0xabcd"));
-        assert!(!key.contains("ABCD"));
-    }
-
 // ── the shared vectors (therawallet/protocol/address-vectors-v1.json) ───────────────────────────
 // The same file the app, the indexer and the bundler run: what counts as an address can drift on one
 // side only as a red test here. `normalize` rows are the REST path (fold, then check); `canonical`

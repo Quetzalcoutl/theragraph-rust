@@ -156,22 +156,6 @@ pub const PROP_CONFIDENCE: &str = "confidence";
 pub const PROP_TIME_CONTEXT: &str = "time_context";
 pub const PROP_SIGNAL_SOURCE: &str = "source";
 
-// ── Vertex property names ─────────────────────────────────────────────────────
-// Pre-declared for INSERT VERTEX / UPDATE VERTEX paths not yet implemented in
-// Rust (currently done via Elixir). Suppressed per-constant so new wired
-// additions don't accidentally inherit the suppression.
-#[allow(dead_code)] pub const PROP_ID: &str = "id";
-#[allow(dead_code)] pub const PROP_USERNAME: &str = "username";
-#[allow(dead_code)] pub const PROP_FOLLOWERS_COUNT: &str = "followers_count";
-#[allow(dead_code)] pub const PROP_FOLLOWING_COUNT: &str = "following_count";
-#[allow(dead_code)] pub const PROP_TOTAL_LIKES_GIVEN: &str = "total_likes_given";
-#[allow(dead_code)] pub const PROP_TOTAL_POSTS: &str = "total_posts";
-#[allow(dead_code)] pub const PROP_CONTENT: &str = "content";
-#[allow(dead_code)] pub const PROP_AUTHOR_ID: &str = "author_id";
-#[allow(dead_code)] pub const PROP_VIEWS: &str = "views";
-#[allow(dead_code)] pub const PROP_LIKES: &str = "likes";
-#[allow(dead_code)] pub const PROP_HASHTAGS: &str = "hashtags";
-#[allow(dead_code)] pub const PROP_CONTENT_TYPE: &str = "content_type";
 /// `post` tag properties added by migration 26 (lazy-mint economy, 2026-09-13).
 /// Wired up in `graph_sync::content_ops` (ContentMinted/ListingUpdated) and
 /// `graph_sync::social_ops::inner_sync_purchase` (copies_minted increment on
