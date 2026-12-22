@@ -477,7 +477,23 @@ pub async fn start_server(
         CorsLayer::new().allow_origin(origins).allow_methods(Any).allow_headers(Any)
     };
 
-    let app = Router::new()
+    let app = build_router(state, cors);
+
+    let addr = format!("0.0.0.0:{}", port);
+    info!("Starting recommendation API server on {}", addr);
+
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    Ok(())
+}
+
+/// The whole HTTP surface: every route, then the layers in the order a request meets them (request id, CORS, body limit, timeout, compression, the route policy). One function, so the
+/// tests can send requests through exactly what production serves. Every `.route(...)` line of this file is checked against `route_policy::ROUTES`.
+fn build_router(state: Arc<AppState>, cors: CorsLayer) -> Router {
+    Router::new()
         // Liveness: always 200 if the process is up
         .route("/health", get(health_check))
         // Readiness: 503 until pre-warm completes
@@ -519,7 +535,7 @@ pub async fn start_server(
         // One-time recovery for BUG-TAGS-01's historically-empty nft_tags rows
         .route("/admin/backfill-nft-tags", post(profile::backfill_nft_tags))
         // Board cache endpoints
-        .merge(board_routes().with_state(board_cache))
+        .merge(board_routes().with_state(Arc::clone(&state.board_cache)))
         // Route policy: unknown routes and proxied calls to internal-only routes are a 404; routes that need the internal key are refused here with 401 (see route_policy.rs).
         .layer(middleware::from_fn_with_state(route_policy::InternalKey::new(state.internal_api_key.clone()), route_policy::enforce))
         .layer(CompressionLayer::new())
@@ -528,17 +544,7 @@ pub async fn start_server(
         .layer(RequestBodyLimitLayer::new(64 * 1024))
         .layer(cors)
         .layer(middleware::from_fn(with_request_id))
-        .with_state(state);
-
-    let addr = format!("0.0.0.0:{}", port);
-    info!("Starting recommendation API server on {}", addr);
-
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-
-    Ok(())
+        .with_state(state)
 }
 
 /// Prometheus metrics endpoint — requires METRICS_SECRET env var.
@@ -703,3 +709,5 @@ async fn readyz_handler(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod handler_tests;
