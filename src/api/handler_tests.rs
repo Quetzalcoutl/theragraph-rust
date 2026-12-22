@@ -98,6 +98,15 @@ async fn call_with(app: &Router, method: &str, uri: &str, json: Option<serde_jso
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// The Error type's answer to an infrastructure failure: this status, its code, the generic message, never the internal detail.
+fn assert_infrastructure_failure(status: StatusCode, body: &str, what: &str) {
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {body}");
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_else(|_| panic!("{what}: not the Error type's JSON: {body:?}"));
+    assert_eq!(v["error"]["code"], "DATABASE_ERROR", "{what}");
+    assert_eq!(v["error"]["message"], "Service temporarily unavailable", "{what}");
+    assert!(!body.contains("127.0.0.1"), "{what} leaked the host: {body}");
+}
+
 /// A refusal made by the handler itself: this status and no body.
 async fn refused(app: &Router, method: &str, uri: &str, json: Option<serde_json::Value>, want: StatusCode) {
     let (status, body) = call(app, method, uri, json.clone()).await;
@@ -133,6 +142,8 @@ async fn trending_whose_feed_fails_answers_500() {
     let (status, body) = call_with(&app, "GET", "/api/v1/trending", None, None).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(!body.contains("secret-host"), "a failing feed never leaks its message: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("a failure answers with the Error type's JSON body");
+    assert_eq!((v["error"]["code"].as_str(), v["error"]["message"].as_str()), (Some("INTERNAL_ERROR"), Some("An internal error occurred")));
 }
 
 #[tokio::test]
@@ -151,12 +162,12 @@ async fn the_per_user_feeds_refuse_a_bad_address_and_serve_through_the_fallback(
 }
 
 #[tokio::test]
-async fn recommendations_reject_too_many_genre_slugs_and_fail_with_the_database() {
+async fn recommendations_reject_too_many_genre_slugs_and_answer_503_without_the_database() {
     let app = app();
     let too_many = (0..=MAX_GENRE_SLUGS).map(|i| format!("g{i}")).collect::<Vec<_>>().join(",");
     refused(&app, "GET", &format!("/api/v1/recommendations/{ADDR}?genre_slugs={too_many}"), None, StatusCode::BAD_REQUEST).await;
-    let (status, _) = call(&app, "GET", &format!("/api/v1/recommendations/{ADDR}"), None).await;
-    assert!(status.is_server_error(), "the engine cannot reach its database: {status}");
+    let (status, body) = call(&app, "GET", &format!("/api/v1/recommendations/{ADDR}"), None).await;
+    assert_infrastructure_failure(status, &body, "recommendations");
 }
 
 // ── interactions ───────────────────────────────────────────────────────────────────────────────────────────
@@ -181,9 +192,9 @@ async fn interactions_refuse_what_validate_interaction_refuses() {
 }
 
 #[tokio::test]
-async fn a_valid_interaction_whose_database_write_fails_is_a_server_error() {
-    let (status, _) = call(&app(), "POST", "/api/v1/interactions", Some(interaction("like", serde_json::json!({})))).await;
-    assert!(status.is_server_error(), "{status}");
+async fn a_valid_interaction_whose_database_write_fails_is_a_503() {
+    let (status, body) = call(&app(), "POST", "/api/v1/interactions", Some(interaction("like", serde_json::json!({})))).await;
+    assert_infrastructure_failure(status, &body, "interactions");
 }
 
 #[tokio::test]
@@ -197,10 +208,10 @@ async fn the_view_batch_refuses_an_empty_or_wholly_invalid_batch() {
 }
 
 #[tokio::test]
-async fn a_valid_view_batch_whose_database_write_fails_is_a_server_error() {
+async fn a_valid_view_batch_whose_database_write_fails_is_a_503() {
     let body = serde_json::json!({ "interactions": [interaction("view", serde_json::json!({ "view_duration_ms": 1000 }))] });
-    let (status, _) = call(&app(), "POST", "/api/v1/interactions/batch", Some(body)).await;
-    assert!(status.is_server_error(), "{status}");
+    let (status, text) = call(&app(), "POST", "/api/v1/interactions/batch", Some(body)).await;
+    assert_infrastructure_failure(status, &text, "interactions/batch");
 }
 
 // ── preferences, seeding, rebuilds ─────────────────────────────────────────────────────────────────────────────
@@ -229,7 +240,7 @@ async fn onboarding_seed_refuses_bad_presets_with_a_bare_400() {
 
 /// Every route whose work is a database call, against a database that cannot be reached.
 #[tokio::test]
-async fn routes_that_need_the_database_fail_with_a_server_error_when_it_is_gone() {
+async fn routes_that_need_the_database_answer_503_when_the_pool_is_exhausted() {
     let app = app();
     let seed = serde_json::json!({ "user_address": ADDR, "presets": ["collector"] });
     let genesis = serde_json::json!({ "eureka": {}, "profile": {} });
@@ -243,8 +254,8 @@ async fn routes_that_need_the_database_fail_with_a_server_error_when_it_is_gone(
         ("POST", "/admin/rebuild-preferences".to_owned(), None),
         ("POST", "/admin/backfill-nft-tags".to_owned(), None),
     ] {
-        let (status, _) = call(&app, method, &uri, body).await;
-        assert!(status.is_server_error(), "{method} {uri}: {status}");
+        let (status, text) = call(&app, method, &uri, body).await;
+        assert_infrastructure_failure(status, &text, &format!("{method} {uri}"));
     }
 }
 

@@ -4,11 +4,11 @@ use axum::{
     response::Json,
 };
 use std::sync::Arc;
-use tracing::{error, warn};
+use tracing::warn;
 
 use crate::recommendation::{FeedSource, ScoredNft, types::ContentType};
 use super::{
-    AppState, FeedQuery, FeedResponse, RecommendationsQuery, RequestId,
+    ApiError, AppState, FeedQuery, FeedResponse, RecommendationsQuery, RequestId,
     parse_address, build_feed_response, clamp_query, MAX_LIMIT,
     parse_genre_slugs,
 };
@@ -52,7 +52,7 @@ pub(super) async fn get_following_feed(
     axum::Extension(req_id): axum::Extension<RequestId>,
     Path(user_address): Path<String>,
     Query(query): Query<FeedQuery>,
-) -> Result<Json<FeedResponse>, StatusCode> {
+) -> Result<Json<FeedResponse>, ApiError> {
     tracing::Span::current().record("request_id", req_id.0.as_str());
     let user_address = parse_address(&user_address)?;
     let (limit, _offset) = clamp_query(query.limit, query.offset);
@@ -74,12 +74,12 @@ pub(super) async fn get_enhanced_feed(
     axum::Extension(req_id): axum::Extension<RequestId>,
     Path(user_address): Path<String>,
     Query(query): Query<FeedQuery>,
-) -> Result<Json<FeedResponse>, StatusCode> {
+) -> Result<Json<FeedResponse>, ApiError> {
     tracing::Span::current().record("request_id", req_id.0.as_str());
     let user_address = parse_address(&user_address)?;
     if let Some(ref ct) = query.contract_type {
         if ContentType::from_str(ct).is_none() {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(StatusCode::BAD_REQUEST.into());
         }
     }
     // FeedSource is a single-page interface — offset is not threaded through
@@ -105,12 +105,12 @@ pub(super) async fn get_recommendations(
     axum::Extension(req_id): axum::Extension<RequestId>,
     Path(user_address): Path<String>,
     Query(query): Query<RecommendationsQuery>,
-) -> Result<Json<FeedResponse>, StatusCode> {
+) -> Result<Json<FeedResponse>, ApiError> {
     tracing::Span::current().record("request_id", req_id.0.as_str());
     let user_address = parse_address(&user_address)?;
     if let Some(ref ct) = query.contract_type {
         if ContentType::from_str(ct).is_none() {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(StatusCode::BAD_REQUEST.into());
         }
     }
     let limit = query.limit.min(MAX_LIMIT);
@@ -128,7 +128,7 @@ pub(super) async fn get_recommendations(
         None => Vec::new(),
     };
 
-    let result = state
+    let items = state
         .engine
         .get_recommendations_coalesced(
             user_address.as_str(),
@@ -137,33 +137,26 @@ pub(super) async fn get_recommendations(
             query.exclude_seen,
             &genre_slugs,
         )
-        .await;
+        .await
+        .map_err(|e| ApiError::failed("get recommendations", e))?;
 
-    match result {
-        Ok(items) => {
-            // WIRE-01: mark every delivered recommendation as served=true so the
-            // recommended_to edge feedback loop is closed at serve time.
-            if let Some(ref graph) = state.graph {
-                let graph = Arc::clone(graph);
-                let addr = user_address.to_string();
-                let nft_ids: Vec<String> = items.iter().map(|s| s.nft_id.to_string()).collect();
-                // S24-BATCH: single nGQL round-trip instead of N sequential subprocess spawns.
-                let mark_fut = async move {
-                    graph.mark_recommendations_served_batch(&addr, &nft_ids).await;
-                };
-                if let Some(ref tracker) = state.task_tracker {
-                    tracker.spawn(mark_fut);
-                } else {
-                    tokio::spawn(mark_fut);
-                }
-            }
-            Ok(Json(build_feed_response(items, limit, Some(false))))
-        }
-        Err(e) => {
-            error!("Failed to get recommendations: {:?}", e);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
+    // WIRE-01: mark every delivered recommendation as served=true so the
+    // recommended_to edge feedback loop is closed at serve time.
+    if let Some(ref graph) = state.graph {
+        let graph = Arc::clone(graph);
+        let addr = user_address.to_string();
+        let nft_ids: Vec<String> = items.iter().map(|s| s.nft_id.to_string()).collect();
+        // S24-BATCH: single nGQL round-trip instead of N sequential subprocess spawns.
+        let mark_fut = async move {
+            graph.mark_recommendations_served_batch(&addr, &nft_ids).await;
+        };
+        if let Some(ref tracker) = state.task_tracker {
+            tracker.spawn(mark_fut);
+        } else {
+            tokio::spawn(mark_fut);
         }
     }
+    Ok(Json(build_feed_response(items, limit, Some(false))))
 }
 
 /// Get trending NFTs
@@ -176,24 +169,22 @@ pub(super) async fn get_trending(
     State(state): State<Arc<AppState>>,
     axum::Extension(req_id): axum::Extension<RequestId>,
     Query(query): Query<FeedQuery>,
-) -> Result<Json<FeedResponse>, StatusCode> {
+) -> Result<Json<FeedResponse>, ApiError> {
     tracing::Span::current().record("request_id", req_id.0.as_str());
     if let Some(ref ct) = query.contract_type {
         if ContentType::from_str(ct).is_none() {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(StatusCode::BAD_REQUEST.into());
         }
     }
     let (limit, _offset) = clamp_query(query.limit, 0);
-    match state.trending_feed.candidates(
-        "0x0000000000000000000000000000000000000000",
-        limit,
-        query.contract_type.as_deref(),
-    ).await
-    {
-        Ok(items) => Ok(Json(build_feed_response(items, limit, None))),
-        Err(e) => {
-            error!("Failed to get trending: {:?}", e);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
+    let items = state
+        .trending_feed
+        .candidates(
+            "0x0000000000000000000000000000000000000000",
+            limit,
+            query.contract_type.as_deref(),
+        )
+        .await
+        .map_err(|e| ApiError::failed("get trending", e))?;
+    Ok(Json(build_feed_response(items, limit, None)))
 }

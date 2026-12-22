@@ -274,3 +274,12 @@ use super::*;
         assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(b["error"]["retry_after"], 3);
     }
+
+    #[tokio::test]
+    async fn a_429_carries_a_retry_after_header_of_at_least_one_second() {
+        let res = Error::TooManyRequests { retry_after_secs: 9 }.into_response();
+        assert_eq!(res.headers().get("retry-after").unwrap(), "9");
+        let res = Error::RateLimited { retry_after_ms: 300 }.into_response();
+        assert_eq!(res.headers().get("retry-after").unwrap(), "1");
+        assert!(Error::PoolExhausted.into_response().headers().get("retry-after").is_none());
+    }

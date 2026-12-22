@@ -388,59 +388,76 @@ fn generic_server_message(status: StatusCode) -> &'static str {
     }
 }
 
-impl IntoResponse for Error {
-    fn into_response(self) -> Response {
+impl Error {
+    /// Log a server error with its real message (clients only get the generic one).
+    ///
+    /// LOG-S23-01: operators need the full message even though users only see the safe
+    /// message. 5xx errors at error! level for paging signals; service-unavailable /
+    /// timeout at warn! level since they are transient by design. `during` names what
+    /// was being done ("record interaction"); the chain of an `Other` is printed whole.
+    pub fn log_if_server_error(&self, during: Option<&str>) {
+        let status = self.status_code();
+        if !status.is_server_error() {
+            return;
+        }
+        let code = self.error_code();
+        let detail = match self {
+            Error::Other(e) => format!("{e:?}"),
+            _ => self.to_string(),
+        };
+        let message = match during {
+            Some(op) => format!("Failed to {op}: {detail}"),
+            None => detail,
+        };
+        if self.is_error_level() || (status == StatusCode::INTERNAL_SERVER_ERROR && during.is_some()) {
+            error!(error.code = code, http.status_code = status.as_u16(), "{message}");
+        } else {
+            warn!(error.code = code, http.status_code = status.as_u16(), "{message}");
+        }
+    }
+
+    /// What the client is sent, without logging: the status, `{"error":{code,message,retry_after?}}`,
+    /// and a `Retry-After` header on a 429. Every 5xx hides internal detail (see `generic_server_message`).
+    pub fn client_response(self) -> Response {
         let status = self.status_code();
         let code = self.error_code();
-        let message = self.to_string();
-        let is_err_level = self.is_error_level();
-
-        // LOG-S23-01: log the real error before sanitizing for clients — operators
-        // need the full message even though users only see the generic safe_message.
-        // 5xx errors at error! level for paging signals; service-unavailable / timeout
-        // at warn! level since they are transient by design.
-        if status.is_server_error() {
-            if is_err_level {
-                error!(
-                    error.code = code,
-                    http.status_code = status.as_u16(),
-                    "{message}"
-                );
-            } else {
-                warn!(
-                    error.code = code,
-                    http.status_code = status.as_u16(),
-                    "{message}"
-                );
-            }
-        }
-
-        // Every 5xx hides internal detail (RPC urls, SQL text, broker names ride in
-        // the `Display` of Blockchain/Kafka/Database/Bundler variants); the client
-        // gets a stable generic message plus the error code. 4xx messages are
-        // written for the caller and stay.
-        let safe_message = if status.is_server_error() {
-            generic_server_message(status).to_string()
-        } else {
-            message
-        };
-
         let retry_after = match &self {
             Error::RateLimited { retry_after_ms } => Some(retry_after_ms / 1000),
             Error::TooManyRequests { retry_after_secs } => Some(*retry_after_secs),
             _ => None,
         };
 
+        // Every 5xx hides internal detail (RPC urls, SQL text, broker names ride in
+        // the `Display` of Blockchain/Kafka/Database/Bundler variants); the client
+        // gets a stable generic message plus the error code. 4xx messages are
+        // written for the caller and stay.
+        let message = if status.is_server_error() {
+            generic_server_message(status).to_string()
+        } else {
+            self.to_string()
+        };
+
         let body = ErrorResponse {
             error: ErrorBody {
                 code,
-                message: safe_message,
+                message,
                 details: None,
                 retry_after,
             },
         };
 
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if let Some(secs) = retry_after {
+            response.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from(secs.max(1)));
+        }
+        response
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        self.log_if_server_error(None);
+        self.client_response()
     }
 }
 

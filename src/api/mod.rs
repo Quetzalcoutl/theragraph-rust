@@ -2,6 +2,7 @@
 //!
 //! Provides REST endpoints for the frontend to fetch personalized feeds.
 
+mod api_error;
 mod feed;
 mod genre_slug;
 mod interaction;
@@ -9,6 +10,7 @@ mod profile;
 mod route_policy;
 
 use anyhow::Result;
+use api_error::ApiError;
 use crate::config::ApiConfig;
 use axum::{
     extract::State,
@@ -603,9 +605,9 @@ fn secret_matches(provided: &str, expected: Option<&str>) -> bool {
 /// INJECTION-02: needs the internal API key (CPU-bound op, rate-limiting via key); `route_policy::enforce` checks it.
 async fn dilithium_verify_handler(
     Json(body): Json<DilithiumVerifyRequest>,
-) -> Result<Json<DilithiumVerifyResponse>, StatusCode> {
+) -> Result<Json<DilithiumVerifyResponse>, ApiError> {
     if body.message.len() > MAX_MSG_B64 || body.signature.len() > MAX_SIG_B64 || body.public_key.len() > MAX_PK_B64 {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        return Err(StatusCode::PAYLOAD_TOO_LARGE.into());
     }
 
     let message = base64_decode(&body.message).map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -628,12 +630,12 @@ async fn dilithium_verify_handler(
 /// successfully recovered signature (pure recovery, no comparison).
 async fn eth_verify_handler(
     Json(body): Json<EthVerifyRequest>,
-) -> Result<Json<EthVerifyResponse>, StatusCode> {
+) -> Result<Json<EthVerifyResponse>, ApiError> {
     if body.message.len() > MAX_ETH_MESSAGE_LEN
         || body.signature.len() > MAX_ETH_SIG_LEN
         || body.address.as_deref().map(str::len).unwrap_or(0) > MAX_ETH_ADDRESS_LEN
     {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        return Err(StatusCode::PAYLOAD_TOO_LARGE.into());
     }
 
     let recovered = crypto::eth_signature::recover_eth_signer(&body.message, &body.signature)

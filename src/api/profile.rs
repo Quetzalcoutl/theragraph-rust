@@ -5,7 +5,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::address::EthAddress;
 use crate::recommendation::{
@@ -15,7 +15,7 @@ use crate::recommendation::{
     schema_consts::{resolve_time_context, ValidAddr},
 };
 use super::{
-    AppState, UserSuggestionsResponse, UserSuggestion, OnboardingSeedRequest,
+    ApiError, AppState, UserSuggestionsResponse, UserSuggestion, OnboardingSeedRequest,
     TagPreferencesDeltaRequest, GenrePreferencesRequest, GenrePreferencesResponse,
     parse_address, MAX_GENRE_SLUGS, genre_slug,
 };
@@ -31,16 +31,6 @@ fn presets_are_known(presets: &[String]) -> bool {
     presets.iter().all(|p| VALID_PRESETS.contains(&p.as_str()))
 }
 
-/// Why a request was refused (the HTTP status the handler answers with; always a bare status, no body).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Reject(pub(super) StatusCode);
-
-impl From<Reject> for StatusCode {
-    fn from(r: Reject) -> Self { r.0 }
-}
-
-const BAD_REQUEST: Reject = Reject(StatusCode::BAD_REQUEST);
-
 /// What a companion signal carries once validated.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ValidSignal {
@@ -52,33 +42,33 @@ pub(super) struct ValidSignal {
 
 /// The pure checks of `POST /api/v1/companion-signal` (everything after the auth check), in the
 /// order the handler always ran them. Every refusal is a 400.
-pub(super) fn validate_companion_signal(req: &CompanionSignalRequest) -> Result<ValidSignal, Reject> {
-    let user = parse_address(&req.user_address).map_err(Reject)?;
+pub(super) fn validate_companion_signal(req: &CompanionSignalRequest) -> Result<ValidSignal, StatusCode> {
+    let user = parse_address(&req.user_address)?;
     if req.signal_type != "music_preference" {
-        return Err(BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST);
     }
     if req.companion_id.is_empty() || req.companion_id.len() > 64 {
-        return Err(BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST);
     }
     if !(0.0..=1.0).contains(&req.confidence) {
-        return Err(BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST);
     }
     // style_tags: max 5, each max 32 chars, alphanumeric + hyphens only
     if req.style_tags.len() > 5
         || req.style_tags.iter().any(|t| t.len() > 32 || !t.chars().all(|c| c.is_alphanumeric() || c == '-'))
     {
-        return Err(BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST);
     }
     if req.genre_ids.len() > 3 {
-        return Err(BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST);
     }
     // time_context lands inside an nGQL string literal: strict shape. An omitted field
     // (serde default "") = "anytime".
     let Some(time_context) = resolve_time_context(&req.time_context).map(str::to_owned) else {
-        return Err(BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST);
     };
     if req.artist_affinity.len() > 5 || req.artist_affinity.iter().any(|a| parse_address(a).is_err()) {
-        return Err(BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST);
     }
     Ok(ValidSignal { time_context, user })
 }
@@ -143,21 +133,16 @@ pub(super) struct CompanionSignalRequest {
 pub(super) async fn get_user_preferences(
     State(state): State<Arc<AppState>>,
     Path(user_address): Path<String>,
-) -> Result<Json<crate::recommendation::UserPreferences>, StatusCode> {
+) -> Result<Json<crate::recommendation::UserPreferences>, ApiError> {
     let user_address = parse_address(&user_address)?;
-    match crate::recommendation::preferences::get_or_create_preferences(
+    let prefs = crate::recommendation::preferences::get_or_create_preferences(
         &state.pool,
         state.engine.cache(),
         user_address.as_str(),
     )
     .await
-    {
-        Ok(prefs) => Ok(Json(prefs)),
-        Err(e) => {
-            error!("Failed to get preferences: {:?}", e);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
+    .map_err(|e| ApiError::failed("get preferences", e))?;
+    Ok(Json(prefs))
 }
 
 /// "Who to Follow" suggestions computed from the VIEWER'S OWN graph
@@ -172,7 +157,7 @@ pub(super) async fn get_user_preferences(
 pub(super) async fn get_user_suggestions(
     State(state): State<Arc<AppState>>,
     Path((viewer_address, creator_address)): Path<(String, String)>,
-) -> Result<Json<UserSuggestionsResponse>, StatusCode> {
+) -> Result<Json<UserSuggestionsResponse>, ApiError> {
     suggestions_response(state, viewer_address, Some(creator_address)).await
 }
 
@@ -180,7 +165,7 @@ async fn suggestions_response(
     state: Arc<AppState>,
     viewer_address: String,
     creator_address: Option<String>,
-) -> Result<Json<UserSuggestionsResponse>, StatusCode> {
+) -> Result<Json<UserSuggestionsResponse>, ApiError> {
     let viewer_address = parse_address(&viewer_address)?;
     let creator_address = creator_address.as_deref().map(parse_address).transpose()?;
 
@@ -221,14 +206,14 @@ async fn suggestions_response(
 pub(super) async fn seed_onboarding_preferences(
     State(state): State<Arc<AppState>>,
     axum::Json(req): axum::Json<OnboardingSeedRequest>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, ApiError> {
     let user = parse_address(&req.user_address)?;
     if req.presets.is_empty() || req.presets.len() > 10 {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     // Reject unknown preset names at the API boundary (see `VALID_PRESETS`).
     if !presets_are_known(&req.presets) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
 
     // Cache invalidation is handled inside seed_from_presets (FIX seed-prefs-cache-stale).
@@ -239,10 +224,7 @@ pub(super) async fn seed_onboarding_preferences(
         &req.presets,
     )
     .await
-    .map_err(|e| {
-        error!("Failed to seed onboarding preferences: {:?}", e);
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    .map_err(|e| ApiError::failed("seed onboarding preferences", e))?;
 
     // Ensure the user vertex exists in Nebula so future edge writes have a valid src VID.
     if let Some(ref graph) = state.graph {
@@ -278,7 +260,7 @@ pub(super) async fn seed_genesis_preferences(
     State(state): State<Arc<AppState>>,
     Path(addr): Path<String>,
     axum::Json(payload): axum::Json<EurekaPayload>,
-) -> Result<impl axum::response::IntoResponse, StatusCode> {
+) -> Result<impl axum::response::IntoResponse, ApiError> {
     let addr = parse_address(&addr)?;
 
     let result = seed_from_genesis_eureka(
@@ -288,10 +270,7 @@ pub(super) async fn seed_genesis_preferences(
         payload,
     )
     .await
-    .map_err(|e| {
-        error!("Genesis seeding failed for {addr}: {:?}", e);
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    .map_err(|e| ApiError::failed("seed genesis preferences", e))?;
 
     let alignment_level = if result.alignment_watch { "watch" } else { "good" };
 
@@ -309,7 +288,7 @@ pub(super) async fn seed_genesis_preferences(
 pub(super) async fn write_tag_preferences(
     State(state): State<Arc<AppState>>,
     axum::Json(req): axum::Json<TagPreferencesDeltaRequest>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, ApiError> {
     let user = parse_address(&req.user_address)?;
 
     write_tag_preferences_delta(
@@ -319,10 +298,7 @@ pub(super) async fn write_tag_preferences(
         req.tag_preferences,
     )
     .await
-    .map_err(|e| {
-        warn!("write_tag_preferences_delta failed for {user}: {e:?}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    .map_err(|e| ApiError::failed("write tag preferences", e))?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -334,7 +310,7 @@ pub(super) async fn write_tag_preferences(
 pub(super) async fn record_companion_signal(
     State(state): State<Arc<AppState>>,
     axum::Json(req): axum::Json<CompanionSignalRequest>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, ApiError> {
 
     let ValidSignal { time_context, user } = validate_companion_signal(&req)?;
 
@@ -369,7 +345,7 @@ pub(super) async fn write_genre_preferences(
     State(state): State<Arc<AppState>>,
     Path(user_address): Path<String>,
     axum::Json(req): axum::Json<GenrePreferencesRequest>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, ApiError> {
     let user_address = parse_address(&user_address)?;
     let mut old_slugs: Vec<String> = Vec::new();
     // Reject-on-overflow (not silent truncation) and strict kebab-case: see `genre_slug`.
@@ -424,7 +400,7 @@ pub(super) fn declared_slugs_response(slugs: Vec<String>) -> GenrePreferencesRes
 pub(super) async fn get_genre_preferences(
     State(state): State<Arc<AppState>>,
     Path(user_address): Path<String>,
-) -> Result<Json<GenrePreferencesResponse>, StatusCode> {
+) -> Result<Json<GenrePreferencesResponse>, ApiError> {
     let address = parse_address(&user_address)?;
     let slugs = match state.graph {
         Some(ref graph) => graph.get_declared_genre_slugs(address.as_str()).await.ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
@@ -471,7 +447,7 @@ pub(super) fn erased_response(outcome: Option<usize>) -> Result<ErasedResponse, 
 pub(super) async fn erase_companion_signal(
     State(state): State<Arc<AppState>>,
     Query(q): Query<CompanionErasureQuery>,
-) -> Result<Json<ErasedResponse>, StatusCode> {
+) -> Result<Json<ErasedResponse>, ApiError> {
     let user = erasure_target(&q.user_address)?;
     let Some(ref graph) = state.graph else {
         return Ok(Json(ErasedResponse { deleted: 0 }));
@@ -482,7 +458,7 @@ pub(super) async fn erase_companion_signal(
         cache.delete_genre_preferences(user.as_str()).await;
     }
     crate::recommendation::recorder::purge_user_recommendation_caches(&state.pool, state.engine.cache(), user.as_str()).await;
-    erased_response(outcome).map(Json)
+    Ok(Json(erased_response(outcome)?))
 }
 
 /// DELETE /api/v1/users/{user_address}: forget a user in the graph (the vertex and every edge, both
@@ -492,7 +468,7 @@ pub(super) async fn erase_companion_signal(
 pub(super) async fn forget_user(
     State(state): State<Arc<AppState>>,
     Path(user_address): Path<String>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, ApiError> {
     let user = erasure_target(&user_address)?;
     let forgotten = match state.graph {
         Some(ref graph) => graph.forget_user(user.as_str()).await,
@@ -504,7 +480,7 @@ pub(super) async fn forget_user(
         cache.delete_fof_all(user.as_str()).await;
     }
     crate::recommendation::recorder::purge_user_recommendation_caches(&state.pool, state.engine.cache(), user.as_str()).await;
-    if forgotten { Ok(StatusCode::NO_CONTENT) } else { Err(StatusCode::SERVICE_UNAVAILABLE) }
+    if forgotten { Ok(StatusCode::NO_CONTENT) } else { Err(StatusCode::SERVICE_UNAVAILABLE.into()) }
 }
 
 #[cfg(test)]
@@ -579,14 +555,14 @@ pub(super) async fn start_phase_shadow(
     State(_state): State<Arc<AppState>>,
     headers: HeaderMap,
     axum::Json(body): axum::Json<serde_json::Value>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, ApiError> {
     // Admin endpoint — internal API key required
     let key = headers
         .get("x-api-key")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if key.is_empty() {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(StatusCode::UNAUTHORIZED.into());
     }
 
     let next_phase = body
@@ -609,21 +585,16 @@ pub(super) async fn start_phase_shadow(
 pub(super) async fn rebuild_preferences(
     State(state): State<Arc<AppState>>,
     Path(user_address): Path<String>,
-) -> Result<Json<crate::recommendation::UserPreferences>, StatusCode> {
+) -> Result<Json<crate::recommendation::UserPreferences>, ApiError> {
     let user_address = parse_address(&user_address)?;
-    match crate::recommendation::preferences::rebuild_user_preferences(
+    let prefs = crate::recommendation::preferences::rebuild_user_preferences(
         &state.pool,
         state.engine.cache(),
         user_address.as_str(),
     )
     .await
-    {
-        Ok(prefs) => Ok(Json(prefs)),
-        Err(e) => {
-            error!("rebuild_preferences failed for {user_address}: {e:?}");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
+    .map_err(|e| ApiError::failed("rebuild preferences", e))?;
+    Ok(Json(prefs))
 }
 
 /// Rebuild every user with at least one `user_interactions` row, up to 16
@@ -638,19 +609,14 @@ pub(super) struct RebuildAllResponse {
 
 pub(super) async fn rebuild_all_preferences(
     State(state): State<Arc<AppState>>,
-) -> Result<Json<RebuildAllResponse>, StatusCode> {
-    match crate::recommendation::preferences::rebuild_all_user_preferences(
+) -> Result<Json<RebuildAllResponse>, ApiError> {
+    let (rebuilt, failed) = crate::recommendation::preferences::rebuild_all_user_preferences(
         &state.pool,
         state.engine.cache(),
     )
     .await
-    {
-        Ok((rebuilt, failed)) => Ok(Json(RebuildAllResponse { rebuilt, failed })),
-        Err(e) => {
-            error!("rebuild_all_preferences failed: {e:?}");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
+    .map_err(|e| ApiError::failed("rebuild all preferences", e))?;
+    Ok(Json(RebuildAllResponse { rebuilt, failed }))
 }
 
 /// One-time backfill for `user_interactions` rows BUG-TAGS-01 left with
@@ -673,18 +639,15 @@ pub(super) struct BackfillNftTagsResponse {
 
 pub(super) async fn backfill_nft_tags(
     State(state): State<Arc<AppState>>,
-) -> Result<Json<BackfillNftTagsResponse>, StatusCode> {
-    match crate::event_processor::elixir_db::backfill_historical_nft_tags(&state.pool, &state.pool).await {
-        Ok(stats) => Ok(Json(BackfillNftTagsResponse {
-            nfts_considered: stats.nfts_considered,
-            nfts_with_genres: stats.nfts_with_genres,
-            rows_updated: stats.rows_updated,
-        })),
-        Err(e) => {
-            error!("backfill_nft_tags failed: {e:?}");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
+) -> Result<Json<BackfillNftTagsResponse>, ApiError> {
+    let stats = crate::event_processor::elixir_db::backfill_historical_nft_tags(&state.pool, &state.pool)
+        .await
+        .map_err(|e| ApiError::failed("backfill nft tags", e))?;
+    Ok(Json(BackfillNftTagsResponse {
+        nfts_considered: stats.nfts_considered,
+        nfts_with_genres: stats.nfts_with_genres,
+        rows_updated: stats.rows_updated,
+    }))
 }
 
 #[cfg(test)]
@@ -780,7 +743,7 @@ mod validator_tests {
             with("artist_affinity", serde_json::json!([ADDR, ADDR, ADDR, ADDR, ADDR, ADDR])),
         ];
         for (i, r) in bad.iter().enumerate() {
-            assert_eq!(validate_companion_signal(r), Err(Reject(StatusCode::BAD_REQUEST)), "case {i}");
+            assert_eq!(validate_companion_signal(r), Err(StatusCode::BAD_REQUEST), "case {i}");
         }
     }
 

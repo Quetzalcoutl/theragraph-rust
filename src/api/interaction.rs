@@ -4,7 +4,7 @@ use axum::{
 };
 use sqlx::PgPool;
 use std::sync::Arc;
-use tracing::{error, warn};
+use tracing::warn;
 
 use crate::contract::MIN_LISTEN_MS;
 use crate::recommendation::{
@@ -13,7 +13,7 @@ use crate::recommendation::{
     recorder::{creator_affinity_delta, record_view_batch, sync_creator_affinity_delta_to_prefs, MAX_VIEW_BATCH},
 };
 use super::{
-    AppState, InteractionBatchRequest, InteractionRequest,
+    ApiError, AppState, InteractionBatchRequest, InteractionRequest,
     parse_address,
     MAX_NFT_ID_LEN, MAX_SOURCE_LEN, MAX_CONTRACT_TYPE_LEN, MAX_TAG_LEN, MAX_TAGS,
     MAX_COMMENT_TEXT_LEN,
@@ -85,7 +85,7 @@ fn validate_interaction(req: &InteractionRequest) -> Result<InteractionType, Sta
 pub(super) async fn record_user_interaction(
     State(state): State<Arc<AppState>>,
     axum::Json(req): axum::Json<InteractionRequest>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, ApiError> {
     let interaction_type = validate_interaction(&req)?;
 
     let event = InteractionEvent {
@@ -126,13 +126,10 @@ pub(super) async fn record_user_interaction(
         }
     }
 
-    match record_interaction(&state.pool, event, state.engine.cache()).await {
-        Ok(_) => Ok(StatusCode::CREATED),
-        Err(e) => {
-            error!("Failed to record interaction: {:?}", e);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
+    record_interaction(&state.pool, event, state.engine.cache())
+        .await
+        .map_err(|e| ApiError::failed("record interaction", e))?;
+    Ok(StatusCode::CREATED)
 }
 
 /// Record a batch of VIEW interactions in one request (the client coalesces the views of a short window).
@@ -143,9 +140,9 @@ pub(super) async fn record_user_interaction(
 pub(super) async fn record_user_view_batch(
     State(state): State<Arc<AppState>>,
     axum::Json(batch): axum::Json<InteractionBatchRequest>,
-) -> Result<(StatusCode, axum::Json<serde_json::Value>), StatusCode> {
+) -> Result<(StatusCode, axum::Json<serde_json::Value>), ApiError> {
     if batch.interactions.is_empty() || batch.interactions.len() > MAX_VIEW_BATCH {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     let total = batch.interactions.len();
     let user = batch.interactions[0].user_address.to_lowercase();
@@ -172,7 +169,7 @@ pub(super) async fn record_user_view_batch(
         });
     }
     if events.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     let skipped = total - events.len();
 
@@ -187,16 +184,13 @@ pub(super) async fn record_user_view_batch(
         }
     }
 
-    match record_view_batch(&state.pool, events, state.engine.cache()).await {
-        Ok(recorded) => Ok((
-            StatusCode::CREATED,
-            axum::Json(serde_json::json!({ "recorded": recorded, "skipped": skipped })),
-        )),
-        Err(e) => {
-            error!("Failed to record view batch: {:?}", e);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
+    let recorded = record_view_batch(&state.pool, events, state.engine.cache())
+        .await
+        .map_err(|e| ApiError::failed("record view batch", e))?;
+    Ok((
+        StatusCode::CREATED,
+        axum::Json(serde_json::json!({ "recorded": recorded, "skipped": skipped })),
+    ))
 }
 
 /// Graph edge writes for a batch of views of one user: per view the same two Nebula writes as the single path
