@@ -90,7 +90,7 @@ impl<T: GraphTransport> GraphClient<T> {
         // Read and vet BOTH kinds before deleting anything: a read that cannot be trusted stops the whole erase.
         let mut reads = Vec::with_capacity(2);
         for which in [TasteEdge::Style, TasteEdge::CompanionGenre] {
-            let output = self.execute_query_uncached(&nql_read::taste_edges(which, &user)).await?;
+            let output = self.execute_query(&nql_read::taste_edges(which, &user)).await?;
             reads.push((which, taste_keys(&output, which, &user)?));
         }
         let mut deleted = 0usize;

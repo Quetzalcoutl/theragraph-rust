@@ -47,7 +47,7 @@ impl CircuitBreaker {
 
 /// Execute `op` through `cb`, updating failure counts and circuit state.
 ///
-/// Called by `execute_write` (write_cb) and `execute_query*` (read_cb) so
+/// Called by `execute_write` (write_cb) and `execute_query` (read_cb) so
 /// read and write failures trip independent breakers. The caller selects
 /// the correct breaker — this function is purely mechanical.
 ///

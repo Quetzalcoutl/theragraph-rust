@@ -23,26 +23,6 @@ use super::*;
         assert_eq!(CacheKey::fof_bucket(FofBucket::FollowLike, "0xABC"), "rec:fof:v2:0xabc");
     }
 
-    // ── nebula ───────────────────────────────────────────────────────────────
-
-    #[test]
-    fn cache_key_nebula_has_correct_prefix() {
-        let hash = "QmHash123AbcDef";
-        let key = CacheKey::nebula(hash);
-        assert!(
-            key.starts_with("rec:nebula:"),
-            "expected key to start with 'rec:nebula:', got: {key}"
-        );
-    }
-
-    #[test]
-    fn cache_key_nebula_preserves_hash_casing() {
-        // Nebula keys are keyed by FNV hash (hex string), not user addresses.
-        // The hash is already lowercase hex so casing must be preserved as-is.
-        let hash = "a1b2c3d4e5f60000";
-        assert_eq!(CacheKey::nebula(hash), format!("rec:nebula:{hash}"));
-    }
-
     // ── features ─────────────────────────────────────────────────────────────
 
     #[test]
@@ -155,13 +135,11 @@ use super::*;
         // Each namespace must map to a unique prefix so a SCAN or key-pattern
         // operation on one namespace never bleeds into another.
         let addr = "0xaaaa000000000000000000000000000000000000";
-        let hash = "0000000000000000";
         let nft_id = "1";
         let feed = "trending";
 
         let keys = vec![
             CacheKey::fof_bucket(FofBucket::FollowLike, addr),
-            CacheKey::nebula(hash),
             CacheKey::features(nft_id),
             CacheKey::prefs(addr),
             CacheKey::recs(addr, feed),
@@ -226,12 +204,6 @@ use super::*;
     fn cache_key_fof_bucket_empty_string_does_not_panic() {
         let key = CacheKey::fof_bucket(FofBucket::FollowLike, "");
         assert_eq!(key, "rec:fof:v2:");
-    }
-
-    #[test]
-    fn cache_key_nebula_empty_string_does_not_panic() {
-        let key = CacheKey::nebula("");
-        assert_eq!(key, "rec:nebula:");
     }
 
     #[test]
@@ -445,35 +417,6 @@ use super::*;
         assert!(FOLLOWING_TTL > 0);
         assert!(SEEN_NFTS_TTL > 0);
         assert!(RECOMMENDATION_TTL > 0);
-    }
-
-    // ── hash_query determinism ────────────────────────────────────────────────
-
-    #[test]
-    fn hash_query_is_deterministic() {
-        let q = "MATCH (n:User)-[:FOLLOWS]->(m) WHERE n.addr == '0xabc' RETURN m LIMIT 100";
-        assert_eq!(RecCache::hash_query(q), RecCache::hash_query(q));
-    }
-
-    #[test]
-    fn hash_query_different_inputs_produce_different_hashes() {
-        let h1 = RecCache::hash_query("SELECT * FROM foo WHERE id = 1");
-        let h2 = RecCache::hash_query("SELECT * FROM foo WHERE id = 2");
-        assert_ne!(h1, h2);
-    }
-
-    #[test]
-    fn hash_query_output_is_16_hex_chars() {
-        let h = RecCache::hash_query("any query text here");
-        assert_eq!(h.len(), 16, "expected 16-char hex string, got: {h}");
-        assert!(h.chars().all(|c| c.is_ascii_hexdigit()), "non-hex char in: {h}");
-    }
-
-    #[test]
-    fn hash_query_empty_string_does_not_panic() {
-        let h = RecCache::hash_query("");
-        // FNV-1a of the empty string is the offset basis itself.
-        assert_eq!(h.len(), 16);
     }
 
     // ── serde roundtrip ───────────────────────────────────────────────────────

@@ -139,7 +139,8 @@ impl RecCache {
         }
     }
 
-    /// GET raw string. Returns None on miss or error.
+    /// GET raw string. Returns None on miss or error. Only the live-Redis tests read keys this way.
+    #[cfg(test)]
     pub(super) async fn get_raw(&self, key: &str) -> Option<String> {
         let mut conn = self.conn_clone();
         match conn.get::<_, Option<String>>(key).await {
@@ -154,24 +155,5 @@ impl RecCache {
                 None
             }
         }
-    }
-
-    /// SETEX raw string.
-    pub(super) async fn set_raw(&self, key: &str, value: &str, ttl_secs: u64) {
-        let mut conn = self.conn_clone();
-        if let Err(e) = conn.set_ex::<_, _, ()>(key, value, ttl_secs).await {
-            warn!("RecCache SETEX error (raw) for {}: {}", key, e);
-        }
-    }
-
-    /// FNV-1a hash of query text → 16-char lowercase hex string.
-    /// Fast, deterministic, no crypto overhead.
-    pub(super) fn hash_query(query: &str) -> String {
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for byte in query.bytes() {
-            hash ^= byte as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        format!("{:016x}", hash)
     }
 }

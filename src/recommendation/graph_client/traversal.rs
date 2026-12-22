@@ -115,11 +115,9 @@ impl<T: GraphTransport> GraphClient<T> {
             }
         }
 
-        // Use execute_query_uncached to bypass the nGQL query-string cache (tier-2).
-        // delete_fof_all clears the per-user FoF slot (tier-1) on follow/unfollow,
-        // but execute_query has its own query-string cache that would re-promote stale
-        // data for up to the nGQL TTL (~5 min), silently defeating the invalidation.
-        let output = self.execute_query_uncached(query).await?;
+        // The per-user FoF slot is the only cache: delete_fof_all clears it on
+        // follow/unfollow, so the miss path always asks Nebula afresh.
+        let output = self.execute_query(query).await?;
         let results = parse_nebula_table(&output, 1, 2);
 
         if let Some(ref cache) = self.cache {
@@ -213,7 +211,7 @@ impl<T: GraphTransport> GraphClient<T> {
         let safe_limit = limit.min(follow_suggestions::MAX_RESULTS);
 
         // NEBULA-005: uncached, so the exclusion set reflects the current follow graph.
-        let following_out = self.execute_query_uncached(&nql_read::follows_of(&viewer)).await?;
+        let following_out = self.execute_query(&nql_read::follows_of(&viewer)).await?;
         let already_following: HashSet<String> = follow_suggestions::parse_vid_column(&following_out);
 
         let q_fof = nql_read::suggest_followed_by_follows(&viewer);
@@ -257,7 +255,7 @@ impl<T: GraphTransport> GraphClient<T> {
 
     /// One `(cand, n)` signal table; a failed read is no evidence, not an error.
     async fn signal_rows(&self, q: &Stmt, signal: &'static str) -> Vec<(String, f64)> {
-        match self.execute_query_uncached(q).await {
+        match self.execute_query(q).await {
             Ok(out) => parse_nebula_table(&out, 1, 2),
             Err(e) => {
                 warn!(signal, "follow-suggestion signal read failed: {e}");
@@ -408,7 +406,7 @@ impl<T: GraphTransport> GraphClient<T> {
 
         let query = nql_read::style_preferences(&user);
 
-        let output = self.execute_query_uncached(&query).await?;
+        let output = self.execute_query(&query).await?;
         let pairs = parse_nebula_table(&output, 1, 2);
 
         let result: HashMap<Box<str>, f32> = pairs
@@ -456,7 +454,7 @@ impl<T: GraphTransport> GraphClient<T> {
 
         let query = nql_read::genre_preferences(&user);
 
-        let output = self.execute_query_uncached(&query).await?;
+        let output = self.execute_query(&query).await?;
         let pairs = parse_nebula_table(&output, 1, 2);
 
         let result: HashMap<Box<str>, f32> = pairs
@@ -479,7 +477,7 @@ impl<T: GraphTransport> GraphClient<T> {
     pub async fn get_declared_genre_slugs(&self, user_address: &str) -> Result<Vec<String>> {
         let user = checked_address(user_address, "get_declared_genre_slugs")?;
         let query = nql_read::declared_genre_slugs(&user);
-        let output = self.execute_query_uncached(&query).await?;
+        let output = self.execute_query(&query).await?;
         Ok(parse_nebula_table(&output, 1, 2)
             .into_iter()
             .filter_map(|(vid, _)| vid.strip_prefix("genre:").map(str::to_string))

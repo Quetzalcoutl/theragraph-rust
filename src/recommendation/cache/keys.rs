@@ -36,7 +36,6 @@ pub const GENRE_POOL_TTL: u64 = 300;
 
 // ── Key prefixes for namespace isolation ──────────────────────────────────────
 
-const PREFIX_NEBULA: &str = "rec:nebula:";
 /// NASA-3: bumped to v2 after C3 changed the cached type from NftFeatures (11 fields)
 /// to ScoringFeatures (4 fields).
 /// Bumped again to v3 (session U2026-09-04): wire format changed from JSON to
@@ -120,11 +119,6 @@ impl CacheKey {
     /// Scoped by viewer + creator so each profile page gets its own cache slot.
     pub fn user_suggestions(viewer: &str, creator: &str) -> String {
         format!("rec:suggestions:v2:{}:{}", viewer.to_lowercase(), creator.to_lowercase())
-    }
-
-    /// Key for a cached Nebula NGQL query result (keyed by hash).
-    pub fn nebula(hash: &str) -> String {
-        format!("{}{}", PREFIX_NEBULA, hash)
     }
 
     /// Key for cached NFT feature vectors.
@@ -242,10 +236,8 @@ pub fn genre_feed_type(genre_slugs: &[String]) -> String {
     normalized.sort_unstable();
     normalized.dedup();
 
-    // FNV-1a — same algorithm as `RecCache::hash_query` (cache/ops.rs), kept
-    // as a separate copy since that one is `pub(super)` to the cache module
-    // and this is a pure, no-I/O helper called from `engine` and `api`
-    // without needing a `RecCache` handle.
+    // FNV-1a: a pure, no-I/O helper called from `engine` and `api` without
+    // needing a `RecCache` handle.
     let mut hash: u64 = 0xcbf29ce484222325;
     for slug in &normalized {
         for byte in slug.bytes() {

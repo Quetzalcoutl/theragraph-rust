@@ -1,7 +1,7 @@
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tracing::{debug, error, instrument, warn};
+use tracing::{error, instrument, warn};
 
 // A-01: transport layer extracted to graph_transport.rs.
 // pub use keeps the graph_client:: import path working for all callsites.
@@ -418,52 +418,15 @@ impl<T: GraphTransport> GraphClient<T> {
         ).await
     }
 
-    /// Execute an nGQL query through the read circuit breaker with Redis caching.
+    /// Execute a read nGQL query through the read circuit breaker.
     ///
     /// Circuit breaker: opens after 3 consecutive failures; closes on first success.
-    /// Results cached in Redis when available (cache-aside pattern).
-    /// Use `execute_write` for mutations — they must never be cached.
-    ///
-    /// Cache contract: a cache hit never interacts with the circuit breaker.
-    /// Cache availability is independent of Nebula availability — a Redis hit
-    /// must not probe or close the circuit.
-    #[allow(dead_code)] // used in circuit-breaker tests (#[cfg(test)])
-    #[instrument(skip(self, query), fields(query_len = query.len()))]
+    /// Never reads or writes Redis: the callers that cache a result own their cache
+    /// slot (per user, per bucket) and its invalidation. There used to be a second,
+    /// query-string cache tier here; no production path took it, and it would have
+    /// re-promoted stale results after a per-user invalidation, so it is gone.
+    /// Use `execute_write` for mutations.
     pub async fn execute_query(&self, query: &Stmt) -> Result<String> {
-        // Cache-aside: check Redis before touching the transport or circuit breaker.
-        if let Some(ref cache) = self.cache {
-            if let Some(cached) = cache.get_nebula_query(query).await {
-                debug!("Nebula cache HIT");
-                metrics::counter!("nebula_cache_hits_total").increment(1);
-                return Ok(cached);
-            }
-        }
-
-        let transport = Arc::clone(&self.transport);
-        let query_owned = query.clone();
-        let result = run_circuit_breaker(
-            &self.read_cb,
-            async move { transport.execute(&query_owned).await },
-            "nebula_queries_total",
-            "nebula_query_errors_total",
-        ).await?;
-
-        if let Some(ref cache) = self.cache {
-            cache.set_nebula_query(query, &result).await;
-        }
-
-        Ok(result)
-    }
-
-    /// Execute an nGQL query through the read circuit breaker, bypassing the query-string cache.
-    ///
-    /// Use for traversals called after cache invalidation (e.g. fof_traverse
-    /// after delete_fof_all) — the per-user FoF slot (tier-1) is cleared by
-    /// delete_fof_all, but execute_query's query-string cache (tier-2) would
-    /// re-promote stale results for up to the nGQL TTL (~5 min). Bypassing
-    /// tier-2 ensures a fresh Nebula query fires and the new result overwrites
-    /// the per-user slot correctly.
-    pub(crate) async fn execute_query_uncached(&self, query: &Stmt) -> Result<String> {
         let transport = Arc::clone(&self.transport);
         let query_owned = query.clone();
         run_circuit_breaker(

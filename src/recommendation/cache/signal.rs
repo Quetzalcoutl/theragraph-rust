@@ -1,28 +1,14 @@
-//! Session signal, topic affinity, Nebula query, and board cache operations on `RecCache`.
+//! Session signal, topic affinity, and board cache operations on `RecCache`.
 
 use std::collections::HashMap;
 
 use redis::AsyncCommands;
 use tracing::warn;
 
-use super::keys::{CacheKey, GENRE_PREFS_TTL, NEBULA_QUERY_TTL, SESSION_TTL, STYLE_PREFS_TTL, SessionSignal};
+use super::keys::{CacheKey, GENRE_PREFS_TTL, SESSION_TTL, STYLE_PREFS_TTL, SessionSignal};
 use super::ops::RecCache;
 
 impl RecCache {
-    // ── Nebula query cache ────────────────────────────────────────────────────
-
-    /// Try to get cached Nebula query output.
-    pub async fn get_nebula_query(&self, query: &str) -> Option<String> {
-        let hash = Self::hash_query(query);
-        self.get_raw(&CacheKey::nebula(&hash)).await
-    }
-
-    /// Cache Nebula query output.
-    pub async fn set_nebula_query(&self, query: &str, output: &str) {
-        let hash = Self::hash_query(query);
-        self.set_raw(&CacheKey::nebula(&hash), output, NEBULA_QUERY_TTL).await;
-    }
-
     // ── Session recency signals ───────────────────────────────────────────────
 
     /// Prepend several session signals (oldest first) in ONE round trip: LPUSH of all values + LTRIM + EXPIRE as a
