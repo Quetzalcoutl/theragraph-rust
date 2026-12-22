@@ -378,6 +378,16 @@ pub struct ErrorBody {
     pub retry_after: Option<u64>,
 }
 
+/// What a client is told for a 5xx: one stable line per status, never the
+/// variant's `Display`.
+fn generic_server_message(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::SERVICE_UNAVAILABLE => "Service temporarily unavailable",
+        StatusCode::GATEWAY_TIMEOUT => "The request timed out",
+        _ => "An internal error occurred",
+    }
+}
+
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let status = self.status_code();
@@ -405,9 +415,12 @@ impl IntoResponse for Error {
             }
         }
 
-        // Don't expose internal error details in production
-        let safe_message = if status == StatusCode::INTERNAL_SERVER_ERROR {
-            "An internal error occurred".to_string()
+        // Every 5xx hides internal detail (RPC urls, SQL text, broker names ride in
+        // the `Display` of Blockchain/Kafka/Database/Bundler variants); the client
+        // gets a stable generic message plus the error code. 4xx messages are
+        // written for the caller and stay.
+        let safe_message = if status.is_server_error() {
+            generic_server_message(status).to_string()
         } else {
             message
         };
