@@ -104,9 +104,9 @@ impl RecommendationEngine {
     #[allow(dead_code)]
     pub fn with_weights(pool: PgPool, weights: ScoringWeights) -> Self {
         let auto = (rayon::current_num_threads() * 2).max(4);
-        let scoring_capacity = std::env::var("REC_SCORING_CONCURRENCY")
+        // `Config::from_env` read the same variable at boot and refused a malformed one.
+        let scoring_capacity = crate::config::env_number::<usize>("REC_SCORING_CONCURRENCY", 0)
             .ok()
-            .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
             .unwrap_or(auto);
         Self {

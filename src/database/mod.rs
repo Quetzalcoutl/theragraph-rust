@@ -91,19 +91,16 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<PgPool> {
     connect_options =
         connect_options.log_slow_statements(log::LevelFilter::Warn, Duration::from_secs(1));
 
+    let timeout_ms = config.statement_timeout_ms;
     let pool = PgPoolOptions::new()
         .max_connections(config.max_connections)
         .min_connections(config.min_connections)
         .acquire_timeout(config.connect_timeout)
         .idle_timeout(Some(config.idle_timeout))
         .max_lifetime(Some(config.max_lifetime))
-        .after_connect(|conn, _meta| {
+        .after_connect(move |conn, _meta| {
             Box::pin(async move {
-                let timeout_ms: u32 = std::env::var("DB_STATEMENT_TIMEOUT_MS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(8_000);
-                assert!(timeout_ms <= 3_600_000, "implausible DB_STATEMENT_TIMEOUT_MS: {timeout_ms}");
+                // Read and range-checked once at boot (`config::statement_timeout_ms`), not per connection.
                 // AssertSqlSafe: value is u32 from env, never user-supplied — no injection risk
                 sqlx::query(AssertSqlSafe(format!("SET statement_timeout = {timeout_ms}")))
                     .execute(&mut *conn)

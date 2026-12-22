@@ -90,10 +90,7 @@ async fn main() -> Result<()> {
     // Dedicated small pool for the blockchain indexer so hourly recommendation
     // update bursts (10 concurrent tasks) cannot starve cursor writes.
     // INDEXER_POOL_SIZE defaults to 5 — enough for sequential block batches.
-    let indexer_pool_size = std::env::var("INDEXER_POOL_SIZE")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(5);
+    let indexer_pool_size = config.indexer_pool_size;
     let indexer_db_config = {
         let mut c = config.database.clone();
         c.max_connections = indexer_pool_size;
@@ -135,10 +132,10 @@ async fn main() -> Result<()> {
     // `NEBULA_POOL=false` opts out to the subprocess-per-query transport (local
     // dev only — no Nebula required at startup).
     // Without an explicit opt-out, production always uses the persistent pool.
-    let use_pool = std::env::var("NEBULA_POOL").as_deref() != Ok("false");
+    let use_pool = config.nebula.use_pool;
     let graph_client: Arc<dyn recommendation::graph_client::GraphTraversal> = if use_pool {
         info!("🔗 Nebula pool transport enabled (default; set NEBULA_POOL=false to use subprocess)");
-        match recommendation::graph_client::GraphClient::from_env_pooled().await {
+        match recommendation::graph_client::GraphClient::pooled(config.nebula.clone()).await {
             Ok(gc) => {
                 info!("✅ Nebula connection pool ready");
                 Arc::new(gc.with_cache(rec_cache.clone()).with_dlq_pool(elixir_db.pool().clone()))
@@ -146,14 +143,14 @@ async fn main() -> Result<()> {
             }
             Err(e) => {
                 warn!("⚠️ Nebula pool failed to start ({e}), falling back to subprocess transport");
-                Arc::new(recommendation::graph_client::GraphClient::new()
+                Arc::new(recommendation::graph_client::GraphClient::new(config.nebula.clone())
                     .with_cache(rec_cache.clone()).with_dlq_pool(elixir_db.pool().clone()))
                     as Arc<dyn recommendation::graph_client::GraphTraversal>
             }
         }
     } else {
         warn!("⚠️ NEBULA_POOL=false — using subprocess transport (dev mode, not for production)");
-        Arc::new(recommendation::graph_client::GraphClient::new()
+        Arc::new(recommendation::graph_client::GraphClient::new(config.nebula.clone())
             .with_cache(rec_cache.clone()).with_dlq_pool(elixir_db.pool().clone()))
             as Arc<dyn recommendation::graph_client::GraphTraversal>
     };
@@ -163,7 +160,7 @@ async fn main() -> Result<()> {
     // Mismatched schema → startup fails unless NEBULA_SKIP_VERSION_CHECK=true
     // is set by an operator who explicitly acknowledges the risk.
     if let Err(e) = recommendation::graph_client::check_nebula_schema_version(&graph_client).await {
-        if std::env::var("NEBULA_SKIP_VERSION_CHECK").as_deref() == Ok("true") {
+        if config.nebula.skip_version_check {
             warn!(
                 "⚠️  NEBULA_SKIP_VERSION_CHECK=true — proceeding despite schema mismatch: {}",
                 e
@@ -420,10 +417,7 @@ fn spawn_nebula_reconciler(state: Arc<AppState>) -> tokio::task::JoinHandle<()> 
 /// PURCHASE_SIGNALS_ENABLED=false turns it off.
 fn spawn_purchase_signal_follower(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     let shutdown_rx = state.shutdown.subscribe();
-    let env_u64 = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-    let enabled = std::env::var("PURCHASE_SIGNALS_ENABLED").map(|v| v != "false").unwrap_or(true);
-    let poll_secs = env_u64("PURCHASE_SIGNALS_POLL_SECS", 30).max(1);
-    let backfill_hours = env_u64("PURCHASE_SIGNALS_BACKFILL_HOURS", 48);
+    let theragraph::config::PurchaseSignalsConfig { enabled, poll_secs, backfill_hours } = state.config.purchase_signals.clone();
     tokio::spawn(async move {
         if !enabled {
             info!("purchase-signal follower disabled (PURCHASE_SIGNALS_ENABLED=false)");

@@ -9,6 +9,7 @@ pub use super::graph_transport::{GraphTransport, NebulaConsoleTransport};
 use super::graph_transport::NebulaPoolTransport;
 
 use super::cache::RecCache;
+use crate::config::NebulaConfig;
 use super::follow_suggestions::RankedSuggestion;
 use super::graph_dlq;
 
@@ -222,7 +223,7 @@ pub trait GraphTraversal: Send + Sync {
 
 /// Graph traversal client with per-operation circuit-breakers and Redis cache.
 ///
-/// Generic over `T: GraphTransport` — use `GraphClient::new()` for production
+/// Generic over `T: GraphTransport` — use `GraphClient::pooled(config)` for production
 /// (defaults to `NebulaConsoleTransport`) or `GraphClient::with_transport` in
 /// tests to inject a mock.
 ///
@@ -268,15 +269,10 @@ pub(crate) fn map_reaction_weight(reaction_type: &str) -> f64 {
     }
 }
 
-impl Default for GraphClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl GraphClient<NebulaConsoleTransport> {
-    pub fn new() -> Self {
-        Self::with_transport(NebulaConsoleTransport::from_env())
+    /// A client that spawns `nebula-console` per query (dev; production uses the pool).
+    pub fn new(config: NebulaConfig) -> Self {
+        Self::with_transport(NebulaConsoleTransport::new(config))
     }
 }
 
@@ -284,13 +280,11 @@ impl GraphClient<NebulaConsoleTransport> {
 impl GraphClient<NebulaPoolTransport> {
     /// Build a `GraphClient` backed by a persistent connection pool.
     ///
-    /// Enable with `NEBULA_POOL=true`; falls back to the console transport if
-    /// pool construction fails so the service starts in degraded mode rather
-    /// than refusing to start.
-    ///
-    /// Called by `main.rs` when `NEBULA_POOL=true` is set in the environment.
-    pub async fn from_env_pooled() -> Result<Self> {
-        let transport = NebulaPoolTransport::from_env().await?;
+    /// The default transport (`NebulaConfig::use_pool`); `main.rs` falls back to the
+    /// console transport if pool construction fails so the service starts in degraded
+    /// mode rather than refusing to start.
+    pub async fn pooled(config: NebulaConfig) -> Result<Self> {
+        let transport = NebulaPoolTransport::connect(config).await?;
         Ok(Self::with_transport(transport))
     }
 }

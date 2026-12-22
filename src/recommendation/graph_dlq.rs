@@ -45,10 +45,8 @@ static RATE_WINDOW_COUNT: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(
 /// Override via `NEBULA_DLQ_RATE_LIMIT_PER_MIN` env var (default: 100).
 fn dlq_rate_limit() -> u64 {
     static LIMIT: LazyLock<u64> = LazyLock::new(|| {
-        std::env::var("NEBULA_DLQ_RATE_LIMIT_PER_MIN")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(100)
+        // `Config::from_env` read the same variable at boot and refused a malformed one.
+        crate::config::env_number("NEBULA_DLQ_RATE_LIMIT_PER_MIN", 100u64).unwrap_or(100)
     });
     *LIMIT
 }

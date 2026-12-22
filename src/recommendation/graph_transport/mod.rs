@@ -9,6 +9,7 @@
 
 use anyhow::{Context, Result};
 use super::graph_client::Stmt;
+use crate::config::NebulaConfig;
 use std::process::Stdio;
 use std::sync::LazyLock;
 use std::sync::Arc;
@@ -21,32 +22,6 @@ use tracing::{debug, info, warn};
 // Cap concurrent nebula-console processes — prevents fork storms under load.
 // 8 is conservative for a single-machine PoC deployment.
 pub(super) static NEBULA_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(8));
-
-// ── NebulaConfig ──────────────────────────────────────────────────────────────
-
-/// Connection parameters shared by both Nebula transport implementations.
-///
-/// Single parse point — eliminates the 8 duplicate `std::env::var` reads
-/// that previously appeared in `NebulaConsoleTransport::from_env` and
-/// `NebulaPoolTransport::from_env`.
-#[derive(Clone, Debug)]
-pub(crate) struct NebulaConfig {
-    pub host:     String,
-    pub port:     String,
-    pub user:     String,
-    pub password: String,
-}
-
-impl NebulaConfig {
-    pub fn from_env() -> Self {
-        Self {
-            host:     std::env::var("NEBULA_HOST").unwrap_or_else(|_| "graphd".to_owned()),
-            port:     std::env::var("NEBULA_PORT").unwrap_or_else(|_| "9669".to_owned()),
-            user:     std::env::var("NEBULA_USER").unwrap_or_else(|_| "root".to_owned()),
-            password: std::env::var("NEBULA_PASSWORD").unwrap_or_else(|_| "nebula".to_owned()),
-        }
-    }
-}
 
 // ── GraphTransport trait ──────────────────────────────────────────────────────
 
@@ -76,8 +51,8 @@ pub struct NebulaConsoleTransport {
 }
 
 impl NebulaConsoleTransport {
-    pub fn from_env() -> Self {
-        Self { config: NebulaConfig::from_env() }
+    pub fn new(config: NebulaConfig) -> Self {
+        Self { config }
     }
 }
 
@@ -377,16 +352,17 @@ pub struct NebulaPoolTransport {
 }
 
 impl NebulaPoolTransport {
-    /// Build from environment, pre-warming all pool slots.
+    /// Build from the environment (`NebulaConfig::from_env`), pre-warming all pool slots.
     ///
     /// Gracefully degrades — if a slot fails to connect, a warning is emitted
     /// and the pool starts with fewer sessions (down to 1).
     pub async fn from_env() -> Result<Self> {
-        let config = NebulaConfig::from_env();
-        let pool_size: usize = std::env::var("NEBULA_POOL_SIZE")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(8);
+        Self::connect(NebulaConfig::from_env()?).await
+    }
+
+    /// Open the pool described by `config` (`config.pool_size` sessions).
+    pub async fn connect(config: NebulaConfig) -> Result<Self> {
+        let pool_size = config.pool_size;
 
         let idle      = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(pool_size)));
         let available = Arc::new(Semaphore::new(0));

@@ -1,3 +1,4 @@
+use theragraph::config::NebulaConfig;
 use theragraph::recommendation::graph_client::{GraphClient, Stmt};
 
 #[tokio::test]
@@ -10,7 +11,7 @@ async fn nebula_show_spaces_integration() {
     std::env::set_var("NEBULA_HOST", std::env::var("NEBULA_HOST").unwrap_or("localhost".to_string()));
     std::env::set_var("NEBULA_PORT", std::env::var("NEBULA_PORT").unwrap_or("9669".to_string()));
 
-    let client = GraphClient::new();
+    let client = GraphClient::new(NebulaConfig::from_env().expect("Nebula settings"));
 
     // Retry for a short window to wait for Nebula to be ready
     let mut ok = false;

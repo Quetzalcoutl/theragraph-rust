@@ -16,6 +16,7 @@
             idle_timeout: Duration::from_secs(60),
             max_lifetime: Duration::from_secs(300),
             statement_cache_size: 10,
+            statement_timeout_ms: 8_000,
         };
 
         let db = Database::new(&config).await.unwrap();

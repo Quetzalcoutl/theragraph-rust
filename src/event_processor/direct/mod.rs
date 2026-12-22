@@ -50,14 +50,9 @@ impl DirectHandlers {
         cache: Option<RecCache>,
         graph_client: Arc<dyn GraphTraversal>,
     ) -> Self {
-        let elixir_notify_url: Option<Arc<str>> = std::env::var("ELIXIR_NOTIFY_URL").ok()
-            .or_else(|| {
-                // Derive from ELIXIR_API_URL if present: http://host:4000 → http://host:4000/internal/notify
-                std::env::var("ELIXIR_API_URL").ok()
-                    .map(|base| format!("{}/internal/notify", base.trim_end_matches('/')))
-            })
-            .map(Arc::from);
-        let elixir_api_key: Arc<str> = std::env::var("INTERNAL_API_KEY").unwrap_or_default().into();
+        let notify = crate::config::ElixirNotifyConfig::from_env();
+        let elixir_notify_url: Option<Arc<str>> = notify.notify_url.map(Arc::from);
+        let elixir_api_key: Arc<str> = notify.api_key.into();
         let gc = GraphClient::from_dyn_traversal(graph_client);
         Self {
             pool,

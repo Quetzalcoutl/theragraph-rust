@@ -27,7 +27,7 @@ const MAX_REC_DIRTY_DEBOUNCE_SECS: i64 = 3600;
 /// The configured debounce, read once. `0` means "delete on every event", the pre-debounce behaviour.
 pub fn rec_dirty_debounce_secs() -> i64 {
     static DEBOUNCE: OnceLock<i64> = OnceLock::new();
-    *DEBOUNCE.get_or_init(|| parse_debounce(std::env::var("REC_DIRTY_DEBOUNCE_SECS").ok().as_deref()))
+    *DEBOUNCE.get_or_init(|| parse_debounce(crate::config::env_text("REC_DIRTY_DEBOUNCE_SECS").as_deref()))
 }
 
 /// Pure parse of the setting: a missing or unreadable value is the default; the range is 0..=3600.

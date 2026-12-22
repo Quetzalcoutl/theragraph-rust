@@ -81,3 +81,104 @@ use super::*;
         let val = get_env_or("__THERAGRAPH_TEST_ABSENT_VAR2__", "");
         assert_eq!(val, "");
     }
+
+
+    // --- the one flag parser: each rule keeps the truthiness its flags always had ---
+
+    /// (spelling, OnUnlessFalse, OffUnlessTrue, TrueOrFalse{default:true}) for every spelling worth pinning.
+    /// The surprising rows are the point: nothing here was widened when the parsers were unified.
+    #[test]
+    fn flag_spellings_per_rule() {
+        let table: &[(Option<&str>, bool, bool, bool)] = &[
+            //  raw          on-unless-false  off-unless-true  true-or-false(default on)
+            (None,           true,            false,           true),
+            (Some(""),       true,            false,           true),
+            (Some("true"),   true,            true,            true),
+            (Some("false"),  false,           false,           false),
+            (Some("True"),   true,            false,           true),
+            (Some("TRUE"),   true,            false,           true),
+            (Some("False"),  true,            false,           true),   // OnUnlessFalse: still ON
+            (Some("FALSE"),  true,            false,           true),
+            (Some("0"),      true,            false,           true),   // "0" does not turn anything off or on
+            (Some("1"),      true,            false,           true),
+            (Some("off"),    true,            false,           true),
+            (Some("yes"),    true,            false,           true),
+            (Some(" false"), true,            false,           true),   // no trimming
+        ];
+        for (raw, on_unless_false, off_unless_true, true_or_false) in table {
+            assert_eq!(parse_flag(Flag::OnUnlessFalse, *raw), *on_unless_false, "OnUnlessFalse {raw:?}");
+            assert_eq!(parse_flag(Flag::OffUnlessTrue, *raw), *off_unless_true, "OffUnlessTrue {raw:?}");
+            assert_eq!(parse_flag(Flag::TrueOrFalse { default: true }, *raw), *true_or_false, "TrueOrFalse {raw:?}");
+        }
+        // TrueOrFalse falls back to the flag's own default.
+        assert!(!parse_flag(Flag::TrueOrFalse { default: false }, Some("nonsense")));
+        assert!(!parse_flag(Flag::TrueOrFalse { default: false }, None));
+        assert!(parse_flag(Flag::TrueOrFalse { default: false }, Some("true")));
+    }
+
+    // --- the one number parser ---
+
+    #[test]
+    fn number_unset_or_empty_is_the_default() {
+        assert_eq!(parse_number("K", None, 7u32).unwrap(), 7);
+        assert_eq!(parse_number("K", Some(""), 7u32).unwrap(), 7);
+        assert_eq!(parse_number("K", Some("12"), 7u32).unwrap(), 12);
+        assert_eq!(parse_number("K", Some("0.25"), 0.1f32).unwrap(), 0.25);
+    }
+
+    #[test]
+    fn a_malformed_number_names_the_variable_and_never_the_value() {
+        for bad in ["abc", "12 ", " 12", "-1", "1_000", "99999999999999999999", "p4ssw0rd-ish"] {
+            let err = parse_number::<u32>("DB_MAX_CONNECTIONS", Some(bad), 15).unwrap_err();
+            let shown = err.to_string();
+            assert!(shown.contains("DB_MAX_CONNECTIONS"), "{shown}");
+            assert!(!shown.contains(bad.trim()) || bad.trim().is_empty(), "the value leaked into: {shown}");
+            assert!(matches!(err, Error::InvalidConfig { key: "DB_MAX_CONNECTIONS", .. }));
+        }
+    }
+
+    // --- Nebula settings: defaults, switches, secrets ---
+
+    fn nebula(vars: &[(&str, &str)]) -> Result<NebulaConfig> {
+        let map: std::collections::HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        NebulaConfig::from_lookup(&|k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn nebula_defaults_are_the_dev_stack_and_say_so() {
+        let c = nebula(&[]).unwrap();
+        assert_eq!((c.host.as_str(), c.port.as_str(), c.user.as_str(), c.password.as_str()), ("graphd", "9669", "root", "nebula"));
+        assert_eq!((c.pool_size, c.use_pool, c.skip_version_check, c.dlq_rate_limit_per_min), (8, true, false, 100));
+        assert!(c.uses_default_credentials());
+        assert!(!nebula(&[("NEBULA_PASSWORD", "x")]).unwrap().uses_default_credentials());
+    }
+
+    #[test]
+    fn nebula_switches_keep_their_rules() {
+        assert!(!nebula(&[("NEBULA_POOL", "false")]).unwrap().use_pool);
+        assert!(nebula(&[("NEBULA_POOL", "False")]).unwrap().use_pool, "OnUnlessFalse: only exactly false turns the pool off");
+        assert!(nebula(&[("NEBULA_SKIP_VERSION_CHECK", "true")]).unwrap().skip_version_check);
+        assert!(!nebula(&[("NEBULA_SKIP_VERSION_CHECK", "1")]).unwrap().skip_version_check, "OffUnlessTrue: only exactly true skips the check");
+    }
+
+    #[test]
+    fn a_typo_in_a_nebula_number_refuses_to_boot() {
+        let err = nebula(&[("NEBULA_POOL_SIZE", "eight")]).unwrap_err().to_string();
+        assert!(err.contains("NEBULA_POOL_SIZE") && !err.contains("eight"), "{err}");
+        assert_eq!(nebula(&[("NEBULA_POOL_SIZE", "")]).unwrap().pool_size, 8);
+        assert!(nebula(&[("NEBULA_DLQ_RATE_LIMIT_PER_MIN", "many")]).is_err());
+    }
+
+    #[test]
+    fn the_nebula_password_never_reaches_debug_output() {
+        let c = nebula(&[("NEBULA_PASSWORD", "hunter2-secret")]).unwrap();
+        assert!(!format!("{c:?}").contains("hunter2-secret"));
+    }
+
+    #[test]
+    fn get_env_parsed_names_the_variable_not_the_value() {
+        std::env::set_var("__THERAGRAPH_TEST_PARSED_VAR__", "not-a-number-xyz");
+        let err = get_env_parsed::<u64>("__THERAGRAPH_TEST_PARSED_VAR__").unwrap_err().to_string();
+        std::env::remove_var("__THERAGRAPH_TEST_PARSED_VAR__");
+        assert!(!err.contains("not-a-number-xyz"), "{err}");
+    }
