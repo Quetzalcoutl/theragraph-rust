@@ -312,6 +312,80 @@ fn parse_nebula_table_handles_null_scores() {
     assert_eq!(results.len(), 3, "all three rows should be parsed");
 }
 
+// ── cache_aside / prefixed preference reads (no Redis: the no-cache and failure paths) ──────────────────
+
+mod cache_aside {
+    use super::*;
+    use super::super::test_support::CannedTransport;
+
+    #[tokio::test]
+    async fn without_a_cache_it_fetches_and_returns_the_fetched_value() {
+        let gc = GraphClient::with_transport(CapturingTransport::new());
+        let fetched = std::sync::atomic::AtomicU32::new(0);
+        let got = gc
+            .cache_aside(
+                async |_cache| -> Option<u32> { panic!("no cache is configured: nothing to read") },
+                |hit| hit,
+                async || {
+                    fetched.fetch_add(1, Ordering::Relaxed);
+                    Ok(7u32)
+                },
+                async |_cache, _value| panic!("no cache is configured: nothing to write"),
+            )
+            .await
+            .unwrap();
+        assert_eq!((got, fetched.load(Ordering::Relaxed)), (7, 1));
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_is_returned_as_it_is() {
+        let gc = GraphClient::with_transport(CapturingTransport::new());
+        let err = gc
+            .cache_aside(
+                async |_cache| -> Option<u32> { None },
+                |hit| hit,
+                async || -> Result<u32> { anyhow::bail!("nebula is down") },
+                async |_cache, _value| {},
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "nebula is down");
+    }
+
+    const TABLE: &str = "\
++----------------+------+\n\
+| vid            | conf |\n\
++----------------+------+\n\
+| \"style:late-night\" | 0.9  |\n\
+| \"style:calm\"       | 0.4  |\n\
+| \"genre:house\"      | 0.7  |\n\
++----------------+------+\n\
+";
+
+    /// The style and the genre read share one parse: only the rows with their own prefix survive, prefix stripped.
+    #[tokio::test]
+    async fn style_and_genre_reads_keep_only_their_own_prefix() {
+        let (t, _log) = CannedTransport::new(TABLE);
+        let gc = GraphClient::with_transport(t);
+        let style = gc.get_style_preferences(ADDR_A).await.unwrap();
+        let mut tags: Vec<&str> = style.keys().map(|k| k.as_ref()).collect();
+        tags.sort_unstable();
+        assert_eq!(tags, ["calm", "late-night"]);
+        assert_eq!(style["late-night"], 0.9);
+        let genre = gc.get_genre_preferences(ADDR_A).await.unwrap();
+        assert_eq!(genre.keys().map(|k| k.as_ref()).collect::<Vec<&str>>(), ["house"]);
+        assert_eq!(genre["house"], 0.7);
+    }
+
+    #[tokio::test]
+    async fn a_bad_address_is_refused_before_anything_is_read() {
+        let gc = GraphClient::with_transport(CapturingTransport::new());
+        assert!(gc.get_style_preferences("nope").await.is_err());
+        assert!(gc.get_genre_preferences("nope").await.is_err());
+        assert!(gc.transport.queries.lock().unwrap().is_empty());
+    }
+}
+
 // ── Declared favourite genres: read only "declared", replace on write ───────
 
 mod declared_genres {

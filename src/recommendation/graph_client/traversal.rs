@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use tracing::{debug, error, warn};
 
 use super::{nql_read, GraphClient, GraphTransport, FofBucket, Stmt};
+use crate::recommendation::cache::RecCache;
 use crate::recommendation::follow_suggestions::{self, rank_suggestions, RankedSuggestion, SuggestionSignals};
 use crate::recommendation::graph_transport::parse_nebula_table;
 use crate::recommendation::schema_consts::{
@@ -93,8 +94,33 @@ fn checked_address(raw: &str, fn_name: &str) -> anyhow::Result<ValidAddr> {
 impl<T: GraphTransport> GraphClient<T> {
     // ── FoF traversal helpers ─────────────────────────────────────────────────
 
-    /// Common 5-step scaffold shared by the three FoF methods:
-    /// (1) cache read, (2) execute_query, (3) parse, (4) cache write, (5) return.
+    /// Cache-aside, the one shape every cached traversal read has: ask the cache; a hit is
+    /// returned as it is (`from_cache` turns what the cache holds into the return type) and
+    /// never touches Nebula or the read circuit breaker; a miss runs `fetch`, and a successful
+    /// result is written back with `write`. No cache configured, a cache miss and a cache that
+    /// cannot decode its entry (it answers `None`) all fall through to `fetch`; a failed
+    /// `fetch` is returned as it is and nothing is written.
+    pub(super) async fn cache_aside<C, R>(
+        &self,
+        read: impl AsyncFnOnce(&RecCache) -> Option<C>,
+        from_cache: impl FnOnce(C) -> R,
+        fetch: impl AsyncFnOnce() -> Result<R>,
+        write: impl AsyncFnOnce(&RecCache, &R),
+    ) -> Result<R> {
+        if let Some(ref cache) = self.cache {
+            if let Some(hit) = read(cache).await {
+                return Ok(from_cache(hit));
+            }
+        }
+        let result = fetch().await?;
+        if let Some(ref cache) = self.cache {
+            write(cache, &result).await;
+        }
+        Ok(result)
+    }
+
+    /// Scaffold shared by the three FoF methods: cache-aside over the per-user bucket slot,
+    /// the nGQL query as the miss path, `parse_nebula_table` as the parse.
     ///
     /// Each public method validates and normalises `user_address`, builds its
     /// specific nGQL query, then delegates here.
@@ -104,27 +130,25 @@ impl<T: GraphTransport> GraphClient<T> {
         query: &Stmt,
         bucket: FofBucket,
     ) -> Result<Vec<(String, f64)>> {
-        if let Some(ref cache) = self.cache {
-            if let Some(results) = cache.get_fof_recs(bucket, user_address).await {
+        self.cache_aside(
+            async |cache| cache.get_fof_recs(bucket, user_address).await,
+            |results| {
                 debug!("FoF cache HIT for {}", user_address);
                 metrics::counter!("nebula_fof_cache_hits_total").increment(1);
                 // Upcast f32→f64: Redis stores f32 (half the JSON bytes); public API
                 // returns f64 for the updater pre-warm path. Engine reads f32 directly
                 // via cache.get_fof_recs() and never calls fof_traverse.
-                return Ok(results.into_vec().into_iter().map(|(k, v)| (k.into(), v as f64)).collect());
-            }
-        }
-
-        // The per-user FoF slot is the only cache: delete_fof_all clears it on
-        // follow/unfollow, so the miss path always asks Nebula afresh.
-        let output = self.execute_query(query).await?;
-        let results = parse_nebula_table(&output, 1, 2);
-
-        if let Some(ref cache) = self.cache {
-            cache.set_fof_recs(bucket, user_address, &results).await;
-        }
-
-        Ok(results)
+                results.into_vec().into_iter().map(|(k, v)| (k.into(), v as f64)).collect()
+            },
+            async || {
+                // The per-user FoF slot is the only cache: delete_fof_all clears it on
+                // follow/unfollow, so the miss path always asks Nebula afresh.
+                let output = self.execute_query(query).await?;
+                Ok(parse_nebula_table(&output, 1, 2))
+            },
+            async |cache, results| cache.set_fof_recs(bucket, user_address, results).await,
+        )
+        .await
     }
 
     /// ByteGraph FoF traversal — friends-of-friends who liked the same content.
@@ -397,30 +421,23 @@ impl<T: GraphTransport> GraphClient<T> {
     pub async fn get_style_preferences(&self, user_address: &str) -> Result<HashMap<Box<str>, f32>> {
         let user = checked_address(user_address, "get_style_preferences")?;
         let user_address = user.as_str();
+        self.cache_aside(
+            async |cache| cache.get_style_preferences(user_address).await,
+            |cached| cached,
+            async || self.prefixed_preferences(&nql_read::style_preferences(&user), "style:").await,
+            async |cache, prefs| cache.set_style_preferences(user_address, prefs).await,
+        )
+        .await
+    }
 
-        if let Some(ref cache) = self.cache {
-            if let Some(cached) = cache.get_style_preferences(user_address).await {
-                return Ok(cached);
-            }
-        }
-
-        let query = nql_read::style_preferences(&user);
-
-        let output = self.execute_query(&query).await?;
-        let pairs = parse_nebula_table(&output, 1, 2);
-
-        let result: HashMap<Box<str>, f32> = pairs
+    /// The rows of a preference read (`vid`, `confidence`), the `prefix` of each VID stripped
+    /// (rows without it are dropped), as tag → confidence.
+    async fn prefixed_preferences(&self, query: &Stmt, prefix: &str) -> Result<HashMap<Box<str>, f32>> {
+        let output = self.execute_query(query).await?;
+        Ok(parse_nebula_table(&output, 1, 2)
             .into_iter()
-            .filter_map(|(vid, conf)| {
-                vid.strip_prefix("style:").map(|tag| (Box::<str>::from(tag), conf as f32))
-            })
-            .collect();
-
-        if let Some(ref cache) = self.cache {
-            cache.set_style_preferences(user_address, &result).await;
-        }
-
-        Ok(result)
+            .filter_map(|(vid, conf)| vid.strip_prefix(prefix).map(|tag| (Box::<str>::from(tag), conf as f32)))
+            .collect())
     }
 
     /// Read `genre_preference` edges — a user's declared favorite genres,
@@ -445,30 +462,13 @@ impl<T: GraphTransport> GraphClient<T> {
     pub async fn get_genre_preferences(&self, user_address: &str) -> Result<HashMap<Box<str>, f32>> {
         let user = checked_address(user_address, "get_genre_preferences")?;
         let user_address = user.as_str();
-
-        if let Some(ref cache) = self.cache {
-            if let Some(cached) = cache.get_genre_preferences(user_address).await {
-                return Ok(cached);
-            }
-        }
-
-        let query = nql_read::genre_preferences(&user);
-
-        let output = self.execute_query(&query).await?;
-        let pairs = parse_nebula_table(&output, 1, 2);
-
-        let result: HashMap<Box<str>, f32> = pairs
-            .into_iter()
-            .filter_map(|(vid, conf)| {
-                vid.strip_prefix("genre:").map(|slug| (Box::<str>::from(slug), conf as f32))
-            })
-            .collect();
-
-        if let Some(ref cache) = self.cache {
-            cache.set_genre_preferences(user_address, &result).await;
-        }
-
-        Ok(result)
+        self.cache_aside(
+            async |cache| cache.get_genre_preferences(user_address).await,
+            |cached| cached,
+            async || self.prefixed_preferences(&nql_read::genre_preferences(&user), "genre:").await,
+            async |cache, prefs| cache.set_genre_preferences(user_address, prefs).await,
+        )
+        .await
     }
 
     /// The genre slugs this user DECLARED (edges with `source == "declared"`), strongest first.
