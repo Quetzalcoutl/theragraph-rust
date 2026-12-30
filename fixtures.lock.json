@@ -9,7 +9,7 @@
     {
       "owner": "therawallet/chains/11155111.json",
       "path": "manifest/11155111.json",
-      "sha256": "3bb5427cd69bb435dc2a3be6fe488d7661cadcb17a23ba210ed89f5168a1ae9d"
+      "sha256": "ae923a6b971ddca7cb06eed49beee05961042799b43ebe4c4b9afc4bae073936"
     },
     {
       "owner": "theragraph/theragraph-indexer/priv/seed_markers.json",
@@ -25,6 +25,11 @@
       "owner": "therawallet/protocol/token-id-vectors-v1.json",
       "path": "tests/fixtures/token-id-vectors-v1.json",
       "sha256": "2a17bc33464d49297e630a12bc5e8aabb35b604eb6a9e2197c95c43f2af9f8e1"
+    },
+    {
+      "owner": "theragraph/theragraph-indexer/test/support/fixtures/topic-affinity-v1.json",
+      "path": "tests/fixtures/topic-affinity-v1.json",
+      "sha256": "02fe0a37ae74f37de868fbd32323342a8df6c1e8bed3f9c71659ce7aa0700b5e"
     }
   ],
   "owns": [
