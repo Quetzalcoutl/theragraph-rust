@@ -131,7 +131,7 @@ pub async fn update_all_recommendations(
             // get_recommendations/get_enhanced_feed can read them during scoring.
             let (rec_result, follow_result, enhanced_result, genre_result, fof_recs, view_fof_recs, comment_fof_recs, purchase_fof_recs, share_fof_recs, bookmark_fof_recs, vid_fof_recs, style_prefs) = tokio::join!(
                 engine.get_recommendations_coalesced(&user_address, 50, None, true, &[]),
-                engine.get_following_feed(&user_address, 50, 0),
+                engine.get_following_feed(&user_address, 50, 0, None),
                 engine.warmup_enhanced_feed(&user_address),
                 engine.warmup_genre_feed(&user_address),
                 // GraphTraversal impls are infallible (errors swallowed + logged inside).

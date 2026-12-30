@@ -14,6 +14,9 @@ pub enum ContentType {
 }
 
 impl ContentType {
+    /// Every content type, in the order cache slots list them.
+    pub const ALL: [ContentType; 4] = [Self::Snap, Self::Art, Self::Music, Self::Vid];
+
     /// Parse a `contract_type` string (case-insensitive).
     ///
     /// Fast path: byte-match for lowercase (the invariant at runtime — all

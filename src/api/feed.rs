@@ -55,6 +55,11 @@ pub(super) async fn get_following_feed(
 ) -> Result<Json<FeedResponse>, ApiError> {
     tracing::Span::current().record("request_id", req_id.0.as_str());
     let user_address = parse_address(&user_address)?;
+    if let Some(ref ct) = query.contract_type {
+        if ContentType::from_str(ct).is_none() {
+            return Err(StatusCode::BAD_REQUEST.into());
+        }
+    }
     let (limit, _offset) = clamp_query(query.limit, query.offset);
     // M3: fallback chain — following → trending. A DB hiccup never returns 500.
     let items = feed_with_fallback(

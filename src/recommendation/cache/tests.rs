@@ -757,15 +757,10 @@ use super::*;
     /// `FofBucket::prefix()`, this test fails: update the Elixir list and its pinned test (cache_key_test.exs) with it.
     #[test]
     fn keys_elixir_clears_on_follow_are_pinned() {
-        use crate::recommendation::schema_consts::{
-            FEED_TYPE_ENHANCED, FEED_TYPE_FOLLOWING, FEED_TYPE_PERSONALIZED, FEED_TYPE_TRENDING,
-        };
         let a = "0xABC";
         let mut keys: Vec<String> = FofBucket::all().iter().map(|b| CacheKey::fof_bucket(*b, a)).collect();
         keys.push(CacheKey::following(a));
-        for feed_type in [FEED_TYPE_PERSONALIZED, FEED_TYPE_ENHANCED, FEED_TYPE_TRENDING, FEED_TYPE_FOLLOWING] {
-            keys.push(CacheKey::recs(a, feed_type));
-        }
+        keys.extend(CacheKey::all_recs(a));
         assert_eq!(
             keys,
             vec![
@@ -778,9 +773,25 @@ use super::*;
                 "rec:fof_vid:v2:0xabc",
                 "rec:following:v2:0xabc",
                 "rec:results:v2:0xabc:personalized",
+                "rec:results:v2:0xabc:personalized:snap",
+                "rec:results:v2:0xabc:personalized:art",
+                "rec:results:v2:0xabc:personalized:music",
+                "rec:results:v2:0xabc:personalized:vid",
                 "rec:results:v2:0xabc:enhanced",
+                "rec:results:v2:0xabc:enhanced:snap",
+                "rec:results:v2:0xabc:enhanced:art",
+                "rec:results:v2:0xabc:enhanced:music",
+                "rec:results:v2:0xabc:enhanced:vid",
                 "rec:results:v2:0xabc:trending",
+                "rec:results:v2:0xabc:trending:snap",
+                "rec:results:v2:0xabc:trending:art",
+                "rec:results:v2:0xabc:trending:music",
+                "rec:results:v2:0xabc:trending:vid",
                 "rec:results:v2:0xabc:following",
+                "rec:results:v2:0xabc:following:snap",
+                "rec:results:v2:0xabc:following:art",
+                "rec:results:v2:0xabc:following:music",
+                "rec:results:v2:0xabc:following:vid",
             ]
         );
     }

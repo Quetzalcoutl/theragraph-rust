@@ -615,13 +615,13 @@ mod token_id_live {
         expected.sort();
         assert_eq!(ids, expected);
 
-        let affinity = list_affinity_candidates(&pool, &["abstract".to_string()], &[], 50)
+        let affinity = list_affinity_candidates(&pool, &["abstract".to_string()], &[], None, 50)
             .await
             .expect("list_affinity_candidates");
         assert_eq!(affinity.len(), 3, "the draft has no nft_features row");
         assert!(affinity.iter().all(|c| c.token_id.is_some()));
 
-        let by_creator = get_nfts_from_creators(&pool, &["0xcreator".to_string()], 50, 0)
+        let by_creator = get_nfts_from_creators(&pool, &["0xcreator".to_string()], None, 50, 0)
             .await
             .expect("get_nfts_from_creators");
         assert_eq!(by_creator.len(), 4);

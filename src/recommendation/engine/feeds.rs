@@ -23,17 +23,18 @@ use anyhow::Result;
 use futures::future::BoxFuture;
 use tracing::{debug, instrument, warn};
 
-use crate::recommendation::cache::{genre_feed_type, RecCache as _RecCache};
+use crate::recommendation::cache::RecCache as _RecCache;
 use crate::recommendation::candidate_repository as repo;
 use crate::recommendation::candidate_repository::CandidateNft;
 use crate::recommendation::features::NftFeatures;
 use crate::recommendation::preferences::UserPreferences;
-use crate::recommendation::schema_consts::{FEED_TYPE_ENHANCED, FEED_TYPE_PERSONALIZED};
+use crate::recommendation::types::ContentType;
 use crate::recommendation::scoring::{
     apply_diversity_shuffle_static, FollowingScoring, RecommendationReason, ScoredNft,
 };
 
 use super::boost::{apply_cache_boosts, filter_not_interested, try_get_cached_free, write_to_caches_free};
+use super::request::{parse_content_type, FeedRequest};
 use super::RecommendationEngine;
 
 /// GENRE-02 follow-up: PG-durable TTL for an on-demand genre-filtered
@@ -53,6 +54,9 @@ const GENRE_ONDEMAND_TTL_MINS: i64 = 12;
 /// the full hourly update interval — a live request within that window hits
 /// the pre-warmed entry instead of scoring live.
 const GENRE_PREWARM_TTL_MINS: i64 = 70;
+
+/// A content type's affinity starts here; above it the person has leaned to that type.
+const NEUTRAL_AFFINITY: f32 = 0.5;
 
 impl RecommendationEngine {
     /// Get personalized enhanced feed for a user.
@@ -80,10 +84,10 @@ impl RecommendationEngine {
 
         // Andrew Gallant: Fetch more candidates for better diversity filtering
         let fetch_multiplier = if limit < 20 { 5 } else { 3 };
+        let request = FeedRequest::enhanced(contract_type_filter)?;
         let candidates = self
-            .get_candidates(contract_type_filter, limit * fetch_multiplier, offset)
+            .candidate_pool(&request, &prefs, limit * fetch_multiplier, offset)
             .await?;
-        let candidates = self.union_affinity_candidates(candidates, &prefs).await;
 
         let not_interested_ids = self
             .get_not_interested_nft_ids(user_address, &candidates)
@@ -145,11 +149,13 @@ impl RecommendationEngine {
         genre_slugs: &[String],
     ) -> Result<Vec<ScoredNft>> {
         let genre_filtered = !genre_slugs.is_empty();
+        let request = FeedRequest::personalized(contract_type_filter, genre_slugs)?;
+        let slot = request.slot();
 
         // Redis → PostgreSQL cache check — skipped entirely for genre-filtered
         // requests, see the doc comment above.
         if !genre_filtered {
-            if let Some(cached) = self.try_get_cached(user_address, FEED_TYPE_PERSONALIZED).await? {
+            if let Some(cached) = self.try_get_cached(user_address, &slot).await? {
                 if cached.len() >= limit {
                     return Ok(cached.into_iter().take(limit).collect());
                 }
@@ -163,53 +169,7 @@ impl RecommendationEngine {
         )
         .await?;
 
-        let candidates = self
-            .get_candidates(contract_type_filter, limit * 4, 0)
-            .await?;
-        let candidates = self.union_affinity_candidates(candidates, &prefs).await;
-
-        // GENRE-02: pull in candidates matching the requested genre_slugs from
-        // outside the 30-day recency window too — not just re-rank whatever
-        // happens to already be in the recency-windowed pool. Reuses the same
-        // `nft_features.tags && $1` Postgres array-overlap query
-        // `union_affinity_candidates` above uses for persisted tag/creator
-        // affinity, rather than a parallel genre-specific query.
-        //
-        // GENRE-03: unlike `union_affinity_candidates`'s call (keyed by this
-        // user's own top_tags/top_creators — genuinely per-user), this call
-        // passes only `genre_slugs` with an empty creator list — a pure
-        // function of the slug set alone, no per-user state. Every user
-        // sharing a genre combination would otherwise re-run a byte-identical
-        // Postgres query for it, so this goes through the shared (non-user-
-        // keyed) genre-pool cache instead of `get_affinity_candidates`
-        // directly — see `candidate_repository::list_genre_candidates_cached`.
-        let candidates = if genre_filtered {
-            let genre_hash = genre_feed_type(genre_slugs);
-            let needed = candidates.len().max(20);
-            let genre_affinity = match repo::list_genre_candidates_cached(
-                self.store.pool(),
-                self.store.cache_ref(),
-                &genre_hash,
-                genre_slugs,
-                needed,
-            )
-            .await
-            {
-                Ok(nfts) => repo::load_features(self.store.pool(), self.store.cache_ref(), nfts)
-                    .await
-                    .unwrap_or_else(|e| {
-                        warn!("load_features(genre pool) failed — continuing without genre-driven pull: {e}");
-                        Vec::new()
-                    }),
-                Err(e) => {
-                    warn!("list_genre_candidates_cached failed — continuing without genre-driven pull: {e}");
-                    Vec::new()
-                }
-            };
-            merge_candidates_dedup(candidates, genre_affinity)
-        } else {
-            candidates
-        };
+        let candidates = self.candidate_pool(&request, &prefs, limit * 4, 0).await?;
 
         // Bulk-load seen NFT IDs to avoid N+1 per-candidate queries.
         let seen_nft_ids: HashSet<Box<str>> = if exclude_seen {
@@ -273,7 +233,7 @@ impl RecommendationEngine {
         // Write through to Redis (fast) + PostgreSQL (durable) — skipped for
         // genre-filtered requests, see the doc comment on this method.
         if !genre_filtered {
-            self.write_to_caches(user_address, FEED_TYPE_PERSONALIZED, &result, 10)
+            self.write_to_caches(user_address, &slot, &result, 10)
                 .await;
         }
 
@@ -349,6 +309,50 @@ impl RecommendationEngine {
         Ok(result)
     }
 
+    /// What a request ranks: recent work, plus older work the viewer's taste reaches, plus (when genres were asked
+    /// for) that genre's work. Every source is held to the request's content type.
+    async fn candidate_pool(
+        &self,
+        request: &FeedRequest<'_>,
+        prefs: &UserPreferences,
+        window: usize,
+        offset: usize,
+    ) -> Result<Vec<(CandidateNft, Option<NftFeatures>)>> {
+        let recent = self.get_candidates(request.contract_type(), window, offset).await?;
+        let candidates = self.union_affinity_candidates(recent, prefs, request.contract_type()).await;
+        if request.genres.is_empty() {
+            return Ok(candidates);
+        }
+
+        // GENRE-02: pull in candidates matching the requested genres from outside the 30-day recency window too — not
+        // just re-rank whatever is already recent. GENRE-03: this is a pure function of the slugs and the content type,
+        // so it goes through the shared (not user-keyed) genre pool cache.
+        let needed = candidates.len().max(20);
+        let pool_key = request.slot();
+        let genre_work = match repo::list_genre_candidates_cached(
+            self.store.pool(),
+            self.store.cache_ref(),
+            &pool_key,
+            request.genres,
+            request.contract_type(),
+            needed,
+        )
+        .await
+        {
+            Ok(nfts) => repo::load_features(self.store.pool(), self.store.cache_ref(), nfts)
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("load_features(genre pool) failed — continuing without genre-driven pull: {e}");
+                    Vec::new()
+                }),
+            Err(e) => {
+                warn!("list_genre_candidates_cached failed — continuing without genre-driven pull: {e}");
+                Vec::new()
+            }
+        };
+        Ok(merge_candidates_dedup(candidates, genre_work))
+    }
+
     /// Union `get_affinity_candidates` into a recency-based candidate list,
     /// deduped by NFT id.
     ///
@@ -362,6 +366,7 @@ impl RecommendationEngine {
         &self,
         candidates: Vec<(CandidateNft, Option<NftFeatures>)>,
         prefs: &UserPreferences,
+        contract_type: Option<&str>,
     ) -> Vec<(CandidateNft, Option<NftFeatures>)> {
         let top_tags = prefs.top_tags(10);
         let top_creators = prefs.top_creators(5);
@@ -370,7 +375,7 @@ impl RecommendationEngine {
         }
 
         let affinity = self
-            .get_affinity_candidates(&top_tags, &top_creators, candidates.len().max(20))
+            .get_affinity_candidates(&top_tags, &top_creators, contract_type, candidates.len().max(20))
             .await
             .unwrap_or_else(|e| {
                 warn!("get_affinity_candidates failed — continuing with recency-only pool: {e}");
@@ -389,7 +394,9 @@ impl RecommendationEngine {
         user_address: &str,
         limit: usize,
         offset: usize,
+        contract_type_filter: Option<&str>,
     ) -> Result<Vec<ScoredNft>> {
+        let content_type = parse_content_type(contract_type_filter)?;
         // Get list of addresses this user follows (Redis → DB fallback).
         let following = if let Some(cache) = self.store.cache_ref() {
             if let Some(cached) = cache.get_following(user_address).await {
@@ -409,7 +416,7 @@ impl RecommendationEngine {
 
         // Get NFTs from followed creators and batch-load features in one pass.
         let nfts = self
-            .get_nfts_from_creators(&following, limit, offset)
+            .get_nfts_from_creators(&following, content_type.map(|ct| ct.as_str()), limit, offset)
             .await?;
         let candidates =
             repo::load_features(self.store.pool(), self.store.cache_ref(), nfts).await?;
@@ -520,17 +527,11 @@ impl RecommendationEngine {
     /// guard) — covers BOTH the unfiltered feed and, as of GENRE-02
     /// follow-up, genre-filtered requests.
     ///
-    /// Unfiltered (`genre_slugs` empty): cache key is `user_address` alone,
-    /// `FEED_TYPE_PERSONALIZED`, no explicit TTL here — `get_recommendations`
-    /// writes through internally for this path (unchanged behavior).
-    ///
-    /// Genre-filtered (`genre_slugs` non-empty): cache key folds in
-    /// `genre_feed_type(genre_slugs)` — a deterministic, order/case-insensitive
-    /// hash of the slug set — into both the Redis/PG cache key AND the
-    /// stampede lock key, so (a) two different slug sets for the same user
-    /// cache independently rather than colliding, and (b) concurrent requests
-    /// for a *different* slug set don't serialize behind each other's lock.
-    /// Uses `GENRE_ONDEMAND_TTL_MINS` (short — see that constant's doc for
+    /// The cache key and the stampede lock are both the request's slot
+    /// (`FeedRequest::slot`): content type and genre set each cache and lock
+    /// on their own. Unfiltered: no explicit TTL here — `get_recommendations`
+    /// writes through internally. Genre-filtered: uses
+    /// `GENRE_ONDEMAND_TTL_MINS` (short — see that constant's doc for
     /// why a short self-healing TTL was chosen over exhaustive
     /// per-combination invalidation tracking).
     // RS-08: instrument the production stampede-guarded entry point.
@@ -545,19 +546,13 @@ impl RecommendationEngine {
     ) -> Result<Vec<ScoredNft>> {
         let genre_filtered = !genre_slugs.is_empty();
 
-        let (feed_type, lock_key, cache_ttl_mins): (Arc<str>, Box<str>, Option<i64>) = if genre_filtered {
-            let ft = genre_feed_type(genre_slugs);
-            // Namespaced lock key: same address, different genre combos must
-            // not serialize behind one another's stampede lock.
-            let lk: Box<str> = format!("{}:{}", user_address.to_lowercase(), ft).into();
-            (ft.into(), lk, Some(GENRE_ONDEMAND_TTL_MINS))
-        } else {
-            (FEED_TYPE_PERSONALIZED.into(), user_address.into(), None)
-        };
+        let feed_type = FeedRequest::personalized(contract_type_filter, genre_slugs)?.slot();
+        let lock_key: Box<str> = format!("{}:{}", user_address.to_lowercase(), feed_type).into();
+        let cache_ttl_mins = genre_filtered.then_some(GENRE_ONDEMAND_TTL_MINS);
 
         self.coalesced_cached(
             user_address,
-            feed_type,
+            feed_type.into(),
             lock_key,
             limit,   // min_cached: need full page before serving from cache
             0,       // slice_skip: neither feed has an offset
@@ -591,13 +586,16 @@ impl RecommendationEngine {
         // production callers use offset=0.
         debug_assert_eq!(offset, 0, "get_enhanced_feed_cached cache key does not include offset; non-zero offset pollutes page-1 cache");
 
+        let slot = FeedRequest::enhanced(contract_type_filter)?.slot();
+
         // Accept partial cache hits: `offset + 1` means "any item after `offset` is enough".
         // The prior `>= offset + limit` caused a permanent miss loop for single-content-type
         // users capped by diversity shuffle (6× DB load).
+        let lock_key = format!("ef:{user_address}:{slot}").into(); // namespaced to avoid locking against personalized
         self.coalesced_cached(
             user_address,
-            FEED_TYPE_ENHANCED.into(),
-            format!("ef:{user_address}").into(),   // namespaced to avoid locking against personalized
+            slot.into(),
+            lock_key,
             offset + 1,                     // min_cached
             offset,                         // slice_skip
             limit,                          // slice_take
@@ -608,18 +606,31 @@ impl RecommendationEngine {
         ).await
     }
 
-    /// Pre-warm the enhanced feed cache.
+    /// Pre-warm the enhanced feed cache: the mixed list, and one per content type this person leans to (those are
+    /// the slots a For You request for that type reads). A type they have not leaned to is computed when asked.
     ///
     /// Writes a 70-min TTL (vs the 5-min TTL for on-demand requests) so cold-start
     /// recomputes only happen when the background job hasn't run recently.
     // RS-08: add span so background pre-warm is visible in distributed traces.
     #[instrument(skip(self), fields(address = %user_address))]
     pub async fn warmup_enhanced_feed(&self, user_address: &str) -> Result<()> {
-        let items = self
-            .get_enhanced_feed(user_address, 100, 0, None)
-            .await?;
-        self.write_to_caches(user_address, FEED_TYPE_ENHANCED, &items, 70)
-            .await;
+        let prefs = crate::recommendation::preferences::get_or_create_preferences(
+            self.store.pool(),
+            self.store.cache_ref(),
+            user_address,
+        )
+        .await?;
+        let leaned_to = ContentType::ALL.into_iter().filter(|ct| prefs.affinity_for(*ct) > NEUTRAL_AFFINITY);
+
+        for content_type in std::iter::once(None).chain(leaned_to.map(Some)) {
+            let contract_type = content_type.map(|ct| ct.as_str());
+            let items = self
+                .get_enhanced_feed(user_address, 100, 0, contract_type)
+                .await?;
+            let slot = FeedRequest::enhanced(contract_type)?.slot();
+            self.write_to_caches(user_address, &slot, &items, 70)
+                .await;
+        }
         Ok(())
     }
 
@@ -658,11 +669,13 @@ impl RecommendationEngine {
         }
         let genre_slugs: Vec<String> = genre_prefs.keys().map(|s| s.to_string()).collect();
 
+        // The genres are music genres, and the app sends them with the Music For You request: that slot is the one read.
+        let music = Some(ContentType::Music.as_str());
         let items = self
-            .get_recommendations(user_address, 50, None, true, &genre_slugs)
+            .get_recommendations(user_address, 50, music, true, &genre_slugs)
             .await?;
-        let feed_type = genre_feed_type(&genre_slugs);
-        self.write_to_caches(user_address, &feed_type, &items, GENRE_PREWARM_TTL_MINS)
+        let slot = FeedRequest::personalized(music, &genre_slugs)?.slot();
+        self.write_to_caches(user_address, &slot, &items, GENRE_PREWARM_TTL_MINS)
             .await;
         Ok(())
     }

@@ -129,9 +129,9 @@ impl FeedSource for FollowingFeed {
         &self,
         user_address: &str,
         limit: usize,
-        _contract_type: Option<&str>,
+        contract_type: Option<&str>,
     ) -> Result<Vec<ScoredNft>> {
-        self.0.get_following_feed(user_address, limit, 0).await
+        self.0.get_following_feed(user_address, limit, 0, contract_type).await
     }
 }
 

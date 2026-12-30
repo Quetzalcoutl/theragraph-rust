@@ -8,9 +8,6 @@ use tracing::warn;
 
 use super::keys::{CacheKey, FOLLOWING_TTL, RECOMMENDATION_TTL, USER_PREFS_TTL};
 use super::ops::RecCache;
-use super::super::schema_consts::{
-    FEED_TYPE_ENHANCED, FEED_TYPE_FOLLOWING, FEED_TYPE_PERSONALIZED, FEED_TYPE_TRENDING,
-};
 
 impl RecCache {
     // ── User preferences ──────────────────────────────────────────────────────
@@ -70,14 +67,9 @@ impl RecCache {
     }
 
     /// Invalidate all recommendation result caches for a user.
-    /// EFF-005: single DEL with 4 keys in one round-trip instead of 4 sequential DELs (~1.5ms saved).
+    /// EFF-005: one DEL with every fixed key in one round-trip.
     pub async fn delete_recommendations(&self, user_address: &str) {
-        let keys = [
-            CacheKey::recs(user_address, FEED_TYPE_PERSONALIZED),
-            CacheKey::recs(user_address, FEED_TYPE_ENHANCED),
-            CacheKey::recs(user_address, FEED_TYPE_TRENDING),
-            CacheKey::recs(user_address, FEED_TYPE_FOLLOWING),
-        ];
+        let keys = CacheKey::all_recs(user_address);
         let mut conn = self.conn_clone();
         if let Err(e) = conn.del::<_, ()>(keys.as_slice()).await {
             warn!("RecCache DEL recs error for {}: {}", user_address, e);
@@ -110,17 +102,9 @@ impl RecCache {
             .map(|addr| CacheKey::prefs(addr))
             .collect();
 
-        // Each user has 4 recommendation feed types (personalized, enhanced, trending, following).
         let rec_keys: Vec<String> = user_addresses
             .iter()
-            .flat_map(|addr| {
-                [
-                    CacheKey::recs(addr, FEED_TYPE_PERSONALIZED),
-                    CacheKey::recs(addr, FEED_TYPE_ENHANCED),
-                    CacheKey::recs(addr, FEED_TYPE_TRENDING),
-                    CacheKey::recs(addr, FEED_TYPE_FOLLOWING),
-                ]
-            })
+            .flat_map(|addr| CacheKey::all_recs(addr))
             .collect();
 
         let mut conn = self.conn_clone();

@@ -226,6 +226,7 @@ pub async fn list_affinity_candidates(
     pool: &PgPool,
     top_tags: &[String],
     top_creators: &[String],
+    contract_type: Option<&str>,
     limit: usize,
 ) -> Result<Vec<CandidateNft>> {
     if top_tags.is_empty() && top_creators.is_empty() {
@@ -248,6 +249,7 @@ pub async fn list_affinity_candidates(
         LEFT JOIN social_users su ON su.address = LOWER(n.creator_address)
         WHERE n.is_deleted = false AND n.is_original = true AND n.is_blocked = false
           AND (f.tags && $1 OR LOWER(n.creator_address) = ANY($2))
+          AND ($4::text IS NULL OR n.contract_type::text = $4)
         ORDER BY COALESCE(n.creation_time, n.inserted_at) DESC
         LIMIT $3
         "#,
@@ -255,6 +257,7 @@ pub async fn list_affinity_candidates(
     .bind(top_tags)
     .bind(&creators_lower)
     .bind(limit as i64)
+    .bind(contract_type)
     .fetch_all(pool)
     .await?)
 }
@@ -265,9 +268,10 @@ pub async fn get_affinity_candidates(
     cache: Option<&RecCache>,
     top_tags: &[String],
     top_creators: &[String],
+    contract_type: Option<&str>,
     limit: usize,
 ) -> Result<Vec<(CandidateNft, Option<NftFeatures>)>> {
-    let nfts = list_affinity_candidates(pool, top_tags, top_creators, limit).await?;
+    let nfts = list_affinity_candidates(pool, top_tags, top_creators, contract_type, limit).await?;
     load_features(pool, cache, nfts).await
 }
 
@@ -305,9 +309,8 @@ fn genre_pool_fetch_size(needed: usize) -> usize {
 /// diversity shuffle) is untouched by this — it only changes how the shared
 /// *candidate pool* is retrieved, not how it's ranked or filtered per user.
 ///
-/// `genre_hash` is the caller's already-computed `genre_feed_type(genre_slugs)`
-/// (callers already need this for the per-user results cache key, so it's
-/// passed in rather than recomputed here).
+/// `genre_hash` is the request's cache slot: the genre hash and, when a content
+/// type was named, that type — the pool differs by both.
 ///
 /// `needed` is the caller's requested pool size. A cache hit shorter than
 /// `needed` is treated as a miss — it falls through to a live Postgres query
@@ -320,6 +323,7 @@ pub async fn list_genre_candidates_cached(
     cache: Option<&RecCache>,
     genre_hash: &str,
     genre_slugs: &[String],
+    contract_type: Option<&str>,
     needed: usize,
 ) -> Result<Vec<CandidateNft>> {
     if let Some(c) = cache {
@@ -331,7 +335,7 @@ pub async fn list_genre_candidates_cached(
     }
 
     let fetch_size = genre_pool_fetch_size(needed);
-    let fresh = list_affinity_candidates(pool, genre_slugs, &[], fetch_size).await?;
+    let fresh = list_affinity_candidates(pool, genre_slugs, &[], contract_type, fetch_size).await?;
 
     if let Some(c) = cache {
         c.set_genre_pool(genre_hash, &fresh).await;
@@ -502,22 +506,20 @@ pub async fn cache_recommendations_pg(
     Ok(())
 }
 
-/// Invalidate one feed_type's PG-durable cache entry (GENRE-02 follow-up).
+/// Invalidate the PG-durable cache entries of the named slots (GENRE-02 follow-up).
 ///
 /// Narrower than the bulk `DELETE FROM recommendation_cache WHERE user_address = $1`
-/// used by `record_interaction`/`apply_preference_decay` (which wipe every feed
-/// type for the user) — this targets exactly one `feed_type` so unrelated
-/// caches (enhanced, following, trending, or a different genre-hash) are left
-/// intact. Used by `RecommendationEngine::invalidate_genre_feed` to clear a
+/// used by `record_interaction`/`apply_preference_decay` (which wipe every slot
+/// for the user). Used by `RecommendationEngine::invalidate_genre_feed` to clear a
 /// user's old genre-filtered feed right after they declare new favorites.
 pub async fn delete_cached_recommendations_pg(
     pool: &PgPool,
     user_address: &str,
-    feed_type: &str,
+    slots: &[String],
 ) -> Result<()> {
-    sqlx::query("DELETE FROM recommendation_cache WHERE user_address = $1 AND feed_type = $2")
+    sqlx::query("DELETE FROM recommendation_cache WHERE user_address = $1 AND feed_type = ANY($2)")
         .bind(user_address.to_lowercase())
-        .bind(feed_type)
+        .bind(slots)
         .execute(pool)
         .await?;
     Ok(())
@@ -566,6 +568,7 @@ pub async fn get_cached_recommendations_pg(
 pub async fn get_nfts_from_creators(
     pool: &PgPool,
     creators: &[String],
+    contract_type: Option<&str>,
     limit: usize,
     offset: usize,
 ) -> Result<Vec<CandidateNft>> {
@@ -585,6 +588,7 @@ pub async fn get_nfts_from_creators(
         LEFT JOIN social_users su ON su.address = LOWER(n.creator_address)
         WHERE n.is_deleted = false AND n.is_original = true AND n.is_blocked = false
           AND LOWER(n.creator_address) = ANY($1)
+          AND ($4::text IS NULL OR n.contract_type::text = $4)
         ORDER BY COALESCE(n.creation_time, n.inserted_at) DESC
         LIMIT $2 OFFSET $3
         "#,
@@ -592,6 +596,7 @@ pub async fn get_nfts_from_creators(
     .bind(&creators_lower)
     .bind(limit as i64)
     .bind(offset as i64)
+    .bind(contract_type)
     .fetch_all(pool)
     .await?)
 }

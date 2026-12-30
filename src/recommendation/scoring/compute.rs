@@ -335,6 +335,12 @@ pub(crate) fn apply_diversity_shuffle_static(mut scored: Vec<ScoredNft>, limit: 
         result.extend(chosen);
     }
 
+    // A list of one content type (the request named it, or nothing else exists) has nothing to balance against:
+    // capping it would only shorten the page.
+    if result.iter().all(|item| item.contract_type == result[0].contract_type) {
+        return result;
+    }
+
     // Content-type cap: no single type may exceed 60% of the final `limit` slots.
     // Applied as a post-filter so the highest-scored items of each type survive;
     // overflow items are dropped rather than reordered.

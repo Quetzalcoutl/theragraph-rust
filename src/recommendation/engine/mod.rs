@@ -16,7 +16,10 @@
 
 mod boost;
 mod candidate_store;
+#[cfg(test)]
+mod content_type_tests;
 mod feeds;
+mod request;
 
 use candidate_store::CandidateStore;
 
@@ -305,11 +308,14 @@ impl RecommendationEngine {
         if genre_slugs.is_empty() {
             return;
         }
-        let feed_type = super::cache::genre_feed_type(genre_slugs);
+        // The same genre set is cached once per content type it was asked with.
+        let slots = super::cache::slot_variants(&super::cache::genre_feed_type(genre_slugs));
         if let Some(cache) = self.store.cache_ref() {
-            cache.delete_recommendations_for_feed_type(user_address, &feed_type).await;
+            for slot in &slots {
+                cache.delete_recommendations_for_feed_type(user_address, slot).await;
+            }
         }
-        if let Err(e) = repo::delete_cached_recommendations_pg(self.store.pool(), user_address, &feed_type).await {
+        if let Err(e) = repo::delete_cached_recommendations_pg(self.store.pool(), user_address, &slots).await {
             warn!("invalidate_genre_feed: PG delete failed for {user_address}: {e}");
         }
     }
@@ -356,6 +362,7 @@ impl RecommendationEngine {
         &self,
         top_tags: &[String],
         top_creators: &[String],
+        contract_type: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(CandidateNft, Option<NftFeatures>)>> {
         repo::get_affinity_candidates(
@@ -363,6 +370,7 @@ impl RecommendationEngine {
             self.store.cache_ref(),
             top_tags,
             top_creators,
+            contract_type,
             limit,
         )
         .await
@@ -375,10 +383,11 @@ impl RecommendationEngine {
     pub(super) async fn get_nfts_from_creators(
         &self,
         creators: &[String],
+        contract_type: Option<&str>,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<CandidateNft>> {
-        repo::get_nfts_from_creators(self.store.pool(), creators, limit, offset).await
+        repo::get_nfts_from_creators(self.store.pool(), creators, contract_type, limit, offset).await
     }
 
     // ── Feedback loop ─────────────────────────────────────────────────────────

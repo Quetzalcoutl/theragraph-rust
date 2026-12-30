@@ -8,7 +8,11 @@
 use std::sync::Arc;
 
 use super::super::graph_client::FofBucket;
-use super::super::schema_consts::REDIS_TOPIC_AFFINITY_PREFIX;
+use super::super::schema_consts::{
+    FEED_TYPE_ENHANCED, FEED_TYPE_FOLLOWING, FEED_TYPE_PERSONALIZED, FEED_TYPE_TRENDING,
+    REDIS_TOPIC_AFFINITY_PREFIX,
+};
+use super::super::types::ContentType;
 
 // ── TTL constants (seconds) ───────────────────────────────────────────────────
 
@@ -131,9 +135,20 @@ impl CacheKey {
         format!("{}{}", PREFIX_PREFS, addr.to_lowercase())
     }
 
-    /// Key for cached recommendation results, scoped by feed type.
-    pub fn recs(addr: &str, feed_type: &str) -> String {
-        format!("{}{}:{}", PREFIX_RECS, addr.to_lowercase(), feed_type)
+    /// Key for cached recommendation results: one per viewer and SLOT (see [`feed_slot`]).
+    pub fn recs(addr: &str, slot: &str) -> String {
+        format!("{}{}:{}", PREFIX_RECS, addr.to_lowercase(), slot)
+    }
+
+    /// Every result key of one viewer that can be named without knowing what they asked for: each fixed feed type, with
+    /// and without a content type. What an invalidation deletes; the indexer keeps the same list
+    /// (`TheraGraph.Cache.CacheKey.rust_social_keys/1`), pinned by a test on each side.
+    pub fn all_recs(addr: &str) -> Vec<String> {
+        [FEED_TYPE_PERSONALIZED, FEED_TYPE_ENHANCED, FEED_TYPE_TRENDING, FEED_TYPE_FOLLOWING]
+            .iter()
+            .flat_map(|feed_type| slot_variants(feed_type))
+            .map(|slot| Self::recs(addr, &slot))
+            .collect()
     }
 
     /// Key for the dirty marker of a user's cached recommendations: the value is the unix time of the FIRST
@@ -202,6 +217,24 @@ impl CacheKey {
     pub fn genre_pool(genre_hash: &str) -> String {
         format!("{}{}", PREFIX_GENRE_POOL, genre_hash)
     }
+}
+
+/// The SLOT one ranked list is cached under, in Redis and in `recommendation_cache.feed_type` (`VARCHAR(20)`): the
+/// feed type (or genre hash), and the content type when the request named one. A list built for art must never be the
+/// answer to a request for music.
+pub fn feed_slot(base: &str, content_type: Option<ContentType>) -> String {
+    match content_type {
+        Some(ct) => format!("{base}:{}", ct.as_str()),
+        None => base.to_string(),
+    }
+}
+
+/// Every slot of one feed type or genre hash: untyped first, then one per content type.
+pub fn slot_variants(base: &str) -> Vec<String> {
+    std::iter::once(None)
+        .chain(ContentType::ALL.into_iter().map(Some))
+        .map(|ct| feed_slot(base, ct))
+        .collect()
 }
 
 /// Deterministic, order/case-insensitive `feed_type` suffix for a
