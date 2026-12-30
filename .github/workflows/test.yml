@@ -44,3 +44,35 @@ jobs:
       # which needs a Nebula server) stay ignored.
       - name: Run tests
         run: cargo test --all-targets
+
+  # Undefined behaviour check on the NIF scoring logic. Reports, never blocks: Miri cannot run the async/socket tests in `--lib`,
+  # and the NIF code is excluded by the flag below.
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Without libsasl2 the Miri step's build script panics.
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libsasl2-dev libssl-dev libcurl4-openssl-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Miri toolchain
+        run: rustup toolchain install nightly --component miri
+
+      - name: Run Miri
+        continue-on-error: true
+        timeout-minutes: 15
+        # --no-default-features disables the cdylib/NIF feature so Miri can
+        # analyse the pure scoring code without FFI entrypoints.
+        # -Zmiri-strict-provenance: catches raw-pointer provenance bugs that
+        # could create Use-After-Free at the Rust/BEAM FFI boundary.
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
+        run: cargo +nightly miri test --no-default-features --lib --quiet
