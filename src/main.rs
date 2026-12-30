@@ -420,7 +420,8 @@ fn spawn_purchase_signal_follower(state: Arc<AppState>) -> tokio::task::JoinHand
             let cache       = state.rec_cache.clone();
             async move {
                 match event_processor::purchase_signals::poll_once(&rec_pool, &elixir_pool, cache.as_ref(), backfill_hours).await {
-                    Ok(s) if s.fetched > 0 => info!(
+                    // Every poll reads the last minutes again: only new signals and failures are news.
+                    Ok(s) if s.recorded + s.failed > 0 => info!(
                         "🛒 purchase signals: fetched={} recorded={} failed={}",
                         s.fetched, s.recorded, s.failed
                     ),

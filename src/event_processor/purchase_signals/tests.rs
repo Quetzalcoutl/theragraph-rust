@@ -34,7 +34,7 @@ fn v1_event_id_falls_back_to_purchase_id() {
 
 #[test]
 fn two_sales_in_one_tx_get_distinct_event_ids() {
-    // enrich_and_record_pools builds event_id = "{tx}:{event_type}".
+    // enrich_and_record_signal builds event_id = "{tx}:{event_type}".
     let a = event_for(&row(Some(3)));
     let b = event_for(&row(Some(9)));
     assert_ne!(
@@ -99,4 +99,95 @@ async fn fetch_page_reads_purchases_after_the_cursor_in_order() {
     assert!(page.iter().filter(|r| r.nft_uuid == nft_id).all(|r| r.id == second));
 
     sqlx::query("DELETE FROM nfts WHERE id = $1").bind(nft_id).execute(&pool).await.ok();
+}
+
+/// A creator's work in the Elixir DB and the follower's cursor put back to where it was afterwards. Runs `poll_once`, which
+/// moves the singleton cursor: only against a scratch database (PURCHASE_FOLLOWER_LIVE=1, DATABASE_URL, and ELIXIR_DATABASE_URL
+/// when the two are not one).
+struct Follower {
+    rec: PgPool,
+    elixir: PgPool,
+    work: Uuid,
+}
+
+impl Follower {
+    async fn live() -> Option<Self> {
+        std::env::var("PURCHASE_FOLLOWER_LIVE").ok()?;
+        let rec_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let elixir_url = std::env::var("ELIXIR_DATABASE_URL").unwrap_or_else(|_| rec_url.clone());
+        let rec = PgPool::connect(&rec_url).await.expect("connect rec");
+        let elixir = PgPool::connect(&elixir_url).await.expect("connect elixir");
+        let creator = format!("0x{}", Uuid::new_v4().simple());
+        let work = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO nfts (id, contract_address, contract_type, creator_address, owner_address, inserted_at, updated_at) \
+             VALUES ($1, '0xpurchasefollowertestpurchasefollower0', 'art', $2, $2, NOW(), NOW())",
+        )
+        .bind(work)
+        .bind(&creator)
+        .execute(&elixir)
+        .await
+        .expect("insert work");
+        Some(Self { rec, elixir, work })
+    }
+
+    async fn sale(&self, id: Uuid, at: NaiveDateTime) -> String {
+        let buyer = format!("0x{}", Uuid::new_v4().simple());
+        sqlx::query(
+            "INSERT INTO purchases (id, buyer_address, tx_hash, block_number, nft_id, log_index, inserted_at, updated_at) \
+             VALUES ($1, $2, $3, 1, $4, 0, $5, $5)",
+        )
+        .bind(id)
+        .bind(&buyer)
+        .bind(format!("0x{}", Uuid::new_v4().simple()))
+        .bind(self.work)
+        .bind(at)
+        .execute(&self.elixir)
+        .await
+        .expect("insert sale");
+        buyer
+    }
+
+    /// Purchase signals the feed can see for `buyer`: the feed reads the Elixir DB.
+    async fn signals(&self, buyer: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM user_interactions WHERE user_address = $1 AND interaction_type = 'purchase'")
+            .bind(buyer)
+            .fetch_one(&self.elixir)
+            .await
+            .expect("count")
+    }
+
+    async fn clean(&self, buyers: &[String]) {
+        for buyer in buyers {
+            for sql in ["DELETE FROM user_interactions WHERE user_address = $1", "DELETE FROM user_preferences WHERE user_address = $1"] {
+                sqlx::query(sql).bind(buyer).execute(&self.elixir).await.ok();
+            }
+        }
+        sqlx::query("DELETE FROM nfts WHERE id = $1").bind(self.work).execute(&self.elixir).await.ok();
+        sqlx::query("DELETE FROM purchase_signal_cursor").execute(&self.rec).await.ok();
+    }
+}
+
+// One test, one cursor row: run in one piece so nothing else moves it in between.
+#[tokio::test]
+async fn a_sale_reaches_the_feed_and_a_late_row_is_not_skipped() {
+    let Some(f) = Follower::live().await else { return };
+    sqlx::query("DELETE FROM purchase_signal_cursor").execute(&f.rec).await.expect("reset cursor");
+    let now = Utc::now().naive_utc();
+    let second = now - ChronoDuration::nanoseconds(i64::from(now.and_utc().timestamp_subsec_nanos()));
+
+    let high = Uuid::parse_str(&format!("ffffffff{}", &Uuid::new_v4().simple().to_string()[8..])).unwrap();
+    let first_buyer = f.sale(high, second).await;
+    poll_once(&f.rec, &f.elixir, None, 1).await.expect("poll");
+    assert_eq!(f.signals(&first_buyer).await, 1, "the sale must be recorded where the feed reads");
+
+    // Committed after the poll, in the same second, with an id that sorts before the saved place.
+    let low = Uuid::parse_str(&format!("00000000{}", &Uuid::new_v4().simple().to_string()[8..])).unwrap();
+    let late_buyer = f.sale(low, second).await;
+    poll_once(&f.rec, &f.elixir, None, 1).await.expect("poll again");
+    assert_eq!(f.signals(&late_buyer).await, 1, "a late row behind the cursor");
+    assert_eq!(f.signals(&first_buyer).await, 1, "reading a sale again records nothing");
+    assert_eq!(load_cursor(&f.rec).await.expect("cursor").expect("saved").id, high, "the saved place never moves back");
+
+    f.clean(&[first_buyer, late_buyer]).await;
 }

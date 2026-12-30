@@ -561,7 +561,7 @@ impl EventDispatcher {
         // i64::MAX as fallback: if block_number somehow overflows, guard returns false
         // (not stale) rather than silently treating every event as stale.
         .bind(i64::try_from(block_number).unwrap_or(i64::MAX))
-        .fetch_one(&self.pool)
+        .fetch_one(&self.elixir_pool)
         .await
         .unwrap_or(0);
         count > 0
@@ -578,8 +578,7 @@ async fn enrich_and_record(
     source: &str,
     event: &BlockchainEvent,
 ) -> crate::error::Result<()> {
-    enrich_and_record_pools(
-        &ep.pool,
+    enrich_and_record_signal(
         &ep.elixir_pool,
         ep.cache.as_ref(),
         nft_uuid,
@@ -589,15 +588,17 @@ async fn enrich_and_record(
         source,
         &event.contract_type,
         event,
-    ).await
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Free-function form — usable by DirectHandlers and any future caller outside EventProcessor.
 ///
-/// Enriches from the Elixir DB (creator, tags, contract_type) then writes to the rec DB.
-/// Tag enrichment failure is non-fatal: records with Degraded status for later repair.
-pub(crate) async fn enrich_and_record_pools(
-    rec_pool: &sqlx::PgPool,
+/// Enriches from the Elixir DB (creator, tags, contract_type) and records there too: `user_interactions` is the indexer's table
+/// and feeds read it, and the preferences it teaches, from the Elixir DB. A signal written to the ranker's own database is never read.
+/// Tag enrichment failure is non-fatal: records with Degraded status for later repair. `false`: a repeat that does not count.
+pub(crate) async fn enrich_and_record_signal(
     elixir_pool: &sqlx::PgPool,
     cache: Option<&crate::recommendation::cache::RecCache>,
     nft_uuid: &Uuid,
@@ -607,7 +608,7 @@ pub(crate) async fn enrich_and_record_pools(
     source: &str,
     fallback_contract_type: &str,
     event: &BlockchainEvent,
-) -> crate::error::Result<()> {
+) -> crate::error::Result<bool> {
     use crate::recommendation::preferences::TagEnrichmentStatus;
 
     // POOL-005: callers that used lookup_nft_with_metadata already have the metadata
@@ -627,8 +628,8 @@ pub(crate) async fn enrich_and_record_pools(
         }
     };
 
-    record_interaction(
-        rec_pool,
+    let recorded = record_interaction(
+        elixir_pool,
         InteractionEvent {
             user_address: user_address.to_string(),
             nft_id: nft_uuid.to_string(),
@@ -649,7 +650,7 @@ pub(crate) async fn enrich_and_record_pools(
         cache,
     )
     .await?;
-    Ok(())
+    Ok(recorded)
 }
 
 // ── Pure helpers (no I/O): the Kafka handlers and `direct` both call them ─────

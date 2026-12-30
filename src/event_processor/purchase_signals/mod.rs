@@ -8,11 +8,15 @@
 //! lane `CopyPurchased`) — into `purchases`, so this follower tails that table
 //! instead of re-decoding the chain.
 //!
+//! - Signals are recorded in the Elixir DB, where feeds read them.
 //! - Cursor: `(inserted_at, id)` in the rec DB (`purchase_signal_cursor`), so a
-//!   restart resumes exactly where it stopped; it advances per page, after the
-//!   whole page is recorded.
-//! - Idempotent: `user_interactions` is unique on (user, nft, type) for
-//!   non-view types, so a purchase already recorded (e.g. via
+//!   restart resumes where it stopped; it advances per page, after the whole
+//!   page is recorded, and never moves back.
+//! - Overlap: each poll starts [`OVERLAP_SECS`] behind the cursor. `inserted_at`
+//!   is stamped before its transaction commits, to the second, with random ids,
+//!   so a row can appear behind the cursor. A row that failed is read again too.
+//! - Idempotent: a purchase counts once per person per work (`recorder::repeat_of`),
+//!   so a purchase already recorded (re-read here, or sent via
 //!   POST /api/v1/interactions) is a no-op, and preferences only move on insert.
 //! - First run starts `backfill_hours` back instead of replaying all history.
 
@@ -25,10 +29,13 @@ use crate::kafka::BlockchainEvent;
 use crate::recommendation::cache::RecCache;
 use crate::recommendation::preferences::InteractionType;
 
-use super::interaction::enrich_and_record_pools;
+use super::interaction::enrich_and_record_signal;
 
 /// Rows per poll — one page is recorded before the cursor moves.
 pub const PAGE_SIZE: i64 = 500;
+
+/// How far behind the saved cursor a poll starts reading again.
+pub const OVERLAP_SECS: i64 = 120;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub(crate) struct PurchaseRow {
@@ -44,7 +51,7 @@ pub(crate) struct PurchaseRow {
     pub contract_type: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Cursor {
     pub inserted_at: NaiveDateTime,
     pub id: Uuid,
@@ -57,7 +64,7 @@ pub struct PollStats {
     pub failed: usize,
 }
 
-/// Synthetic event for `enrich_and_record_pools`: its `event_id` is
+/// Synthetic event for `enrich_and_record_signal`: its `event_id` is
 /// `"{tx}:{event_type}"`, so the event type carries the log index (v2) or the
 /// purchase id (v1 — one purchase per tx there, but ids keep it unique anyway).
 pub(crate) fn event_for(row: &PurchaseRow) -> BlockchainEvent {
@@ -83,6 +90,11 @@ pub fn initial_cursor(backfill_hours: u64) -> Cursor {
         inserted_at: (Utc::now() - ChronoDuration::hours(backfill_hours as i64)).naive_utc(),
         id: Uuid::nil(),
     }
+}
+
+/// Where a poll starts reading, given the saved place.
+fn overlapping(saved: Cursor) -> Cursor {
+    Cursor { inserted_at: saved.inserted_at - ChronoDuration::seconds(OVERLAP_SECS), id: Uuid::nil() }
 }
 
 pub async fn load_cursor(rec_pool: &PgPool) -> anyhow::Result<Option<Cursor>> {
@@ -148,20 +160,21 @@ pub(crate) async fn fetch_page(elixir_pool: &PgPool, after: Cursor) -> anyhow::R
     Ok(rows)
 }
 
-/// One poll: record every purchase after the stored cursor, one page at a time,
-/// until caught up. A failed row is logged and skipped (the Nebula reconciler
-/// still replays its graph edge); a failed page fetch stops the poll without
-/// moving the cursor.
+/// One poll: record every purchase from just behind the stored cursor, one page at
+/// a time, until caught up. A failed row is logged and left to the next polls
+/// while it is inside the overlap; a failed page fetch stops the poll without
+/// moving the cursor. `recorded` counts new signals only.
 pub async fn poll_once(
     rec_pool: &PgPool,
     elixir_pool: &PgPool,
     cache: Option<&RecCache>,
     backfill_hours: u64,
 ) -> anyhow::Result<PollStats> {
-    let mut cursor = match load_cursor(rec_pool).await? {
+    let mut saved = match load_cursor(rec_pool).await? {
         Some(c) => c,
         None => initial_cursor(backfill_hours),
     };
+    let mut cursor = overlapping(saved);
     let mut stats = PollStats::default();
 
     loop {
@@ -176,8 +189,7 @@ pub async fn poll_once(
                 continue;
             }
             let event = event_for(row);
-            match enrich_and_record_pools(
-                rec_pool,
+            match enrich_and_record_signal(
                 elixir_pool,
                 cache,
                 &row.nft_uuid,
@@ -190,7 +202,7 @@ pub async fn poll_once(
             )
             .await
             {
-                Ok(()) => stats.recorded += 1,
+                Ok(new) => stats.recorded += usize::from(new),
                 Err(e) => {
                     stats.failed += 1;
                     warn!(purchase = %row.id, "purchase signal failed: {e}");
@@ -199,7 +211,8 @@ pub async fn poll_once(
         }
         let last = page.last().expect("non-empty page");
         cursor = Cursor { inserted_at: last.inserted_at, id: last.id };
-        save_cursor(rec_pool, cursor).await?;
+        saved = saved.max(cursor);
+        save_cursor(rec_pool, saved).await?;
         if (page.len() as i64) < PAGE_SIZE {
             break;
         }

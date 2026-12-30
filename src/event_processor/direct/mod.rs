@@ -19,7 +19,7 @@ use tracing::{info, warn};
 
 use super::elixir_db;
 use super::graph_sync::GraphSync;
-use super::interaction::{enrich_and_record_pools, extract_generic_user};
+use super::interaction::{enrich_and_record_signal, extract_generic_user};
 use crate::recommendation::graph_client::DynGraphTransport;
 
 /// Processes blockchain events directly into the recommendation DB and Nebula.
@@ -193,11 +193,10 @@ impl DirectHandlers {
         };
 
         let is_like = matches!(interaction_type, InteractionType::Like);
-        // Extract before meta is moved into enrich_and_record_pools.
+        // Extract before meta is moved into enrich_and_record_signal.
         let creator_address = meta.creator_address.clone();
         let content_type = meta.contract_type.clone();
-        enrich_and_record_pools(
-            &self.pool,
+        enrich_and_record_signal(
             &self.elixir_pool,
             self.cache.as_ref(),
             &nft_uuid,
@@ -266,8 +265,7 @@ impl DirectHandlers {
             .and_then(|v| v.as_str())
             .unwrap_or(original_id);
 
-        enrich_and_record_pools(
-            &self.pool,
+        enrich_and_record_signal(
             &self.elixir_pool,
             self.cache.as_ref(),
             &nft_uuid,
@@ -317,8 +315,7 @@ impl DirectHandlers {
             }
         };
 
-        enrich_and_record_pools(
-            &self.pool,
+        enrich_and_record_signal(
             &self.elixir_pool,
             self.cache.as_ref(),
             &nft_uuid,
@@ -330,6 +327,7 @@ impl DirectHandlers {
             event,
         )
         .await
+        .map(|_| ())
         .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
