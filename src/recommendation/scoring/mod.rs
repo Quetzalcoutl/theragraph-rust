@@ -117,7 +117,8 @@ pub struct ScoringContext<'a> {
     pub prefs: &'a UserPreferences,
     pub contract_type: &'a str,
     pub creator_address: &'a str,
-    pub created_at: &'a str,
+    /// Unix seconds; `None` when the row carries no date.
+    pub created_at: Option<i64>,
     /// Unix timestamp (seconds) captured once before the Rayon batch begins.
     /// Eliminates one Utc::now() vDSO syscall per NFT in the hot path.
     pub now_unix: i64,

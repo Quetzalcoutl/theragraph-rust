@@ -55,7 +55,9 @@ pub struct CandidateNft {
     pub contract_address: String,
     pub contract_type: Option<String>,
     pub creator_address: String,
-    pub created_at: Option<String>,
+    /// When the work was made, in Unix seconds. A number, not text: the ranker subtracts it from
+    /// now, and Postgres's own timestamp text is not a format it could parse.
+    pub created_at: Option<i64>,
     /// How the AI label weighs this work (ai-content-012): `nfts.ai_weight` x the creator's `social_users.ai_creator_factor`, in (0, 1]. The
     /// weights themselves live in the indexer's `AiWeights`; this engine only multiplies. 1.0 for a human or unlabeled work, and for a cached
     /// candidate written before the label existed.
@@ -97,7 +99,7 @@ pub async fn list_candidates(
         r#"
         SELECT n.id::text, n.token_id::text AS token_id, n.contract_address, n.contract_type::text,
                LOWER(n.creator_address) AS creator_address,
-               COALESCE(n.creation_time, n.inserted_at)::text as created_at,
+               EXTRACT(EPOCH FROM COALESCE(n.creation_time, n.inserted_at))::bigint AS created_at,
                (n.ai_weight * COALESCE(su.ai_creator_factor, 1.0))::real AS ai_factor
         FROM nfts n
         LEFT JOIN social_users su ON su.address = LOWER(n.creator_address)
@@ -242,7 +244,7 @@ pub async fn list_affinity_candidates(
         r#"
         SELECT n.id::text, n.token_id::text AS token_id, n.contract_address, n.contract_type::text,
                LOWER(n.creator_address) AS creator_address,
-               COALESCE(n.creation_time, n.inserted_at)::text as created_at,
+               EXTRACT(EPOCH FROM COALESCE(n.creation_time, n.inserted_at))::bigint AS created_at,
                (n.ai_weight * COALESCE(su.ai_creator_factor, 1.0))::real AS ai_factor
         FROM nfts n
         JOIN nft_features f ON f.nft_id = n.id
@@ -582,7 +584,7 @@ pub async fn get_nfts_from_creators(
         r#"
         SELECT n.id::text, n.token_id::text AS token_id, n.contract_address, n.contract_type::text,
                LOWER(n.creator_address) AS creator_address,
-               COALESCE(n.creation_time, n.inserted_at)::text as created_at,
+               EXTRACT(EPOCH FROM COALESCE(n.creation_time, n.inserted_at))::bigint AS created_at,
                (n.ai_weight * COALESCE(su.ai_creator_factor, 1.0))::real AS ai_factor
         FROM nfts n
         LEFT JOIN social_users su ON su.address = LOWER(n.creator_address)

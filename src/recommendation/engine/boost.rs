@@ -334,3 +334,45 @@ mod dirty_read_tests {
     }
 }
 
+#[cfg(test)]
+mod friend_boost_tests {
+    use super::*;
+    use crate::recommendation::graph_client::test_support::CannedTransport;
+    use crate::recommendation::graph_client::GraphClient;
+    use crate::recommendation::scoring::RecommendationReason;
+    use crate::token_id::TokenId;
+
+    fn work(id: &str, score: f32) -> ScoredNft {
+        ScoredNft {
+            nft_id: id.into(),
+            token_id: TokenId::from(1u64),
+            contract_address: "0xc".into(),
+            score,
+            reason: RecommendationReason::Discovery,
+            contract_type: "art".into(),
+            creator_address: "0xa".into(),
+            tags: Box::new([]),
+        }
+    }
+
+    // Live (runs only with REDIS_URL): the whole way from the graph's answer, through the cache, to the
+    // feed. The graph says `post:<id>` and the feed `<id>`; when they do not meet, friends change nothing.
+    #[tokio::test]
+    async fn a_work_a_friend_bought_rises_in_the_feed() {
+        let Ok(redis_url) = std::env::var("REDIS_URL") else { return };
+        let Some(cache) = RecCache::connect(&redis_url).await else { return };
+        let addr = format!("0x{}{}", uuid::Uuid::new_v4().simple(), &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let (bought, other) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
+
+        let answer = format!("+--+\n| post_id | score |\n+--+\n| \"post:{bought}\" | 3.0 |\n+--+\n");
+        let graph = GraphClient::with_transport(CannedTransport::new(&answer).0).with_cache(Some(cache.clone()));
+        graph.get_purchase_fof_recommendations(&addr).await.unwrap();
+
+        let mut feed = vec![work(&other, 0.50), work(&bought, 0.45)];
+        apply_cache_boosts(&mut feed, &cache, &addr, None).await;
+        cache.delete_fof_all(&addr).await;
+
+        assert_eq!(feed[0].nft_id.as_ref(), bought, "the friend's purchase did not lift the work");
+        assert!((feed[0].score - 0.60).abs() < 1e-5 && feed[1].score == 0.50, "{} / {}", feed[0].score, feed[1].score);
+    }
+}

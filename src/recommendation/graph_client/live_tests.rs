@@ -97,7 +97,7 @@ async fn friend_reads_find_what_friends_did() {
         run(&gc, &nql::vid_watch(u, p, &e, 60, 0.5)).await;
     }
 
-    let (both, one) = (format!("post:{both}"), format!("post:{one}"));
+    // works come back under the id the feed uses, without the graph's `post:`
     // one friend of a friend, reached through two friends: 1 * 2.0 + 2 * 1.5
     let likes = gc.get_fof_recommendations(&me).await.unwrap();
     assert_eq!(likes.len(), 1, "{likes:?}");

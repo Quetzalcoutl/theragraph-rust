@@ -144,7 +144,12 @@ impl<T: GraphTransport> GraphClient<T> {
                 // The per-user FoF slot is the only cache: delete_fof_all clears it on
                 // follow/unfollow, so the miss path always asks Nebula afresh.
                 let output = self.execute_query(query).await?;
-                Ok(parse_nebula_table(&output, 1, 2))
+                // The graph names a work `post:<id>`; everything that reads these scores (the
+                // cache, the feed's boost) knows it as `<id>`.
+                Ok(parse_nebula_table(&output, 1, 2)
+                    .into_iter()
+                    .filter_map(|(vid, score)| vid.strip_prefix("post:").map(|id| (id.to_owned(), score)))
+                    .collect::<Vec<_>>())
             },
             async |cache, results| cache.set_fof_recs(bucket, user_address, results).await,
         )

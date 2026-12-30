@@ -277,18 +277,18 @@ pub(crate) fn calculate_score_static(
     (score, primary_reason)
 }
 
-/// Parse a timestamp and return an exponential recency score.
+/// Exponential recency score of a work made at `created_at` (Unix seconds); 0.5 when unknown.
 ///
 /// `now_unix` is the caller's pre-computed Unix epoch (seconds), captured once
 /// before the Rayon batch — avoids one vDSO clock_gettime syscall per NFT.
-pub(crate) fn compute_recency_score(created_at: &str, now_unix: i64) -> f32 {
-    match chrono::DateTime::parse_from_rfc3339(created_at) {
-        Ok(dt) => {
+pub(crate) fn compute_recency_score(created_at: Option<i64>, now_unix: i64) -> f32 {
+    match created_at {
+        Some(created) => {
             // TG-01: clamp age to ≥ 0 so a future-dated timestamp (clock skew or
             // data error) does not produce a negative exponent argument that makes
             // exp() return a value > 1.0 (= f32::INFINITY for very far-future dates),
             // which then breaks JSON serialization and biases ranking.
-            let age_secs = (now_unix - dt.timestamp()).max(0) as f32;
+            let age_secs = now_unix.saturating_sub(created).max(0) as f32;
             let age_hours = age_secs / 3600.0;
             // Exponential decay with 168-hour (7-day) half-life.
             // Previous 24h half-life caused week-old NFTs to score near-zero for recency
@@ -297,7 +297,7 @@ pub(crate) fn compute_recency_score(created_at: &str, now_unix: i64) -> f32 {
             // for a natural discovery window while still rewarding genuinely new mints.
             (-age_hours / 168.0).exp()
         }
-        Err(_) => 0.5, // Default if parse fails
+        None => 0.5,
     }
 }
 
@@ -438,7 +438,6 @@ pub(crate) fn score_batch(
         // (a real minted token_id is never 0).
         let token_id = token_id.unwrap_or_else(TokenId::draft);
         let contract_type = contract_type.unwrap_or_default();
-        let created_at    = created_at.as_deref().unwrap_or("");
 
         let ctx = ScoringContext {
             prefs,

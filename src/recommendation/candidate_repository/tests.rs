@@ -128,3 +128,22 @@ use super::*;
     fn genre_pool_fetch_size_zero_is_pool_size() {
         assert_eq!(genre_pool_fetch_size(0), GENRE_POOL_SIZE);
     }
+
+// Live (runs only with DATABASE_URL, read-only): the date the query returns must be one the ranker
+// can use, so works of different ages get different newness scores.
+#[tokio::test]
+async fn candidate_dates_give_real_newness_scores() {
+    use crate::recommendation::scoring::compute_recency_score;
+    let Ok(url) = std::env::var("DATABASE_URL") else { return };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+    let rows = super::list_candidates(&pool, None, 200, 0).await.expect("candidates");
+    let now = chrono::Utc::now().timestamp();
+    for r in &rows {
+        let made = r.created_at.expect("every work has a date");
+        // the query keeps the last 30 days (a day of slack for the session's time zone)
+        assert!(made > now - 31 * 86_400 && made < now + 86_400, "{made} vs {now}");
+        let expected = (-((now - made).max(0) as f32) / 3600.0 / 168.0).exp();
+        assert!((compute_recency_score(r.created_at, now) - expected).abs() < 1e-4);
+    }
+    println!("{} works checked", rows.len());
+}

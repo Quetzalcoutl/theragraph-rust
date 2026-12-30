@@ -26,7 +26,7 @@ fn make_candidate(id: &str, creator: &str, contract_type: &str) -> CandidateNft 
         contract_address: format!("0x{id}"),
         contract_type: Some(contract_type.to_string()),
         creator_address: creator.into(),
-        created_at: Some(chrono::Utc::now().to_rfc3339()),
+        created_at: Some(chrono::Utc::now().timestamp()),
         ai_factor: 1.0,
     }
 }
@@ -317,7 +317,7 @@ fn calculate_score_static_output_clamped_to_0_1() {
         prefs: &prefs,
         contract_type: "art",
         creator_address: "0xcreator",
-        created_at: &chrono::Utc::now().to_rfc3339(),
+        created_at: Some(chrono::Utc::now().timestamp()),
         now_unix: chrono::Utc::now().timestamp(),
         features: &Some(f),
         seen_creators: &HashMap::new(),
@@ -348,7 +348,7 @@ fn calculate_score_static_zero_input_returns_near_zero() {
         contract_type: "snap",
         creator_address: "0xunknown",
         // Use an old timestamp so recency bonus is near-zero
-        created_at: "2020-01-01T00:00:00Z",
+        created_at: Some(1_577_836_800) /* 2020-01-01 */,
         now_unix: chrono::Utc::now().timestamp(),
         features: &None,
         seen_creators: &HashMap::new(),
@@ -369,7 +369,7 @@ fn calculate_score_static_discovery_reason_when_no_signal_wins() {
         prefs: &prefs,
         contract_type: "art",
         creator_address: "0xnobody",
-        created_at: "2020-01-01T00:00:00Z",
+        created_at: Some(1_577_836_800) /* 2020-01-01 */,
         now_unix: chrono::Utc::now().timestamp(),
         features: &None,
         seen_creators: &HashMap::new(),
@@ -396,7 +396,7 @@ fn weighted_scoring_score_method_delegates_correctly() {
         prefs: &prefs,
         contract_type: "art",
         creator_address: "0xartist",
-        created_at: &chrono::Utc::now().to_rfc3339(),
+        created_at: Some(chrono::Utc::now().timestamp()),
         now_unix: chrono::Utc::now().timestamp(),
         features: &None,
         seen_creators: &HashMap::new(),
@@ -424,7 +424,7 @@ fn weighted_scoring_custom_weights_affect_output() {
         prefs: &prefs,
         contract_type: "art",
         creator_address: "0xartist",
-        created_at: &chrono::Utc::now().to_rfc3339(),
+        created_at: Some(chrono::Utc::now().timestamp()),
         now_unix: chrono::Utc::now().timestamp(),
         features: &None,
         seen_creators: &HashMap::new(),
@@ -447,7 +447,7 @@ fn following_scoring_always_returns_following_reason() {
         prefs: &prefs,
         contract_type: "snap",
         creator_address: "0xfollowee",
-        created_at: &chrono::Utc::now().to_rfc3339(),
+        created_at: Some(chrono::Utc::now().timestamp()),
         now_unix: chrono::Utc::now().timestamp(),
         features: &None,
         seen_creators: &HashMap::new(),
@@ -471,15 +471,15 @@ fn following_scoring_recent_content_scores_higher_than_old() {
     let features = make_features(vec![], 0.5, 0.0, 0.0);
 
     let now = chrono::Utc::now();
-    let recent_ts = now.to_rfc3339();
-    let old_ts = (now - chrono::Duration::days(30)).to_rfc3339();
+    let recent_ts = now.timestamp();
+    let old_ts = (now - chrono::Duration::days(30)).timestamp();
 
     let now_unix = now.timestamp();
     let ctx_recent = ScoringContext {
         prefs: &prefs,
         contract_type: "snap",
         creator_address: "0xcreator",
-        created_at: &recent_ts,
+        created_at: Some(recent_ts),
         now_unix,
         features: &Some(features.clone()),
         seen_creators: &HashMap::new(),
@@ -490,7 +490,7 @@ fn following_scoring_recent_content_scores_higher_than_old() {
         prefs: &prefs,
         contract_type: "snap",
         creator_address: "0xcreator",
-        created_at: &old_ts,
+        created_at: Some(old_ts),
         now_unix,
         features: &Some(features),
         seen_creators: &HashMap::new(),
@@ -511,7 +511,7 @@ fn following_scoring_recent_content_scores_higher_than_old() {
 fn following_scoring_high_engagement_raises_score() {
     let strategy = FollowingScoring;
     let prefs = UserPreferences::default();
-    let ts = chrono::Utc::now().to_rfc3339();
+    let ts = chrono::Utc::now().timestamp();
 
     let low_eng = make_features(vec![], 0.1, 0.0, 0.0);
     let high_eng = make_features(vec![], 0.9, 0.0, 0.0);
@@ -521,7 +521,7 @@ fn following_scoring_high_engagement_raises_score() {
         prefs: &prefs,
         contract_type: "snap",
         creator_address: "0xcreator",
-        created_at: &ts,
+        created_at: Some(ts),
         now_unix,
         features: &Some(low_eng),
         seen_creators: &HashMap::new(),
@@ -532,7 +532,7 @@ fn following_scoring_high_engagement_raises_score() {
         prefs: &prefs,
         contract_type: "snap",
         creator_address: "0xcreator",
-        created_at: &ts,
+        created_at: Some(ts),
         now_unix,
         features: &Some(high_eng),
         seen_creators: &HashMap::new(),
@@ -684,33 +684,33 @@ fn nan_safe_sort_desc_nan_scores_sort_last() {
 fn recency_score_recent_beats_old() {
     let now = chrono::Utc::now();
     let now_unix = now.timestamp();
-    let recent = now.to_rfc3339();
-    let old = (now - chrono::Duration::days(10)).to_rfc3339();
+    let recent = now.timestamp();
+    let old = (now - chrono::Duration::days(10)).timestamp();
 
-    let r_recent = compute_recency_score(&recent, now_unix);
-    let r_old = compute_recency_score(&old, now_unix);
+    let r_recent = compute_recency_score(Some(recent), now_unix);
+    let r_old = compute_recency_score(Some(old), now_unix);
     assert!(r_recent > r_old, "recent content should score higher: {r_recent} vs {r_old}");
 }
 
 #[test]
-fn recency_score_invalid_timestamp_returns_fallback() {
-    let score = compute_recency_score("not-a-date", 0);
-    assert_eq!(score, 0.5, "invalid timestamp should return 0.5 fallback");
+fn recency_score_without_a_date_returns_fallback() {
+    let score = compute_recency_score(None, 0);
+    assert_eq!(score, 0.5, "a work without a date should return 0.5");
 }
 
 #[test]
 fn recency_score_very_recent_approaches_one() {
     let now = chrono::Utc::now();
     let now_unix = now.timestamp();
-    let just_now = now.to_rfc3339();
-    let score = compute_recency_score(&just_now, now_unix);
+    let just_now = now.timestamp();
+    let score = compute_recency_score(Some(just_now), now_unix);
     // exp(0) = 1.0; a few milliseconds ago should be very close to 1
     assert!(score > 0.99, "brand-new content should score near 1.0, got {score}");
 }
 
 #[test]
 fn recency_score_very_old_approaches_zero() {
-    let ancient = "2000-01-01T00:00:00Z";
+    let ancient = Some(946_684_800); // 2000-01-01
     let now_unix = chrono::Utc::now().timestamp();
     let score = compute_recency_score(ancient, now_unix);
     assert!(score < 0.01, "ancient content should score near 0.0, got {score}");
@@ -767,7 +767,7 @@ fn score_with_ai_factor(ai_factor: f32) -> f32 {
         prefs: &prefs,
         contract_type: "art",
         creator_address: "0xcreator",
-        created_at: &chrono::Utc::now().to_rfc3339(),
+        created_at: Some(chrono::Utc::now().timestamp()),
         now_unix: chrono::Utc::now().timestamp(),
         features: &Some(f),
         seen_creators: &HashMap::new(),
