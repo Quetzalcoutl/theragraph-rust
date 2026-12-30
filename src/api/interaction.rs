@@ -11,7 +11,7 @@ use crate::event_processor::elixir_db::nft_metadata;
 use crate::recommendation::{
     graph_client::GraphTraversal,
     preferences::{record_interaction, InteractionEvent, InteractionType},
-    recorder::sync_creator_affinity_to_prefs,
+    recorder::{repeat_of, sync_creator_affinity_to_prefs, Repeat},
 };
 use super::{
     ApiError, AppState, InteractionRequest,
@@ -146,17 +146,26 @@ pub(super) async fn record_user_interaction(
     let interaction_type = validate_interaction(&req)?;
     let event = work_event(&state.pool, &req, interaction_type).await;
 
+    let creator = event.nft_creator_address.clone();
+    let recorded = record_interaction(&state.pool, event, state.engine.cache())
+        .await
+        .map_err(|e| ApiError::failed("record interaction", e))?;
+
+    // A play inside the window writes nothing to the graph either: a loop listener would inflate creator affinity. The
+    // once-only actions still go through: their edges are upserts, and unsave after a second save must reach the graph.
+    let repeat_play = !recorded && matches!(repeat_of(interaction_type), Repeat::After(_));
+
     // Fire graph edge writes in the background — never blocks the response.
     // RS-03: use task_tracker.spawn() when available so shutdown can drain these
     // writes before the process exits (prevents orphaned Nebula writes).
-    if let Some(ref graph) = state.graph {
+    if let Some(graph) = state.graph.as_ref().filter(|_| !repeat_play) {
         let write_fut = dispatch_graph_interaction(
             Arc::clone(graph),
             state.pool.clone(),
             interaction_type,
             req.user_address.clone(),
             req.nft_id.clone(),
-            event.nft_creator_address.clone(),
+            creator,
             req.view_duration_ms,
             req.pct_played,
             req.comment_text.clone().unwrap_or_default(),
@@ -168,9 +177,6 @@ pub(super) async fn record_user_interaction(
         }
     }
 
-    record_interaction(&state.pool, event, state.engine.cache())
-        .await
-        .map_err(|e| ApiError::failed("record interaction", e))?;
     Ok(StatusCode::CREATED)
 }
 
@@ -223,10 +229,6 @@ pub(super) async fn dispatch_graph_interaction(
             graph.write_vid_watch_edge(&user, &nft_id, &event_id, dur_secs, pct).await;
         }
         InteractionType::Listen => {
-            // Spotify engineers: rate-limit Nebula writes to prevent loop-listener inflation.
-            // Postgres still records every play for play-count accuracy; only the graph edge
-            // is deduplicated within a 1h window per (user, nft_id) pair.
-            // TODO(MUSIC-01): wire Redis cache check here when AppState exposes cache handle.
             let dur_secs = ((duration_ms.unwrap_or(0).max(0) / 1000) as u64)
                 .min(u32::MAX as u64) as u32;
             let pct = pct_played.unwrap_or(0.0).clamp(0.0, 1.0);

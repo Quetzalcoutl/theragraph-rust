@@ -91,8 +91,8 @@ async fn rebuild_one(pool: &PgPool, user_address: &str) -> Result<UserPreference
     super::load_or_insert_prefs_for_update(&mut tx, &normalized).await?;
 
     let rows: Vec<InteractionRow> = sqlx::query_as(
-        "SELECT interaction_type, view_duration_ms, pct_played, source, \
-         nft_contract_type, nft_creator_address, nft_tags, nft_id \
+        "SELECT interaction_type, view_duration_ms::bigint AS view_duration_ms, pct_played, source, \
+         nft_contract_type, nft_creator_address, COALESCE(nft_tags, '{}') AS nft_tags, nft_id \
          FROM user_interactions \
          WHERE user_address = $1 \
          ORDER BY created_at ASC",

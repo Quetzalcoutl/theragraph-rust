@@ -29,7 +29,7 @@ use uuid::Uuid;
 use super::cache::{rec_dirty_debounce_secs, RecCache};
 use super::model::{
     apply_interaction_to_prefs, interaction_weight, EvictionPolicy, InteractionEvent,
-    UserPreferences,
+    InteractionType, UserPreferences,
 };
 
 // ── Database row mapping ──────────────────────────────────────────────────────
@@ -209,6 +209,34 @@ where
     Ok(())
 }
 
+// ── Once or many ──────────────────────────────────────────────────────────────
+
+/// A listen or a watch of the same work by the same person counts again only after this long: below it, it is the same play
+/// (a loop, a double send).
+pub const PLAY_WINDOW_SECS: u32 = 3600;
+
+/// How often one person's same action on one work is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repeat {
+    /// Ever. The indexer's `user_interactions_once_idx` holds these to one row.
+    Once,
+    /// Again once the last one is this old.
+    After(u32),
+    /// Every time.
+    Always,
+}
+
+/// The rule, and the only statement of it in this repo. The indexer's index (migration 20270101000040, which owns the table)
+/// names the actions that are not `Once`; a new action type does not compile until it is placed here.
+pub fn repeat_of(kind: InteractionType) -> Repeat {
+    use InteractionType as T;
+    match kind {
+        T::View => Repeat::Always,
+        T::Listen | T::VidWatch => Repeat::After(PLAY_WINDOW_SECS),
+        T::Like | T::Unlike | T::Comment | T::Purchase | T::Share | T::Save | T::Unsave | T::NotInterested => Repeat::Once,
+    }
+}
+
 // ── Public async API ──────────────────────────────────────────────────────────
 
 /// Load (or create) preferences for `user_address`, with an optional Redis
@@ -323,25 +351,23 @@ pub async fn get_or_create_preferences(
     Ok(prefs)
 }
 
-/// Records a user interaction and updates preferences.
+/// Records a user interaction and updates preferences. `false` when it was a repeat that does not count (see [`repeat_of`]).
+/// `pool` is the database that holds `user_interactions` and that feeds are read from (the Elixir DB).
 /// Pass `cache` to invalidate the stale prefs key immediately after the DB write —
 /// the next recommendation query will then load fresh weights on the first request.
 pub async fn record_interaction(
     pool: &PgPool,
     event: InteractionEvent,
     cache: Option<&RecCache>,
-) -> Result<()> {
+) -> Result<bool> {
     // 1. Insert interaction record
     let inserted = insert_interaction(pool, &event).await?;
 
-    // A dedup no-op (see insert_interaction's own comment — the same user
-    // already has this exact (nft, interaction_type) on record) means this
-    // exact signal was already applied once; re-applying preference/cache
-    // effects for it again would double-count it every time the same button
-    // gets pressed again. The client still gets a normal success response
-    // either way (see api/interaction.rs) — a duplicate is not an error.
+    // A repeat that does not count was already applied; applying preference and
+    // cache effects again would count it every time the same button is pressed.
+    // The client still gets a normal success response (see api/interaction.rs).
     if !inserted {
-        return Ok(());
+        return Ok(false);
     }
 
     // 2. Update user preferences based on interaction
@@ -376,7 +402,7 @@ pub async fn record_interaction(
         event.interaction_type, event.user_address, event.nft_id
     );
 
-    Ok(())
+    Ok(true)
 }
 
 /// The session-recency signal an event contributes (tags, creator, weight, now).
@@ -412,36 +438,47 @@ pub(crate) async fn purge_user_recommendation_caches(pool: &PgPool, cache: Optio
     }
 }
 
-/// Returns `true` if a new row was actually inserted, `false` if it was a
-/// no-op due to a dedup conflict (caller uses this to skip double-applying
-/// the interaction's effects — see `record_interaction`).
+/// Returns `true` if a row was inserted, `false` if this repeat does not count:
+/// the caller then skips the interaction's effects (see `record_interaction`).
 async fn insert_interaction(pool: &PgPool, event: &InteractionEvent) -> Result<bool> {
     let nft_uuid = Uuid::parse_str(&event.nft_id)
         .map_err(|_| anyhow::anyhow!("Invalid UUID in nft_id: {}", event.nft_id))?;
+    let user = event.user_address.to_lowercase();
+    let kind = event.interaction_type.to_string();
 
-    // BUG-001: use the caller-supplied event_id as an idempotency key so that
-    // replayed Kafka messages or retried HTTP calls cannot create duplicate rows.
-    // If no event_id is provided, generate a fresh UUID (non-idempotent path,
-    // acceptable for fire-and-forget callers that never retry).
+    // A caller-supplied event_id is the idempotency key for a replayed Kafka
+    // message or follower row; API calls have none and get a fresh one.
     let event_id = event
         .event_id
         .clone()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    // Real bug, caught live 2026-09-22: this table also has
-    // `user_interactions_dedupe_idx`, a UNIQUE (user_address, nft_id,
-    // interaction_type) index for every type except "view" — i.e. a user can
-    // only ever like/comment/save/purchase a given piece of content ONCE as
-    // far as this table is concerned. API-sourced calls always pass a fresh
-    // random event_id (see the comment above — "no dedup key needed here"),
-    // so `ON CONFLICT (event_id)` never actually fires for them; the SECOND
-    // time a user liked/interacted with the same content, Postgres rejected
-    // the insert on the *other* constraint instead, and that error propagated
-    // all the way up to a bare 500 from POST /api/v1/interactions — which is
-    // exactly what broke every repeat like/comment through this endpoint.
-    // A bare `ON CONFLICT DO NOTHING` (no target) catches a violation of
-    // EITHER unique constraint uniformly, which is the actual desired
-    // behavior here: a duplicate signal is a no-op, not an error.
+    let mut tx = pool.begin().await?;
+
+    if let Repeat::After(secs) = repeat_of(event.interaction_type) {
+        // Two sends of one play arrive together: the lock makes the second see the first.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("{user}:{nft_uuid}:{kind}"))
+            .execute(&mut *tx)
+            .await?;
+        let recent: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM user_interactions \
+             WHERE user_address = $1 AND nft_id = $2 AND interaction_type = $3 \
+             AND created_at > NOW() - make_interval(secs => $4))",
+        )
+        .bind(&user)
+        .bind(nft_uuid)
+        .bind(&kind)
+        .bind(f64::from(secs))
+        .fetch_one(&mut *tx)
+        .await?;
+        if recent {
+            return Ok(false);
+        }
+    }
+
+    // No conflict target: the event_id index and the once-per-work index both
+    // mean "already recorded", and neither is an error.
     let result = sqlx::query(
         r#"
         INSERT INTO user_interactions
@@ -453,17 +490,18 @@ async fn insert_interaction(pool: &PgPool, event: &InteractionEvent) -> Result<b
         "#,
     )
     .bind(&event_id)
-    .bind(&event.user_address.to_lowercase())
+    .bind(&user)
     .bind(nft_uuid)
-    .bind(event.interaction_type.to_string())
+    .bind(&kind)
     .bind(event.view_duration_ms)
     .bind(&event.source)
     .bind(&event.nft_contract_type)
     .bind(&event.nft_creator_address)
     .bind(&event.nft_tags)
     .bind(event.pct_played)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     Ok(result.rows_affected() > 0)
 }
@@ -581,5 +619,106 @@ mod tests {
             .execute(&pool)
             .await
             .ok();
+    }
+
+    #[test]
+    fn only_views_listens_and_watches_repeat() {
+        use InteractionType as T;
+        let repeating: Vec<String> = [T::View, T::Listen, T::VidWatch, T::Like, T::Unlike, T::Comment, T::Purchase, T::Share, T::Save, T::Unsave, T::NotInterested]
+            .into_iter()
+            .filter(|k| repeat_of(*k) != Repeat::Once)
+            .map(|k| k.to_string())
+            .collect();
+        // The indexer's once index is `WHERE interaction_type NOT IN` exactly these.
+        assert_eq!(repeating, ["view", "listen", "vid_watch"]);
+    }
+
+    /// A user, a work and a pool, or nothing without DATABASE_URL (the indexer's tables are enough).
+    async fn live() -> Option<(PgPool, String, Uuid)> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        let pool = PgPool::connect(&url).await.expect("connect");
+        let user = format!("0x{}", Uuid::new_v4().simple());
+        let work = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO nfts (id, contract_address, contract_type, creator_address, owner_address, inserted_at, updated_at) \
+             VALUES ($1, '0xrecorderrepeattestrecorderrepeattest0', 'music', $2, $2, NOW(), NOW())",
+        )
+        .bind(work)
+        .bind(&user)
+        .execute(&pool)
+        .await
+        .expect("insert work");
+        Some((pool, user, work))
+    }
+
+    async fn play(pool: &PgPool, user: &str, work: Uuid, kind: InteractionType) {
+        let event = InteractionEvent {
+            user_address: user.to_string(),
+            nft_id: work.to_string(),
+            interaction_type: kind,
+            view_duration_ms: Some(40_000),
+            pct_played: Some(0.5),
+            source: None,
+            nft_contract_type: None,
+            nft_creator_address: None,
+            nft_tags: vec![],
+            tag_enrichment: Default::default(),
+            event_id: None,
+        };
+        record_interaction(pool, event, None).await.expect("record");
+    }
+
+    async fn rows(pool: &PgPool, user: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM user_interactions WHERE user_address = $1")
+            .bind(user)
+            .fetch_one(pool)
+            .await
+            .expect("count")
+    }
+
+    async fn a_day_passes(pool: &PgPool, user: &str) {
+        sqlx::query("UPDATE user_interactions SET created_at = created_at - INTERVAL '1 day' WHERE user_address = $1")
+            .bind(user)
+            .execute(pool)
+            .await
+            .expect("age rows");
+    }
+
+    async fn clean(pool: &PgPool, user: &str, work: Uuid) {
+        for sql in ["DELETE FROM user_interactions WHERE user_address = $1", "DELETE FROM user_preferences WHERE user_address = $1"] {
+            sqlx::query(sql).bind(user).execute(pool).await.ok();
+        }
+        sqlx::query("DELETE FROM nfts WHERE id = $1").bind(work).execute(pool).await.ok();
+    }
+
+    #[tokio::test]
+    async fn a_play_counts_again_on_another_day_and_a_double_send_once() {
+        for kind in [InteractionType::Listen, InteractionType::VidWatch] {
+            let Some((pool, user, work)) = live().await else { return };
+            tokio::join!(play(&pool, &user, work, kind), play(&pool, &user, work, kind));
+            assert_eq!(rows(&pool, &user).await, 1, "{kind}: two sends of one play");
+            a_day_passes(&pool, &user).await;
+            play(&pool, &user, work, kind).await;
+            assert_eq!(rows(&pool, &user).await, 2, "{kind}: a play on another day");
+            clean(&pool, &user, work).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_like_counts_once_however_far_apart() {
+        let Some((pool, user, work)) = live().await else { return };
+        tokio::join!(play(&pool, &user, work, InteractionType::Like), play(&pool, &user, work, InteractionType::Like));
+        a_day_passes(&pool, &user).await;
+        play(&pool, &user, work, InteractionType::Like).await;
+        assert_eq!(rows(&pool, &user).await, 1);
+        clean(&pool, &user, work).await;
+    }
+
+    #[tokio::test]
+    async fn preferences_rebuild_from_a_history_that_holds_a_play() {
+        let Some((pool, user, work)) = live().await else { return };
+        play(&pool, &user, work, InteractionType::Listen).await;
+        rebuild_user_preferences(&pool, None, &user).await.expect("rebuild");
+        clean(&pool, &user, work).await;
     }
 }

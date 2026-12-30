@@ -49,7 +49,15 @@ fn dead_pool() -> PgPool {
 }
 
 fn app_with_trending(trending: Arc<dyn FeedSource>) -> Router {
-    let pool = dead_pool();
+    app_on(dead_pool(), trending, None, None)
+}
+
+fn app_on(
+    pool: PgPool,
+    trending: Arc<dyn FeedSource>,
+    graph: Option<Arc<dyn GraphTraversal>>,
+    task_tracker: Option<Arc<tokio_util::task::TaskTracker>>,
+) -> Router {
     let engine = RecommendationEngine::new(pool.clone());
     let metrics_handle = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder().handle();
     let stub: Arc<dyn FeedSource> = Arc::new(StubFeed(Ok(0)));
@@ -60,8 +68,8 @@ fn app_with_trending(trending: Arc<dyn FeedSource>) -> Router {
         metrics_handle,
         metrics_secret: None,
         internal_api_key: Some(KEY.to_owned()),
-        graph: None,
-        task_tracker: None,
+        graph,
+        task_tracker,
         following_feed: Arc::clone(&stub),
         enhanced_feed: Arc::clone(&stub),
         personalized_feed: stub,
@@ -195,6 +203,45 @@ async fn interactions_refuse_what_validate_interaction_refuses() {
 async fn a_valid_interaction_whose_database_write_fails_is_a_503() {
     let (status, body) = call(&app(), "POST", "/api/v1/interactions", Some(interaction("like", serde_json::json!({})))).await;
     assert_infrastructure_failure(status, &body, "interactions");
+}
+
+// Live (runs only with DATABASE_URL): a play inside the window is still a success, and writes nothing to the graph.
+#[tokio::test]
+async fn a_looped_listen_reaches_the_graph_once() {
+    use crate::recommendation::graph_client::{test_support::CannedTransport, GraphClient};
+    let Ok(url) = std::env::var("DATABASE_URL") else { return };
+    let pool = PgPool::connect(&url).await.expect("connect");
+    let user = format!("0x{}00000000", uuid::Uuid::new_v4().simple());
+    let work = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO nfts (id, contract_address, contract_type, creator_address, owner_address, inserted_at, updated_at) \
+         VALUES ($1, '0xloopedlistentestloopedlistentest00000', 'music', $2, $2, NOW(), NOW())",
+    )
+    .bind(work)
+    .bind(ADDR)
+    .execute(&pool)
+    .await
+    .expect("insert work");
+
+    let (transport, log) = CannedTransport::new("");
+    let graph: Arc<dyn GraphTraversal> = Arc::new(GraphClient::with_transport(transport));
+    let tracker = Arc::new(tokio_util::task::TaskTracker::new());
+    let app = app_on(pool.clone(), Arc::new(StubFeed(Ok(0))), Some(graph), Some(Arc::clone(&tracker)));
+    let listen = serde_json::json!({ "user_address": user, "nft_id": work.to_string(), "interaction_type": "listen", "view_duration_ms": 40_000 });
+    for _ in 0..2 {
+        let (status, _) = call(&app, "POST", "/api/v1/interactions", Some(listen.clone())).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    tracker.close();
+    tracker.wait().await;
+
+    let edges = log.lock().unwrap().iter().filter(|q| q.contains(&format!("ml:{user}:{work}"))).count();
+    assert_eq!(edges, 1);
+
+    for sql in ["DELETE FROM user_interactions WHERE user_address = $1", "DELETE FROM user_preferences WHERE user_address = $1"] {
+        sqlx::query(sql).bind(&user).execute(&pool).await.ok();
+    }
+    sqlx::query("DELETE FROM nfts WHERE id = $1").bind(work).execute(&pool).await.ok();
 }
 
 // ── preferences, seeding, rebuilds ─────────────────────────────────────────────────────────────────────────────

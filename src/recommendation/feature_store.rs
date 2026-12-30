@@ -152,7 +152,15 @@ pub async fn update_engagement_scores(pool: &PgPool) -> Result<u64> {
 pub async fn update_trending_scores(pool: &PgPool) -> Result<u64> {
     let result = sqlx::query(
         r#"
-        WITH recent_scores AS (
+        -- One person counts once per action on a work, at their latest: a play
+        -- repeated over days stays fresh without outweighing other people.
+        WITH latest AS (
+            SELECT nft_id, interaction_type, MAX(created_at) AS created_at
+            FROM user_interactions
+            WHERE created_at > NOW() - INTERVAL '7 days'
+            GROUP BY nft_id, user_address, interaction_type
+        ),
+        recent_scores AS (
             SELECT
                 nft_id,
                 SUM(
@@ -167,8 +175,7 @@ pub async fn update_trending_scores(pool: &PgPool) -> Result<u64> {
                         ELSE 0.5
                     END * EXP(-EXTRACT(EPOCH FROM (NOW() - created_at)) / 86400.0)
                 ) AS raw_score
-            FROM user_interactions
-            WHERE created_at > NOW() - INTERVAL '7 days'
+            FROM latest
             GROUP BY nft_id
         )
         UPDATE nft_features f
@@ -228,5 +235,41 @@ mod trending_tests {
         assert_eq!(score(rejected).await, 0.0);
         assert!(score(liked).await > 0.0);
         crate::recommendation::test_works::remove(&pool, &[rejected, liked]).await;
+    }
+
+    #[tokio::test]
+    async fn one_person_counts_once_per_action_at_their_latest() {
+        let Ok(url) = std::env::var("DATABASE_URL") else { return };
+        let pool = PgPool::connect(&url).await.expect("connect");
+        let creator = "0xcccccccccccccccccccccccccccccccccccccccc";
+        let replayed = crate::recommendation::test_works::insert(&pool, "music", creator, "moss", 0).await;
+        let heard = crate::recommendation::test_works::insert(&pool, "music", creator, "moss", 0).await;
+        for (nft, days_ago) in [(replayed, 0), (replayed, 1), (replayed, 2), (heard, 0)] {
+            sqlx::query(
+                "INSERT INTO user_interactions (event_id, user_address, nft_id, interaction_type, created_at) \
+                 VALUES (gen_random_uuid()::text, $1, $2, 'listen', NOW() - make_interval(days => $3))",
+            )
+            .bind(creator)
+            .bind(nft)
+            .bind(days_ago)
+            .execute(&pool)
+            .await
+            .expect("interaction");
+        }
+
+        update_trending_scores(&pool).await.expect("trending");
+
+        let score = |id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, f32>("SELECT trending_score::real FROM nft_features WHERE nft_id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("score")
+            }
+        };
+        assert!((score(replayed).await - score(heard).await).abs() < 0.001, "one person's replays must not outweigh one play");
+        crate::recommendation::test_works::remove(&pool, &[replayed, heard]).await;
     }
 }
