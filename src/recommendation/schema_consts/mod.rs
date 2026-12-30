@@ -153,6 +153,8 @@ pub const PROP_LISTENED_AT: &str = "listened_at";
 pub const EDGE_STYLE_PREFERENCE: &str = "style_preference";
 pub const EDGE_GENRE_PREFERENCE: &str = "genre_preference";
 pub const PROP_CONFIDENCE: &str = "confidence";
+/// `style_preference` / `genre_preference`: last write time. No schema default, so NULL = new edge.
+pub const PROP_UPDATED_AT: &str = "updated_at";
 pub const PROP_TIME_CONTEXT: &str = "time_context";
 pub const PROP_SIGNAL_SOURCE: &str = "source";
 

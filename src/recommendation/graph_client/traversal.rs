@@ -563,11 +563,12 @@ impl<T: GraphTransport> GraphClient<T> {
             return;
         };
         // P3-02: UPDATE EDGE (not UPSERT EDGE) — if the edge doesn't exist (no prior
-        // write_recommended_to_batch call for this pair), UPDATE is a no-op.
+        // write_recommended_to_batch call for this pair), nothing is written (see
+        // `execute_mark_served` for the "not found" answer).
         // UPSERT would create a phantom served=true edge with score=0 and no computed_at,
         // poisoning the feedback-loop query that reads served=true edges.
         let query = nql_read::mark_served(&user, &post);
-        if let Err(e) = self.execute_write(&query).await {
+        if let Err(e) = self.execute_mark_served(&query).await {
             error!("Nebula mark_recommendation_served failed (best-effort): {e}");
         }
     }
@@ -597,7 +598,7 @@ impl<T: GraphTransport> GraphClient<T> {
             return;
         }
         let query = script.into_stmt();
-        if let Err(e) = self.execute_write(&query).await {
+        if let Err(e) = self.execute_mark_served(&query).await {
             error!("Nebula mark_recommendations_served_batch failed ({} items): {e}", nft_ids.len());
         }
     }

@@ -403,7 +403,7 @@ mod declared_genres {
             declared_genre_slugs(&ValidAddr::strict("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap()),
             format!(
                 "USE {space};\nGO FROM \"user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" OVER {e} WHERE {e}.{src} == \"declared\" \
-                 YIELD dst(edge) AS genre_vid, {e}.{conf} AS conf\n| ORDER BY conf DESC\n  LIMIT 50;",
+                 YIELD dst(edge) AS genre_vid, {e}.{conf} AS conf | ORDER BY $-.conf DESC | LIMIT 50;",
                 space = SPACE_THERAGRAPH, e = EDGE_GENRE_PREFERENCE, src = PROP_SIGNAL_SOURCE, conf = PROP_CONFIDENCE
             )
         );
@@ -524,9 +524,8 @@ async fn golden_companion_style_edge_time_context_unchanged() {
     let expected = format!(
         "USE {space};\n{upsert}UPSERT EDGE ON style_preference \"{usr}\" -> \"style:chill\" \
                  SET source = \"companion\", \
-                     confidence = CASE WHEN exists(confidence) \
-                         THEN confidence * 0.7 + 0.5000 * 0.3 \
-                         ELSE 0.5000 END, \
+                     confidence = CASE WHEN updated_at IS NULL THEN 0.5000 \
+                         ELSE confidence * 0.7 + 0.5000 * 0.3 END, \
                      time_context = \"night\", \
                      updated_at = now();",
         space = SPACE_THERAGRAPH,
@@ -577,7 +576,7 @@ async fn golden_write_view_event() {
     let transport = Arc::clone(&gc.transport);
     gc.write_view_event(ADDR_A, POST_ID, EVENT_ID, 30).await;
     let expected = format!(
-        "USE theragraph;\n{}\n{}\nUPSERT EDGE ON view_event \"user:{ADDR_A}\" -> \"post:{POST_ID}\"\nSET event_id = \"{EVENT_ID}\",\n    event_time = now(),\n    duration_seconds = duration_seconds + 30;",
+        "USE theragraph;\n{}\n{}\nUPSERT EDGE ON view_event \"user:{ADDR_A}\" -> \"post:{POST_ID}\" SET event_id = \"{EVENT_ID}\", event_time = now(), duration_seconds = duration_seconds + 30;",
         golden_uv(ADDR_A), golden_pv(POST_ID),
     );
     assert_eq!(transport.last_query(), expected);
@@ -589,7 +588,7 @@ async fn golden_write_creator_affinity() {
     let transport = Arc::clone(&gc.transport);
     gc.write_creator_affinity(ADDR_A, ADDR_B, 30).await;
     let expected = format!(
-        "USE theragraph;\n{}\n{}\nUPSERT EDGE ON creator_affinity \"user:{ADDR_A}\" -> \"user:{ADDR_B}\"\nSET total_views = total_views + 1,\n    total_duration_secs = total_duration_secs + 30,\n    affinity_score = 10.0 * (1.0 - exp(-(toFloat(total_duration_secs + 30) / 1800.0))),\n    last_interaction_at = now();",
+        "USE theragraph;\n{}\n{}\nUPSERT EDGE ON creator_affinity \"user:{ADDR_A}\" -> \"user:{ADDR_B}\" SET total_views = total_views + 1, total_duration_secs = total_duration_secs + 30, affinity_score = 10.0 * (1.0 - exp(-(toFloat(total_duration_secs) / 1800.0))), last_interaction_at = now();",
         golden_uv(ADDR_A), golden_uv(ADDR_B),
     );
     assert_eq!(transport.last_query(), expected);
@@ -601,7 +600,7 @@ async fn golden_write_music_listen_edge() {
     let transport = Arc::clone(&gc.transport);
     gc.write_music_listen_edge(ADDR_A, POST_ID, EVENT_ID, 45, 0.5).await;
     let expected = format!(
-        "USE theragraph;\n{}\n{}\nUPSERT EDGE ON music_listen \"user:{ADDR_A}\" -> \"post:{POST_ID}\"\nSET event_id = \"{EVENT_ID}\",\n    listened_at = now(),\n    duration_seconds = duration_seconds + 45,\n    pct_played = sqrt(pct_played * 0.5000),\n    weight = 1.0;",
+        "USE theragraph;\n{}\n{}\nUPSERT EDGE ON music_listen \"user:{ADDR_A}\" -> \"post:{POST_ID}\" SET event_id = \"{EVENT_ID}\", listened_at = now(), duration_seconds = duration_seconds + 45, pct_played = sqrt(pct_played * 0.5000), weight = 1.0;",
         golden_uv(ADDR_A), golden_pv(POST_ID),
     );
     assert_eq!(transport.last_query(), expected);
@@ -613,7 +612,7 @@ async fn golden_write_vid_watch_edge() {
     let transport = Arc::clone(&gc.transport);
     gc.write_vid_watch_edge(ADDR_A, POST_ID, EVENT_ID, 60, 0.75).await;
     let expected = format!(
-        "USE theragraph;\n{}\n{}\nUPSERT EDGE ON vid_watch \"user:{ADDR_A}\" -> \"post:{POST_ID}\"\nSET event_id = \"{EVENT_ID}\",\n    watched_at = now(),\n    duration_seconds = duration_seconds + 60,\n    pct_played = sqrt(pct_played * 0.7500),\n    rewatch_count = rewatch_count + 1,\n    weight = 1.0;",
+        "USE theragraph;\n{}\n{}\nUPSERT EDGE ON vid_watch \"user:{ADDR_A}\" -> \"post:{POST_ID}\" SET event_id = \"{EVENT_ID}\", watched_at = now(), duration_seconds = duration_seconds + 60, pct_played = sqrt(pct_played * 0.7500), rewatch_count = rewatch_count + 1, weight = 1.0;",
         golden_uv(ADDR_A), golden_pv(POST_ID),
     );
     assert_eq!(transport.last_query(), expected);
@@ -626,7 +625,7 @@ async fn golden_write_music_creator_affinity() {
     // quality seconds = 100 * 0.5 = 50
     gc.write_music_creator_affinity(ADDR_A, ADDR_B, 100, 0.5).await;
     let expected = format!(
-        "USE theragraph;\n{}\n{}\nUPSERT EDGE ON creator_affinity \"user:{ADDR_A}\" -> \"user:{ADDR_B}\"\nSET total_views = total_views + 1,\n    total_duration_secs = total_duration_secs + 50,\n    affinity_score = 10.0 * (1.0 - exp(-(toFloat(total_duration_secs + 50) / 1800.0))),\n    last_interaction_at = now();",
+        "USE theragraph;\n{}\n{}\nUPSERT EDGE ON creator_affinity \"user:{ADDR_A}\" -> \"user:{ADDR_B}\" SET total_views = total_views + 1, total_duration_secs = total_duration_secs + 50, affinity_score = 10.0 * (1.0 - exp(-(toFloat(total_duration_secs) / 1800.0))), last_interaction_at = now();",
         golden_uv(ADDR_A), golden_uv(ADDR_B),
     );
     assert_eq!(transport.last_query(), expected);
@@ -638,7 +637,7 @@ async fn golden_companion_genre_edge() {
     let transport = Arc::clone(&gc.transport);
     gc.write_companion_preference_edges(ADDR_A, &[], &[7], 0.5, "night").await;
     let expected = format!(
-        "USE theragraph;\n{}UPSERT EDGE ON genre_preference \"user:{ADDR_A}\" -> \"genre:7\" SET source = \"companion\", confidence = CASE WHEN exists(confidence) THEN confidence * 0.7 + 0.5000 * 0.3 ELSE 0.5000 END, updated_at = now();",
+        "USE theragraph;\n{}UPSERT EDGE ON genre_preference \"user:{ADDR_A}\" -> \"genre:7\" SET source = \"companion\", confidence = CASE WHEN updated_at IS NULL THEN 0.5000 ELSE confidence * 0.7 + 0.5000 * 0.3 END, updated_at = now();",
         golden_uv(ADDR_A),
     );
     assert_eq!(transport.last_query(), expected);
@@ -653,7 +652,7 @@ async fn golden_declared_genre_edges() {
     assert_eq!(q.len(), 2, "the all-punctuation slug is skipped");
     for (i, slug) in ["deep-house", "techno"].iter().enumerate() {
         let expected = format!(
-            "USE theragraph;\n{}UPSERT EDGE ON genre_preference \"user:{ADDR_A}\" -> \"genre:{slug}\" SET source = \"declared\", confidence = CASE WHEN exists(confidence) THEN confidence * 0.7 + 1.0 * 0.3 ELSE 1.0 END, updated_at = now();",
+            "USE theragraph;\n{}UPSERT EDGE ON genre_preference \"user:{ADDR_A}\" -> \"genre:{slug}\" SET source = \"declared\", confidence = CASE WHEN updated_at IS NULL THEN 1.0 ELSE confidence * 0.7 + 1.0 * 0.3 END, updated_at = now();",
             golden_uv(ADDR_A),
         );
         assert_eq!(q[i], expected);
@@ -701,4 +700,24 @@ async fn golden_hostile_inputs_emit_nothing() {
     gc.write_companion_preference_edges(bad_addr, &[], &[1], 0.5, "night").await;
     gc.write_genre_preference_edges(bad_addr, &["techno".to_string()]).await;
     assert!(t.queries.lock().unwrap().is_empty(), "{:?}", t.queries.lock().unwrap());
+}
+
+/// NebulaGraph answers an UPDATE of an absent edge with an error. For the served flag that is an
+/// ordinary "never recommended to this person", so it must not open the write breaker.
+#[tokio::test]
+async fn marking_an_absent_edge_served_does_not_open_the_write_breaker() {
+    struct Answers(&'static str);
+    impl GraphTransport for Answers {
+        fn execute(&self, _q: &Stmt) -> impl std::future::Future<Output = Result<String>> + Send {
+            let msg = self.0;
+            async move { anyhow::bail!("Nebula query error: {msg}") }
+        }
+    }
+    for (answer, opens) in [("[ERROR (-1005)]: Storage Error: Vertex or edge not found.", false), ("[ERROR (-1005)]: Storage Error: RPC failure", true)] {
+        let gc = GraphClient::with_transport(Answers(answer));
+        for _ in 0..4 {
+            gc.mark_recommendation_served(ADDR_A, POST_ID).await;
+        }
+        assert_eq!(gc.write_cb.is_open(), opens, "{answer}");
+    }
 }

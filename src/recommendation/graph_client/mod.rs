@@ -412,6 +412,26 @@ impl<T: GraphTransport> GraphClient<T> {
         ).await
     }
 
+    /// `execute_write` for the served flag. NebulaGraph answers an UPDATE of an edge that is not
+    /// there with an error, but here that only means "this work was never recommended to this
+    /// person". It must not count as a graph failure, or three such clicks would open the write
+    /// breaker and stop everyone's follows and likes for 30 seconds.
+    async fn execute_mark_served(&self, query: &Stmt) -> Result<String> {
+        let transport = Arc::clone(&self.transport);
+        let query = query.clone();
+        run_circuit_breaker(
+            &self.write_cb,
+            async move {
+                match transport.execute(&query).await {
+                    Err(e) if e.to_string().contains("edge not found") => Ok(String::new()),
+                    other => other,
+                }
+            },
+            "nebula_writes_total",
+            "nebula_write_errors_total",
+        ).await
+    }
+
     /// Execute a read nGQL query through the read circuit breaker.
     ///
     /// Circuit breaker: opens after 3 consecutive failures; closes on first success.
@@ -664,6 +684,9 @@ mod tests;
 
 #[cfg(test)]
 mod traversal_goldens;
+
+#[cfg(test)]
+mod live_tests;
 
 #[cfg(test)]
 mod erasure_goldens;

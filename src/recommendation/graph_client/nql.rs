@@ -30,7 +30,7 @@ use crate::recommendation::schema_consts::{
     PROP_AFFINITY_SCORE, PROP_CONFIDENCE, PROP_COPIES_MINTED, PROP_MAX_COPIES, PROP_PRICE, PROP_DURATION_SECONDS, PROP_EVENT_ID, PROP_EVENT_TIME,
     PROP_LAST_INTERACTION_AT, PROP_LISTENED_AT, PROP_PCT_PLAYED, PROP_REWATCH_COUNT,
     PROP_SIGNAL_SOURCE, PROP_TIME_CONTEXT, PROP_TOTAL_DURATION_SECS, PROP_TOTAL_VIEWS,
-    PROP_WATCHED_AT, PROP_WEIGHT, SPACE_THERAGRAPH,
+    PROP_UPDATED_AT, PROP_WATCHED_AT, PROP_WEIGHT, SPACE_THERAGRAPH,
 };
 
 /// A user vertex and whether it is already known to exist in the graph.
@@ -95,8 +95,9 @@ enum Set<'a> {
     GeoMean(&'static str, f32),
     /// `{prop} = 1.0`
     One(&'static str),
-    /// `{prop} = 10.0 * (1.0 - exp(-(toFloat({total} + {n}) / 1800.0)))`
-    AffinityDecay { prop: &'static str, total: &'static str, n: u32 },
+    /// `{prop} = 10.0 * (1.0 - exp(-(toFloat({total}) / 1800.0)))`. NebulaGraph applies SET
+    /// clauses in order, so a `total` added to earlier in the list already has the new value.
+    AffinityDecay { prop: &'static str, total: &'static str },
 }
 
 impl Set<'_> {
@@ -108,24 +109,24 @@ impl Set<'_> {
             Set::Incr(p) => format!("{p} = {p} + 1"),
             Set::GeoMean(p, pct) => format!("{p} = sqrt({p} * {pct:.4})"),
             Set::One(p) => format!("{p} = 1.0"),
-            Set::AffinityDecay { prop, total, n } => {
-                format!("{prop} = 10.0 * (1.0 - exp(-(toFloat({total} + {n}) / 1800.0)))")
+            Set::AffinityDecay { prop, total } => {
+                format!("{prop} = 10.0 * (1.0 - exp(-(toFloat({total}) / 1800.0)))")
             }
         }
     }
 }
 
 /// The shared shape of every accumulating edge write:
-/// `USE;\n{src ensure}\n{dst ensure}\nUPSERT EDGE ON {edge} "src" -> "dst"\nSET a,\n    b,...;`
+/// `USE;\n{src ensure}\n{dst ensure}\nUPSERT EDGE ON {edge} "src" -> "dst" SET a, b,...;`
 fn upsert_accumulate(edge: &'static str, src: Endpoint<'_>, dst: Endpoint<'_>, sets: &[Set<'_>]) -> Stmt {
     let clauses: Vec<String> = sets.iter().map(Set::render).collect();
     in_space(&format!(
-        "{}\n{}\nUPSERT EDGE ON {edge} \"{}\" -> \"{}\"\nSET {};",
+        "{}\n{}\nUPSERT EDGE ON {edge} \"{}\" -> \"{}\" SET {};",
         src.ensure(),
         dst.ensure(),
         src.vid(),
         dst.vid(),
-        clauses.join(",\n    "),
+        clauses.join(", "),
     ))
 }
 
@@ -188,7 +189,7 @@ pub(crate) fn creator_affinity(viewer: UserRef<'_>, creator: UserRef<'_>, durati
         &[
             Set::Incr(PROP_TOTAL_VIEWS),
             Set::Add(PROP_TOTAL_DURATION_SECS, duration_secs),
-            Set::AffinityDecay { prop: PROP_AFFINITY_SCORE, total: PROP_TOTAL_DURATION_SECS, n: duration_secs },
+            Set::AffinityDecay { prop: PROP_AFFINITY_SCORE, total: PROP_TOTAL_DURATION_SECS },
             Set::Now(PROP_LAST_INTERACTION_AT),
         ],
     )
@@ -347,6 +348,11 @@ pub(crate) fn delete_bookmarked(user: &ValidAddr, post: &PostId) -> Stmt {
 
 // ── Preference edges ──────────────────────────────────────────────────────────
 
+// All three keep a running confidence: the plain value on a new edge, `old * 0.7 + new * 0.3` on
+// an existing one. NebulaGraph 3.8 refuses `exists(prop)` in an UPSERT, and `confidence` has a
+// schema default, so an absent edge is recognised by `updated_at`: every writer sets it and it
+// has no default. `confidence` must stay BEFORE `updated_at` in the SET list.
+
 /// Companion-signal `style_preference` upsert (EMA confidence, source "companion").
 /// `conf` must already be clamped to 0..=1.
 pub(crate) fn companion_style_preference(user: UserRef<'_>, tag: &StyleTag, conf: f32, ctx: &TimeContext) -> Stmt {
@@ -354,17 +360,17 @@ pub(crate) fn companion_style_preference(user: UserRef<'_>, tag: &StyleTag, conf
     in_space(&format!(
         "{upsert}UPSERT EDGE ON {e_style} \"{usr_vid}\" -> \"{tag_vid}\" \
          SET {p_source} = \"companion\", \
-             {p_confidence} = CASE WHEN exists({p_confidence}) \
-                 THEN {p_confidence} * 0.7 + {conf:.4} * 0.3 \
-                 ELSE {conf:.4} END, \
+             {p_confidence} = CASE WHEN {p_updated_at} IS NULL THEN {conf:.4} \
+                 ELSE {p_confidence} * 0.7 + {conf:.4} * 0.3 END, \
              {p_time_ctx} = \"{time_ctx}\", \
-             updated_at = now();",
+             {p_updated_at} = now();",
         upsert = usr.ensure(),
         e_style = EDGE_STYLE_PREFERENCE,
         usr_vid = usr.vid(),
         tag_vid = tag.vid(),
         p_source = PROP_SIGNAL_SOURCE,
         p_confidence = PROP_CONFIDENCE,
+        p_updated_at = PROP_UPDATED_AT,
         p_time_ctx = PROP_TIME_CONTEXT,
         time_ctx = ctx.as_str(),
     ))
@@ -377,15 +383,15 @@ pub(crate) fn companion_genre_preference(user: UserRef<'_>, genre_id: i32, conf:
     in_space(&format!(
         "{upsert}UPSERT EDGE ON {e_genre} \"{usr_vid}\" -> \"genre:{genre_id}\" \
          SET {p_source} = \"companion\", \
-             {p_confidence} = CASE WHEN exists({p_confidence}) \
-                 THEN {p_confidence} * 0.7 + {conf:.4} * 0.3 \
-                 ELSE {conf:.4} END, \
-             updated_at = now();",
+             {p_confidence} = CASE WHEN {p_updated_at} IS NULL THEN {conf:.4} \
+                 ELSE {p_confidence} * 0.7 + {conf:.4} * 0.3 END, \
+             {p_updated_at} = now();",
         upsert = usr.ensure(),
         e_genre = EDGE_GENRE_PREFERENCE,
         usr_vid = usr.vid(),
         p_source = PROP_SIGNAL_SOURCE,
         p_confidence = PROP_CONFIDENCE,
+        p_updated_at = PROP_UPDATED_AT,
     ))
 }
 
@@ -395,16 +401,16 @@ pub(crate) fn declared_genre_preference(user: UserRef<'_>, slug: &GenreSlug) -> 
     in_space(&format!(
         "{upsert}UPSERT EDGE ON {e_genre} \"{usr_vid}\" -> \"{genre_vid}\" \
          SET {p_source} = \"declared\", \
-             {p_confidence} = CASE WHEN exists({p_confidence}) \
-                 THEN {p_confidence} * 0.7 + 1.0 * 0.3 \
-                 ELSE 1.0 END, \
-             updated_at = now();",
+             {p_confidence} = CASE WHEN {p_updated_at} IS NULL THEN 1.0 \
+                 ELSE {p_confidence} * 0.7 + 1.0 * 0.3 END, \
+             {p_updated_at} = now();",
         upsert = usr.ensure(),
         e_genre = EDGE_GENRE_PREFERENCE,
         usr_vid = usr.vid(),
         genre_vid = slug.vid(),
         p_source = PROP_SIGNAL_SOURCE,
         p_confidence = PROP_CONFIDENCE,
+        p_updated_at = PROP_UPDATED_AT,
     ))
 }
 
@@ -534,18 +540,18 @@ mod tests {
         let post = PostId::parse("p1").unwrap();
         let ev = EventId::parse("e1").unwrap();
         let shape = |q: &str| -> String {
-            // everything between the edge name and the first "SET": "UPSERT EDGE ON x "s" -> "d"\n"
+            // everything between the edge name and the first "SET": "UPSERT EDGE ON x "s" -> "d""
             let i = q.find("UPSERT EDGE ON ").unwrap();
-            let j = q.find("\nSET ").unwrap();
+            let j = q.find(" SET ").unwrap();
             q[i..j].split_whitespace().next().unwrap().to_string() + &q[j..].lines().count().to_string()
         };
         assert!(shape(&view_event((&a, true), (&post, true), &ev, 3)).starts_with("UPSERT"));
         let q = vid_watch((&a, true), (&post, true), &ev, 3, 0.25);
-        assert!(q.ends_with("rewatch_count = rewatch_count + 1,\n    weight = 1.0;"), "{q}");
+        assert!(q.ends_with("rewatch_count = rewatch_count + 1, weight = 1.0;"), "{q}");
         let q = music_listen((&a, true), (&post, true), &ev, 3, 0.25);
         assert!(q.contains("pct_played = sqrt(pct_played * 0.2500)"), "{q}");
         let q = creator_affinity((&a, true), (&b, true), 7);
-        assert!(q.contains("affinity_score = 10.0 * (1.0 - exp(-(toFloat(total_duration_secs + 7) / 1800.0)))"), "{q}");
+        assert!(q.contains("affinity_score = 10.0 * (1.0 - exp(-(toFloat(total_duration_secs) / 1800.0)))"), "{q}");
     }
 
     #[test]
@@ -609,8 +615,8 @@ mod tests {
         let rules: [(&str, &[&str]); 5] = [
             // the string-taking escape hatch is gone for good
             ("raw_write", &["graph_client/nql.rs"]),
-            // only the builders construct a Stmt from built text
-            ("Stmt::built(", &["graph_client/nql.rs", "graph_client/nql_read.rs", "graph_client/stmt.rs"]),
+            // only the builders construct a Stmt from built text (and the live test's own look-ups)
+            ("Stmt::built(", &["graph_client/nql.rs", "graph_client/nql_read.rs", "graph_client/stmt.rs", "graph_client/live_tests.rs"]),
             // only the DLQ replay re-admits stored text
             ("Stmt::from_dlq_row(", &["graph_client/stmt.rs", "recommendation/graph_dlq.rs", "graph_client/nql.rs", "graph_client/erasure_goldens.rs"]),
             // literals: tests and the stmt module only, never production code

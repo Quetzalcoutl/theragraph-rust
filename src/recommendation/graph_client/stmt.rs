@@ -22,8 +22,11 @@ pub struct Stmt(String);
 
 impl Stmt {
     /// The builders' constructor. `pub(super)` = visible inside `graph_client` only.
+    ///
+    /// The builders lay long statements out over several lines, but the console runs every LINE
+    /// it reads as a statement of its own. So this is where one statement becomes one line.
     pub(super) fn built(text: String) -> Self {
-        Self(text)
+        Self(one_line_per_statement(&text))
     }
 
     /// A statement that is a compile-time literal (no interpolation possible).
@@ -53,8 +56,42 @@ impl Stmt {
     /// escape can only come from something else).
     pub fn from_dlq_row(stored: &str) -> Result<Self, DlqRejected> {
         validate_dlq_text(stored)?;
-        Ok(Self(stored.to_string()))
+        // Rows stored before statements were framed one per line may still be multi-line.
+        Ok(Self::built(stored.to_string()))
     }
+}
+
+/// Join every line break (and the indentation after it) that is not right after a `;` into one
+/// space. Breaks between statements stay, and so does everything inside a string literal except
+/// a line break, which would cut the statement in two. The builders never emit a backslash, so a
+/// double quote always opens or closes a literal.
+fn one_line_per_statement(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_str = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' | '\r' if in_str => out.push(' '),
+            '\n' | '\r' => {
+                let between_statements = out.trim_end().is_empty() || out.trim_end().ends_with(';');
+                if between_statements {
+                    out.push(c);
+                } else {
+                    while chars.next_if(|n| n.is_whitespace()).is_some() {}
+                    if !out.ends_with(' ') {
+                        out.push(' ');
+                    }
+                }
+            }
+            _ => {
+                if c == '"' {
+                    in_str = !in_str;
+                }
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 impl Deref for Stmt {
@@ -187,6 +224,19 @@ mod tests {
         for q in all {
             assert!(Stmt::from_dlq_row(&q).is_ok(), "rejected our own statement: {q}");
         }
+    }
+
+    #[test]
+    fn a_statement_is_one_line_and_statements_stay_apart() {
+        let one = |t: &str| Stmt::built(t.to_string()).to_string();
+        assert_eq!(one("USE s;\nGO FROM \"a\" OVER e\n  YIELD dst(edge) AS d\n| LIMIT 5;"), "USE s;\nGO FROM \"a\" OVER e YIELD dst(edge) AS d | LIMIT 5;");
+        // several statements, empty lines and a trailing newline are left alone
+        assert_eq!(one("USE s;\n\n\nDELETE EDGE e \"a\" -> \"b\";\n"), "USE s;\n\n\nDELETE EDGE e \"a\" -> \"b\";\n");
+        // inside a literal: spacing is kept, and neither a `;` nor a line break splits the statement
+        assert_eq!(one("INSERT EDGE c(t) VALUES \"a\" -> \"b\":(\"x;\n   y\");"), "INSERT EDGE c(t) VALUES \"a\" -> \"b\":(\"x;    y\");");
+        // a row the DLQ stored in the old multi-line layout replays as one line
+        let old = format!("{PRE}UPSERT EDGE ON view_event \"user:{A}\" -> \"post:p\"\nSET event_time = now(),\n    duration_seconds = 1;");
+        assert_eq!(Stmt::from_dlq_row(&old).unwrap().lines().count(), 2);
     }
 
     #[test]

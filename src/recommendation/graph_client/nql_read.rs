@@ -20,30 +20,34 @@ pub(crate) fn fof_follow_like(user: &ValidAddr) -> Stmt {
     Stmt::built(format!(
             r#"USE {space};
 GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
-  YIELD dst(edge) AS f_vid
-  ORDER BY {e_follows}.{p_weight} DESC
-  LIMIT 500
+  YIELD dst(edge) AS f_vid, {e_follows}.{p_weight} AS f_weight
+| ORDER BY $-.f_weight DESC
+| LIMIT 500
 | GO 1 STEPS FROM $-.f_vid OVER {e_follows}
   YIELD $-.f_vid AS f_vid, dst(edge) AS fof_vid
-  LIMIT 5000
+| LIMIT 5000
 | GROUP BY $-.fof_vid
   YIELD $-.fof_vid AS fof_vid,
         count(DISTINCT $-.f_vid) AS friend_count
-| ORDER BY friend_count DESC
-  LIMIT 1000
+| ORDER BY $-.friend_count DESC
+| LIMIT 1000
 | GO 1 STEPS FROM $-.fof_vid OVER {e_likes}
   WHERE {e_likes}.{p_rt} != "purchase"
   YIELD $-.fof_vid AS fof_vid, $-.friend_count AS friend_count,
         dst(edge) AS n_vid, {e_likes}.{p_weight} AS w, {e_likes}.{p_liked_at} AS liked_at
-  LIMIT 5000
+| LIMIT 5000
 | GROUP BY $-.n_vid
   YIELD $-.n_vid AS post_id,
-        (count(DISTINCT $-.fof_vid) * 2.0 + sum($-.friend_count) * 1.5)
-            * avg($-.w)
-            * CASE WHEN max($-.liked_at) IS NULL OR max($-.liked_at) > timestamp() THEN 1.0
-               ELSE exp(-1.0 * toFloat(timestamp() - max($-.liked_at)) / 86400.0 / 7.0)
+        count(DISTINCT $-.fof_vid) AS fof_count,
+        sum($-.friend_count) AS friend_paths,
+        avg($-.w) AS avg_weight,
+        max($-.liked_at) AS most_recent
+| YIELD $-.post_id AS post_id,
+        ($-.fof_count * 2.0 + $-.friend_paths * 1.5) * $-.avg_weight
+            * CASE WHEN $-.most_recent IS NULL OR $-.most_recent > timestamp() THEN 1.0
+               ELSE exp(-1.0 * toFloat(timestamp() - $-.most_recent) / 86400.0 / 7.0)
                END AS score
-| ORDER BY score DESC LIMIT 50;"#,
+| ORDER BY $-.score DESC | LIMIT 50;"#,
             space = SPACE_THERAGRAPH,
             addr_vid = addr_vid,
             e_follows = EDGE_FOLLOWS,
@@ -60,15 +64,15 @@ pub(crate) fn fof_view_event(user: &ValidAddr) -> Stmt {
     Stmt::built(format!(
             r#"USE {space};
 GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
-  YIELD dst(edge) AS f_vid
-  ORDER BY {e_follows}.{p_weight} DESC
-  LIMIT 500
+  YIELD dst(edge) AS f_vid, {e_follows}.{p_weight} AS f_weight
+| ORDER BY $-.f_weight DESC
+| LIMIT 500
 | GO 1 STEPS FROM $-.f_vid OVER {e_view_event}
   WHERE {e_view_event}.{p_dur} > 5
   YIELD $-.f_vid AS f_vid, dst(edge) AS n_vid,
         {e_view_event}.{p_dur} AS dur_secs,
         {e_view_event}.{p_event_time} AS etime
-  LIMIT 10000
+| LIMIT 10000
 | GROUP BY $-.n_vid
   YIELD $-.n_vid AS post_id,
         count(DISTINCT $-.f_vid) AS friend_count,
@@ -79,7 +83,7 @@ GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
             * CASE WHEN $-.most_recent_view IS NULL OR $-.most_recent_view > timestamp() THEN 1.0
                ELSE exp(-1.0 * toFloat(timestamp() - $-.most_recent_view) / 86400.0 / 3.0)
                END AS score
-| ORDER BY score DESC LIMIT 50;"#,
+| ORDER BY $-.score DESC | LIMIT 50;"#,
             space = SPACE_THERAGRAPH,
             addr_vid = addr_vid,
             e_follows = EDGE_FOLLOWS,
@@ -97,7 +101,7 @@ pub(crate) fn follows_of(viewer: &ValidAddr) -> Stmt {
             r#"USE {space};
 GO 1 STEPS FROM "{viewer_vid}" OVER {e_follows}
   YIELD dst(edge) AS fid
-  LIMIT 2000;"#,
+| LIMIT 2000;"#,
             space = SPACE_THERAGRAPH,
             viewer_vid = viewer_vid,
             e_follows = EDGE_FOLLOWS,
@@ -114,16 +118,16 @@ pub(crate) fn suggest_followed_by_follows(viewer: &ValidAddr) -> Stmt {
     Stmt::built(format!(
         r#"USE {space};
 GO 1 STEPS FROM "{viewer_vid}" OVER {e_follows}
-  YIELD dst(edge) AS c_vid
-  ORDER BY {e_follows}.{p_weight} DESC
-  LIMIT {fan}
+  YIELD dst(edge) AS c_vid, {e_follows}.{p_weight} AS c_weight
+| ORDER BY $-.c_weight DESC
+| LIMIT {fan}
 | GO 1 STEPS FROM $-.c_vid OVER {e_follows}
   YIELD $-.c_vid AS c_vid, dst(edge) AS cand
-  LIMIT {rows}
+| LIMIT {rows}
 | GROUP BY $-.cand
   YIELD $-.cand AS cand,
         toFloat(count(DISTINCT $-.c_vid)) AS n
-| ORDER BY $-.n DESC, $-.cand ASC LIMIT {cap};"#,
+| ORDER BY $-.n DESC, $-.cand ASC | LIMIT {cap};"#,
         space = SPACE_THERAGRAPH,
         viewer_vid = viewer.vid(),
         e_follows = EDGE_FOLLOWS,
@@ -140,16 +144,16 @@ pub(crate) fn suggest_engaged_by_follows(viewer: &ValidAddr) -> Stmt {
     Stmt::built(format!(
         r#"USE {space};
 GO 1 STEPS FROM "{viewer_vid}" OVER {e_follows}
-  YIELD dst(edge) AS c_vid
-  ORDER BY {e_follows}.{p_weight} DESC
-  LIMIT {fan}
+  YIELD dst(edge) AS c_vid, {e_follows}.{p_weight} AS c_weight
+| ORDER BY $-.c_weight DESC
+| LIMIT {fan}
 | GO 1 STEPS FROM $-.c_vid OVER {e_affinity}
   YIELD $-.c_vid AS c_vid, dst(edge) AS cand
-  LIMIT {rows}
+| LIMIT {rows}
 | GROUP BY $-.cand
   YIELD $-.cand AS cand,
         toFloat(count(DISTINCT $-.c_vid)) AS n
-| ORDER BY $-.n DESC, $-.cand ASC LIMIT {cap};"#,
+| ORDER BY $-.n DESC, $-.cand ASC | LIMIT {cap};"#,
         space = SPACE_THERAGRAPH,
         viewer_vid = viewer.vid(),
         e_follows = EDGE_FOLLOWS,
@@ -167,7 +171,7 @@ pub(crate) fn suggest_followers_of_viewer(viewer: &ValidAddr) -> Stmt {
         r#"USE {space};
 GO 1 STEPS FROM "{viewer_vid}" OVER {e_follows} REVERSELY
   YIELD src(edge) AS cand, 1.0 AS n
-  LIMIT {cap};"#,
+| LIMIT {cap};"#,
         space = SPACE_THERAGRAPH,
         viewer_vid = viewer.vid(),
         e_follows = EDGE_FOLLOWS,
@@ -181,7 +185,7 @@ pub(crate) fn suggest_viewer_engaged(viewer: &ValidAddr) -> Stmt {
         r#"USE {space};
 GO 1 STEPS FROM "{viewer_vid}" OVER {e_affinity}
   YIELD dst(edge) AS cand, 1.0 AS n
-  LIMIT {cap};"#,
+| LIMIT {cap};"#,
         space = SPACE_THERAGRAPH,
         viewer_vid = viewer.vid(),
         e_affinity = EDGE_CREATOR_AFFINITY,
@@ -196,16 +200,16 @@ pub(crate) fn suggest_shared_interests(viewer: &ValidAddr, tag_edge: &'static st
     Stmt::built(format!(
         r#"USE {space};
 GO 1 STEPS FROM "{viewer_vid}" OVER {tag_edge}
-  YIELD dst(edge) AS tag_vid
-  ORDER BY {tag_edge}.{p_conf} DESC
-  LIMIT {tags}
+  YIELD dst(edge) AS tag_vid, {tag_edge}.{p_conf} AS conf
+| ORDER BY $-.conf DESC
+| LIMIT {tags}
 | GO 1 STEPS FROM $-.tag_vid OVER {tag_edge} REVERSELY
   YIELD $-.tag_vid AS tag_vid, src(edge) AS cand
-  LIMIT {rows}
+| LIMIT {rows}
 | GROUP BY $-.cand
   YIELD $-.cand AS cand,
         toFloat(count(DISTINCT $-.tag_vid)) AS n
-| ORDER BY $-.n DESC, $-.cand ASC LIMIT {cap};"#,
+| ORDER BY $-.n DESC, $-.cand ASC | LIMIT {cap};"#,
         space = SPACE_THERAGRAPH,
         viewer_vid = viewer.vid(),
         tag_edge = tag_edge,
@@ -223,14 +227,14 @@ pub(crate) fn creator_audience_follows(creator: &ValidAddr) -> Stmt {
         r#"USE {space};
 GO 1 STEPS FROM "{creator_vid}" OVER {e_creator_affinity} REVERSELY
   YIELD src(edge) AS viewer_vid
-  LIMIT {fan}
+| LIMIT {fan}
 | GO 1 STEPS FROM $-.viewer_vid OVER {e_follows}
   YIELD $-.viewer_vid AS src_vid, dst(edge) AS cand
-  LIMIT {rows}
+| LIMIT {rows}
 | GROUP BY $-.cand
   YIELD $-.cand AS cand,
         toFloat(count(DISTINCT $-.src_vid)) AS n
-| ORDER BY $-.n DESC, $-.cand ASC LIMIT {cap};"#,
+| ORDER BY $-.n DESC, $-.cand ASC | LIMIT {cap};"#,
         space = SPACE_THERAGRAPH,
         creator_vid = creator.vid(),
         e_creator_affinity = EDGE_CREATOR_AFFINITY,
@@ -256,11 +260,11 @@ pub(crate) fn fof_simple(
             r#"USE {space};
 GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
   YIELD dst(edge) AS f_vid
-  LIMIT 200
+| LIMIT 200
 | GO 1 STEPS FROM $-.f_vid OVER {edge_type}
   YIELD $-.f_vid AS f_vid, dst(edge) AS n_vid,
         {edge_type}.{ts_prop} AS {ts_alias}
-  LIMIT 5000
+| LIMIT 5000
 | GROUP BY $-.n_vid
   YIELD $-.n_vid AS post_id,
         count(DISTINCT $-.f_vid) AS friend_count,
@@ -270,7 +274,7 @@ GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
             * CASE WHEN $-.most_recent IS NULL OR $-.most_recent > timestamp() THEN 1.0
                ELSE exp(-1.0 * toFloat(timestamp() - $-.most_recent) / 86400.0 / {hl})
                END AS score
-| ORDER BY score DESC LIMIT 50;"#,
+| ORDER BY $-.score DESC | LIMIT 50;"#,
             space     = SPACE_THERAGRAPH,
             e_follows = EDGE_FOLLOWS,
             edge_type = edge_type,
@@ -287,8 +291,8 @@ pub(crate) fn style_preferences(user: &ValidAddr) -> Stmt {
             r#"USE {space};
 GO FROM "{addr_vid}" OVER {e_style}
   YIELD dst(edge) AS tag_vid, {e_style}.{p_conf} AS conf
-| ORDER BY conf DESC
-  LIMIT 50;"#,
+| ORDER BY $-.conf DESC
+| LIMIT 50;"#,
             space = SPACE_THERAGRAPH,
             addr_vid = addr_vid,
             e_style = EDGE_STYLE_PREFERENCE,
@@ -303,8 +307,8 @@ pub(crate) fn genre_preferences(user: &ValidAddr) -> Stmt {
             r#"USE {space};
 GO FROM "{addr_vid}" OVER {e_genre}
   YIELD dst(edge) AS genre_vid, {e_genre}.{p_conf} AS conf
-| ORDER BY conf DESC
-  LIMIT 50;"#,
+| ORDER BY $-.conf DESC
+| LIMIT 50;"#,
             space = SPACE_THERAGRAPH,
             addr_vid = addr_vid,
             e_genre = EDGE_GENRE_PREFERENCE,
@@ -377,7 +381,7 @@ pub(crate) fn declared_genre_slugs(user: &ValidAddr) -> Stmt {
     let usr_vid = user.vid();
     Stmt::built(format!(
         "USE {space};\nGO FROM \"{usr_vid}\" OVER {e} WHERE {e}.{src} == \"declared\" \
-         YIELD dst(edge) AS genre_vid, {e}.{conf} AS conf\n| ORDER BY conf DESC\n  LIMIT 50;",
+         YIELD dst(edge) AS genre_vid, {e}.{conf} AS conf\n| ORDER BY $-.conf DESC\n| LIMIT 50;",
         space = SPACE_THERAGRAPH,
         e = EDGE_GENRE_PREFERENCE,
         src = PROP_SIGNAL_SOURCE,
@@ -525,17 +529,7 @@ mod suggest_tests {
     fn follows_of_follows_shape() {
         let q = suggest_followed_by_follows(&addr());
         assert_eq!(q.as_str(), r####"USE theragraph;
-GO 1 STEPS FROM "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" OVER follows
-  YIELD dst(edge) AS c_vid
-  ORDER BY follows.weight DESC
-  LIMIT 200
-| GO 1 STEPS FROM $-.c_vid OVER follows
-  YIELD $-.c_vid AS c_vid, dst(edge) AS cand
-  LIMIT 5000
-| GROUP BY $-.cand
-  YIELD $-.cand AS cand,
-        toFloat(count(DISTINCT $-.c_vid)) AS n
-| ORDER BY $-.n DESC, $-.cand ASC LIMIT 400;"####);
+GO 1 STEPS FROM "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" OVER follows YIELD dst(edge) AS c_vid, follows.weight AS c_weight | ORDER BY $-.c_weight DESC | LIMIT 200 | GO 1 STEPS FROM $-.c_vid OVER follows YIELD $-.c_vid AS c_vid, dst(edge) AS cand | LIMIT 5000 | GROUP BY $-.cand YIELD $-.cand AS cand, toFloat(count(DISTINCT $-.c_vid)) AS n | ORDER BY $-.n DESC, $-.cand ASC | LIMIT 400;"####);
     }
 
     #[test]
@@ -551,7 +545,7 @@ GO 1 STEPS FROM "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" OVER follows
         }
         for q in [suggest_followed_by_follows(&addr()), suggest_engaged_by_follows(&addr()),
                   suggest_shared_interests(&addr(), EDGE_STYLE_PREFERENCE), creator_audience_follows(&addr())] {
-            assert!(q.as_str().contains("ORDER BY $-.n DESC, $-.cand ASC LIMIT 400"));
+            assert!(q.as_str().contains("ORDER BY $-.n DESC, $-.cand ASC | LIMIT 400"));
         }
     }
 
@@ -561,24 +555,24 @@ GO 1 STEPS FROM "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" OVER follows
         assert!(f.as_str().contains("OVER follows REVERSELY"));
         assert!(f.as_str().contains("src(edge) AS cand, 1.0 AS n"));
         let e = suggest_viewer_engaged(&addr());
-        assert!(e.as_str().contains("OVER creator_affinity\n"));
+        assert!(e.as_str().contains("OVER creator_affinity YIELD"));
         assert!(!e.as_str().contains("REVERSELY"));
     }
 
     #[test]
     fn interests_walk_back_from_the_tags_only() {
         let g = suggest_shared_interests(&addr(), EDGE_GENRE_PREFERENCE);
-        assert!(g.as_str().contains("OVER genre_preference\n"));
+        assert!(g.as_str().contains("OVER genre_preference YIELD"));
         assert!(g.as_str().contains("OVER genre_preference REVERSELY"));
-        assert!(g.as_str().contains("LIMIT 20\n"));
-        assert!(g.as_str().contains("LIMIT 3000\n"));
+        assert!(g.as_str().contains("| LIMIT 20 |"));
+        assert!(g.as_str().contains("| LIMIT 3000 |"));
     }
 
     #[test]
     fn audience_signal_is_capped() {
         let q = creator_audience_follows(&addr());
-        assert!(q.as_str().contains("LIMIT 300\n"));
-        assert!(q.as_str().contains("LIMIT 10000\n"));
+        assert!(q.as_str().contains("| LIMIT 300 |"));
+        assert!(q.as_str().contains("| LIMIT 10000 |"));
     }
 
     #[test]
