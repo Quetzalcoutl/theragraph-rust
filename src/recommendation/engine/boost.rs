@@ -49,16 +49,22 @@ const GENRE_PREF_WEIGHT: f32 = 0.10;
 
 // ── Boost application ─────────────────────────────────────────────────────────
 
-/// Accumulate FoF scores from one cache bucket into the boost map.
-///
-/// Caps each raw score at 1.0 before applying the weight — Nebula returns
-/// power-law distributed composite scores (e.g. 200.0 for viral posts), so
-/// uncapped values would clamp every top item to 1.0 and destroy rank ordering.
+/// How strong one bucket's score is, in 0..1, on a curve that never goes flat: `one` (what a single
+/// friend doing it once, today, scores in that bucket) gives 0.5, and more friends or fresher
+/// actions always give more. A hard cap at 1.0 stood here; one friend's purchase stayed above it
+/// for a month, so its age and the number of friends made no difference.
 #[inline]
-fn accumulate_fof(map: &mut HashMap<Box<str>, f32>, scores: Option<Box<[(Box<str>, f32)]>>, weight: f32) {
+fn strength(score: f32, one: f32) -> f32 {
+    let s = score.max(0.0);
+    s / (s + one)
+}
+
+/// Accumulate FoF scores from one cache bucket into the boost map.
+#[inline]
+fn accumulate_fof(map: &mut HashMap<Box<str>, f32>, scores: Option<Box<[(Box<str>, f32)]>>, weight: f32, one: f32) {
     if let Some(scores) = scores {
         for (id, s) in scores {
-            *map.entry(id).or_insert(0.0) += weight * s.min(1.0);
+            *map.entry(id).or_insert(0.0) += weight * strength(s, one);
         }
     }
 }
@@ -88,13 +94,13 @@ pub(crate) async fn apply_cache_boosts(
     );
 
     let mut boost_map: HashMap<Box<str>, f32> = HashMap::new();
-    accumulate_fof(&mut boost_map, fof_opt,      FOF_FOLLOW_WEIGHT);
-    accumulate_fof(&mut boost_map, view_opt,     FOF_VIEW_WEIGHT);
-    accumulate_fof(&mut boost_map, comment_opt,  FOF_COMMENT_WEIGHT);
-    accumulate_fof(&mut boost_map, purchase_opt, FOF_PURCHASE_WEIGHT);
-    accumulate_fof(&mut boost_map, share_opt,    FOF_SHARE_WEIGHT);
-    accumulate_fof(&mut boost_map, bookmark_opt, FOF_BOOKMARK_WEIGHT);
-    accumulate_fof(&mut boost_map, vid_opt,     FOF_VID_WEIGHT);
+    accumulate_fof(&mut boost_map, fof_opt,      FOF_FOLLOW_WEIGHT, 3.5);
+    accumulate_fof(&mut boost_map, view_opt,     FOF_VIEW_WEIGHT, 1.0);
+    accumulate_fof(&mut boost_map, comment_opt,  FOF_COMMENT_WEIGHT, 1.0);
+    accumulate_fof(&mut boost_map, purchase_opt, FOF_PURCHASE_WEIGHT, 3.0);
+    accumulate_fof(&mut boost_map, share_opt,    FOF_SHARE_WEIGHT, 1.5);
+    accumulate_fof(&mut boost_map, bookmark_opt, FOF_BOOKMARK_WEIGHT, 1.2);
+    accumulate_fof(&mut boost_map, vid_opt,     FOF_VID_WEIGHT, 2.0);
 
     if !boost_map.is_empty() {
         let mut fof_changed = false;
@@ -355,6 +361,16 @@ mod friend_boost_tests {
         }
     }
 
+    /// More friends count more, an older action counts less, and neither ever stops counting.
+    #[test]
+    fn strength_grows_with_friends_and_fades_with_age() {
+        let purchase = |friends: f32, days: f32| strength(friends * 3.0 * (-days / 30.0f32).exp(), 3.0);
+        assert!((purchase(1.0, 0.0) - 0.5).abs() < 1e-6);
+        assert!(purchase(1.0, 0.0) > purchase(1.0, 7.0) && purchase(1.0, 7.0) > purchase(1.0, 30.0));
+        assert!(purchase(1.0, 0.0) < purchase(2.0, 0.0) && purchase(50.0, 0.0) < purchase(200.0, 0.0));
+        assert!(purchase(1e9, 0.0) <= 1.0 && strength(-1.0, 1.0) == 0.0);
+    }
+
     // Live (runs only with REDIS_URL): the whole way from the graph's answer, through the cache, to the
     // feed. The graph says `post:<id>` and the feed `<id>`; when they do not meet, friends change nothing.
     #[tokio::test]
@@ -373,6 +389,6 @@ mod friend_boost_tests {
         cache.delete_fof_all(&addr).await;
 
         assert_eq!(feed[0].nft_id.as_ref(), bought, "the friend's purchase did not lift the work");
-        assert!((feed[0].score - 0.60).abs() < 1e-5 && feed[1].score == 0.50, "{} / {}", feed[0].score, feed[1].score);
+        assert!((feed[0].score - 0.525).abs() < 1e-5 && feed[1].score == 0.50, "{} / {}", feed[0].score, feed[1].score);
     }
 }
