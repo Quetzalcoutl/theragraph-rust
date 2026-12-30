@@ -477,7 +477,7 @@ pub(super) async fn forget_user(
     if let Some(cache) = state.engine.cache() {
         cache.delete_genre_preferences(user.as_str()).await;
         cache.delete_following(user.as_str()).await;
-        cache.delete_fof_all(user.as_str()).await;
+        cache.delete_friend_scores(user.as_str()).await;
     }
     crate::recommendation::recorder::purge_user_recommendation_caches(&state.pool, state.engine.cache(), user.as_str()).await;
     if forgotten { Ok(StatusCode::NO_CONTENT) } else { Err(StatusCode::SERVICE_UNAVAILABLE.into()) }

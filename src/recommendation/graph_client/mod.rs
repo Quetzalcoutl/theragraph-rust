@@ -37,32 +37,12 @@ pub use stmt::Stmt;
 /// Uses `async_trait` (already a workspace dependency) for object safety.
 #[async_trait::async_trait]
 pub trait GraphTraversal: Send + Sync {
-    /// Return ranked friend-of-friend candidate NFTs for `user_address` via likes.
-    async fn get_fof_recommendations(&self, user_address: &str) -> Vec<(String, f64)>;
-    /// Return ranked FoF candidates via dwell-time (view_event edges).
-    async fn get_view_event_fof_recommendations(&self, user_address: &str) -> Vec<(String, f64)>;
-    /// Return ranked FoF candidates via comments_on edges.
-    /// Comments signal the highest intent — a friend who typed about content
-    /// is a stronger recommendation signal than a passive like.
-    async fn get_comment_fof_recommendations(&self, user_address: &str) -> Vec<(String, f64)>;
-    /// Return ranked FoF candidates via the dedicated `purchases` edge (migration 15).
-    /// Purchases are the strongest economic intent signal: 30-day half-life, 3× score weight.
-    async fn get_purchase_fof_recommendations(&self, user_address: &str) -> Vec<(String, f64)>;
-    /// Return ranked FoF candidates via the `shared` edge (migration 009).
-    /// Shares are the strongest social broadcast signal: 15-day half-life, 1.5× score weight.
-    /// A user who shared content is explicitly recommending it to their network.
-    async fn get_shared_fof_recommendations(&self, user_address: &str) -> Vec<(String, f64)>;
-    /// Return ranked FoF candidates via the `bookmarked` edge.
-    /// Bookmarks are a strong private save-for-later signal: 10-day half-life, 1.2× score weight.
-    /// Unlike shares, bookmarks are private — they reflect genuine personal interest without social incentive.
-    async fn get_bookmark_fof_recommendations(&self, user_address: &str) -> Vec<(String, f64)>;
-    /// Return ranked FoF candidates via the `vid_watch` edge.
-    /// Video watch is a strong completion-quality signal: 14-day half-life, 2.0× score weight.
-    /// Weighted above view_event (passive scroll) and below purchase (economic commitment).
-    async fn get_vid_watch_fof_recommendations(&self, user_address: &str) -> Vec<(String, f64)>;
+    /// Read what this person's friends did and store what it adds to each work's score (see
+    /// `friends`), so the feeds find it. Returns the same list, strongest first.
+    async fn refresh_friend_scores(&self, user_address: &str) -> Vec<(String, f32)>;
     /// Return this user's style_preference edges (companion chat signal) as
     /// tag → confidence. Pre-warmed into Redis by the same background update
-    /// cycle as the FoF buckets; `apply_cache_boosts` reads the Redis cache
+    /// cycle as the friend scores; `apply_cache_boosts` reads the Redis cache
     /// directly rather than calling this on the request path.
     async fn get_style_preferences(&self, user_address: &str) -> HashMap<Box<str>, f32>;
     /// Return this user's genre_preference edges (declared listener taste, up
@@ -281,47 +261,6 @@ impl GraphClient<DynGraphTransport> {
     }
 }
 
-/// Which FoF edge-type bucket a traversal belongs to.
-///
-/// Passed to `GraphClient::fof_traverse` to select the correct Redis cache slot.
-/// `pub(crate)` so `cache.rs` can use a single `get_fof_recs(bucket, addr)` /
-/// `set_fof_recs(bucket, addr, recs)` pair instead of 12 named methods.
-#[derive(Copy, Clone)]
-pub(crate) enum FofBucket { FollowLike, ViewEvent, Comment, Purchase, Share, Bookmark, VidWatch }
-
-impl FofBucket {
-    /// Redis key prefix for this bucket — single source of truth shared by
-    /// `CacheKey::fof_bucket` and the old per-bucket prefix constants.
-    ///
-    /// Bumped to v2 (session U2026-09-04): wire format changed JSON → MessagePack,
-    /// see the version-bump note on `PREFIX_FEATURES` in cache/keys.rs.
-    pub(crate) fn prefix(self) -> &'static str {
-        match self {
-            FofBucket::FollowLike => "rec:fof:v2:",
-            FofBucket::ViewEvent  => "rec:fof_view:v2:",
-            FofBucket::Comment    => "rec:fof_comment:v2:",
-            FofBucket::Purchase   => "rec:fof_purchase:v2:",
-            FofBucket::Share      => "rec:fof_share:v2:",
-            FofBucket::Bookmark   => "rec:fof_bookmark:v2:",
-            FofBucket::VidWatch  => "rec:fof_vid:v2:",
-        }
-    }
-
-    /// All bucket variants in definition order — used by `delete_fof_all`
-    /// so the invalidation list can never silently miss a new bucket.
-    pub(crate) fn all() -> &'static [FofBucket] {
-        &[
-            FofBucket::FollowLike,
-            FofBucket::ViewEvent,
-            FofBucket::Comment,
-            FofBucket::Purchase,
-            FofBucket::Share,
-            FofBucket::Bookmark,
-            FofBucket::VidWatch,
-        ]
-    }
-}
-
 impl<T: GraphTransport> GraphClient<T> {
     pub fn with_transport(transport: T) -> Self {
         Self {
@@ -442,43 +381,13 @@ impl<T: GraphTransport> GraphClient<T> {
 /// The implementation delegates to the inherent `GraphClient` methods and
 /// swallows errors into an empty `Vec` — the trait contract permits this so
 /// callers don't have to handle `Result`.
-
-/// Collapse a `Result<Vec<(String,f64)>>` to `Vec` with a warning on error.
-/// Used by every FOF/suggestion delegation method below.
-fn unwrap_fof(result: Result<Vec<(String, f64)>>, op: &'static str) -> Vec<(String, f64)> {
-    match result {
-        Ok(v) => v,
-        Err(e) => { warn!("GraphTraversal::{op} failed: {e}"); Vec::new() }
-    }
-}
-
 #[async_trait::async_trait]
 impl<T: GraphTransport + 'static> GraphTraversal for GraphClient<T> {
-    async fn get_fof_recommendations(&self, user_address: &str) -> Vec<(String, f64)> {
-        unwrap_fof(GraphClient::get_fof_recommendations(self, user_address).await, "get_fof_recommendations")
-    }
-
-    async fn get_view_event_fof_recommendations(&self, user_address: &str) -> Vec<(String, f64)> {
-        unwrap_fof(GraphClient::get_view_event_fof_recommendations(self, user_address).await, "get_view_event_fof")
-    }
-
-    async fn get_comment_fof_recommendations(&self, user_address: &str) -> Vec<(String, f64)> {
-        unwrap_fof(GraphClient::get_comment_fof_recommendations(self, user_address).await, "get_comment_fof")
-    }
-
-    async fn get_purchase_fof_recommendations(&self, user_address: &str) -> Vec<(String, f64)> {
-        unwrap_fof(GraphClient::get_purchase_fof_recommendations(self, user_address).await, "get_purchase_fof")
-    }
-
-    async fn get_shared_fof_recommendations(&self, user_address: &str) -> Vec<(String, f64)> {
-        unwrap_fof(GraphClient::get_shared_fof_recommendations(self, user_address).await, "get_shared_fof")
-    }
-
-    async fn get_bookmark_fof_recommendations(&self, user_address: &str) -> Vec<(String, f64)> {
-        unwrap_fof(GraphClient::get_bookmark_fof_recommendations(self, user_address).await, "get_bookmark_fof")
-    }
-    async fn get_vid_watch_fof_recommendations(&self, user_address: &str) -> Vec<(String, f64)> {
-        unwrap_fof(GraphClient::get_vid_watch_fof_recommendations(self, user_address).await, "get_vid_watch_fof")
+    async fn refresh_friend_scores(&self, user_address: &str) -> Vec<(String, f32)> {
+        match GraphClient::refresh_friend_scores(self, user_address).await {
+            Ok(v) => v,
+            Err(e) => { warn!("GraphTraversal::refresh_friend_scores failed: {e}"); Vec::new() }
+        }
     }
 
     async fn get_style_preferences(&self, user_address: &str) -> HashMap<Box<str>, f32> {

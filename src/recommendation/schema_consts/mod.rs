@@ -87,8 +87,7 @@ pub fn parse_schema_version_table(output: &str) -> Option<u32> {
 
 pub const EDGE_FOLLOWS: &str = "follows";
 pub const EDGE_LIKES: &str = "likes";
-/// Dedicated purchases edge (migration 15). Enables storaged-level selectivity
-/// in get_purchase_fof_recommendations — no graphd-side WHERE filter needed.
+/// Dedicated purchases edge (migration 15), read by `nql_read::friend_actions`.
 /// Schema: (event_id string, purchased_at timestamp, weight double DEFAULT 2.0).
 pub const EDGE_PURCHASES: &str = "purchases";
 pub const EDGE_VIEW_EVENT: &str = "view_event";
@@ -301,8 +300,7 @@ pub fn vid_post(id: &str) -> String {
 // NEBULA-002 / POOL-003 / TAG-S29-06: rank must derive deterministically from
 // event_id so replaying the same event writes the same rank — INSERT EDGE at
 // the same (src, dst, type, rank) tuple is idempotent, and Kafka retries don't
-// create duplicate comment edges that corrupt comment_count aggregation in
-// get_comment_fof_recommendations.
+// create duplicate comment edges.
 //
 // graph_client.rs's write_comments_on and graph_sync.rs's inner_sync_comment
 // each hand-derived this independently and drifted: the graph_client.rs copy

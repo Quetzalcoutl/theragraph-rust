@@ -42,7 +42,7 @@ impl<T: GraphTransport> GraphClient<T> {
             cache.delete_following(follower.as_str()).await;
             cache.delete_user_prefs(follower.as_str()).await;
             cache.delete_recommendations(follower.as_str()).await;
-            cache.delete_fof_all(follower.as_str()).await;
+            cache.delete_friend_scores(follower.as_str()).await;
             cache.delete_user_suggestions(follower.as_str(), followee.as_str()).await;
         }
         self.mark_vertices_seen(fwr_vid, fwe_vid);
@@ -66,7 +66,7 @@ impl<T: GraphTransport> GraphClient<T> {
             cache.delete_following(follower.as_str()).await;
             cache.delete_user_prefs(follower.as_str()).await;
             cache.delete_recommendations(follower.as_str()).await;
-            cache.delete_fof_all(follower.as_str()).await;
+            cache.delete_friend_scores(follower.as_str()).await;
             cache.delete_user_suggestions(follower.as_str(), followee.as_str()).await;
         }
     }
@@ -422,7 +422,7 @@ impl<T: GraphTransport> GraphClient<T> {
     /// Write a dedicated `purchases` edge (migration 15).
     ///
     /// Separate from `write_likes_edge` so the purchases edge type carries only
-    /// purchase events and `get_purchase_fof_recommendations` can traverse it at
+    /// purchase events and `the friends read` can traverse it at
     /// storaged level without a graphd-side WHERE filter on reaction_type.
     ///
     /// Best-effort: never propagates errors to the caller.

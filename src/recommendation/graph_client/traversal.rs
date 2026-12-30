@@ -2,38 +2,14 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use tracing::warn;
 
-use super::{nql_read, GraphClient, GraphTransport, FofBucket, Stmt};
+use super::{nql_read, GraphClient, GraphTransport, Stmt};
 use crate::recommendation::cache::RecCache;
 use crate::recommendation::follow_suggestions::{self, rank_suggestions, RankedSuggestion, SuggestionSignals};
+use crate::recommendation::friends::friend_scores;
 use crate::recommendation::graph_transport::parse_nebula_table;
 use crate::recommendation::schema_consts::{
     ValidAddr, EDGE_GENRE_PREFERENCE, EDGE_STYLE_PREFERENCE,
-    EDGE_PURCHASES, EDGE_COMMENTS_ON, EDGE_BOOKMARKED, EDGE_SHARED, EDGE_VID_WATCH,
-    PROP_COMMENTED_AT, PROP_PURCHASED_AT, PROP_SHARED_AT, PROP_BOOKMARKED_AT, PROP_WATCHED_AT,
 };
-
-const COUNT_EXTRA_AGG: &str = "        count($-.f_vid) AS interaction_count,\n";
-const COUNT_SCORE_EXPR: &str = "toFloat($-.interaction_count) * toFloat($-.friend_count)";
-
-/// Score formula variants for `fof_traverse_simple`.
-enum FofSimpleScore {
-    /// score = friend_count × multiplier × exp(-age/hl)
-    Weighted(f64),
-    /// score = interaction_count × friend_count × exp(-age/hl)
-    /// (comment-style: interaction_count = count of edge rows, friend_count = count of distinct friends)
-    CountWeighted,
-}
-
-/// Configuration for the parameterised simple-score FoF helper.
-struct FofSimpleConfig {
-    fn_name:   &'static str,
-    edge_type: &'static str,
-    ts_prop:   &'static str,
-    ts_alias:  &'static str,
-    half_life: f64,
-    score:     FofSimpleScore,
-    bucket:    FofBucket,
-}
 
 /// Normalize `raw` to lowercase hex, then validate with `is_safe_address`.
 ///
@@ -73,93 +49,21 @@ impl<T: GraphTransport> GraphClient<T> {
         Ok(result)
     }
 
-    /// Scaffold shared by the FoF methods: ask the graph, then store the answer in the per-user
-    /// bucket slot the feeds read.
+    /// Ask the graph what this person's friends did, and store what it adds to each work's score in
+    /// the slot the feeds read.
     ///
     /// It never answers from that slot. Its one caller is the hourly update job, and the slot
     /// outlives the hour, so reading it first would hand the job its own previous answer and the
     /// friend signals would then expire without a refresh. A failed read stores nothing: the last
     /// good answer stays until it expires.
-    pub(super) async fn fof_traverse(
-        &self,
-        user_address: &str,
-        query: &Stmt,
-        bucket: FofBucket,
-    ) -> Result<Vec<(String, f64)>> {
-        let output = self.execute_query(query).await?;
-        // The graph names a work `post:<id>`; everything that reads these scores (the cache, the
-        // feed's boost) knows it as `<id>`.
-        let results: Vec<(String, f64)> = parse_nebula_table(&output, 1, 2)
-            .into_iter()
-            .filter_map(|(vid, score)| vid.strip_prefix("post:").map(|id| (id.to_owned(), score)))
-            .collect();
+    pub async fn refresh_friend_scores(&self, user_address: &str) -> Result<Vec<(String, f32)>> {
+        let user = checked_address(user_address, "refresh_friend_scores")?;
+        let answer = self.execute_query(&nql_read::friend_actions(&user)).await?;
+        let scores = friend_scores(&answer, chrono::Utc::now().timestamp());
         if let Some(ref cache) = self.cache {
-            cache.set_fof_recs(bucket, user_address, &results).await;
+            cache.set_friend_scores(user.as_str(), &scores).await;
         }
-        Ok(results)
-    }
-
-    /// ByteGraph FoF traversal — friends-of-friends who liked the same content.
-    ///
-    /// Changji Li / Hongzhi Chen pattern: multi-hop walk + temporal decay scoring.
-    /// Score = (fof_count × 2 + friend_count × 1.5) × avg_engagement × exp(-age_days/7)
-    ///
-    /// Per-signal exponential decay: likes use a 7-day half-life. A like from 7 days ago
-    /// retains e^(-1) ≈ 37% signal weight; harmonic decay gave ~12.5% by comparison,
-    /// making the like queue fade too fast. ByteDance/TikTok tuning: purchases 30d,
-    /// likes 7d, views 3d, comments 14d — each matched to the real-world shelf life
-    /// of that intent signal.
-    pub async fn get_fof_recommendations(&self, user_address: &str) -> Result<Vec<(String, f64)>> {
-        let user = checked_address(user_address, "get_fof_recommendations")?;
-        let user_address = user.as_str();
-
-        // P3-03: collapse (fof, f) pairs → (fof, friend_count) BEFORE the LIMIT.
-        // The old query carried pairs across LIMIT 1000, so a popular fof reached by
-        // 10 friends consumed 10 slots and crowded out other fof vertices entirely.
-        // avg(l.weight) over the truncated set was then biased toward fof with many friends.
-        // Now LIMIT 1000 is on unique fof vertices; friend_count is pre-aggregated.
-        // FOF-GO-001: replaced 3-hop MATCH with GO FROM pipe chain.
-        // MATCH invokes the property-index planner on every hop even when the
-        // source VID is fully known.  GO FROM uses a direct VID-indexed edge
-        // scan and is 3-5× faster for known-VID traversals (Vesoft benchmark).
-        // friend_count survives the third hop via the $- carry-through pattern.
-        // Note: purchase likes (reaction_type="purchase") are excluded here via
-        // WHERE != "purchase" to prevent double-counting with get_purchase_fof_recommendations.
-        // Migration 15 writes purchases to both `likes` (with reaction_type="purchase")
-        // and the dedicated `purchases` edge type. Without this filter, a purchase is
-        // boosted once by get_fof_recommendations and again by get_purchase_fof_recommendations,
-        // producing ~2× the intended purchase weight in apply_cache_boosts.
-        // Long-term: backfill + delete reaction_type="purchase" rows from `likes`.
-        let query = nql_read::fof_follow_like(&user);
-
-        self.fof_traverse(user_address, &query, FofBucket::FollowLike).await
-    }
-
-    /// Dwell-weighted FoF — traverses view_event edges instead of likes.
-    ///
-    /// Content your friends watched for a long time is a stronger signal than
-    /// a like (which takes one tap). Score weights dwell time exponentially:
-    /// 30s view > 10 quick likes in terms of prediction quality.
-    ///
-    /// 3-day exponential half-life: views are ephemeral — content you watched
-    /// three days ago is no longer in active consideration. ByteGraph signal
-    /// shelf life: view=3d is the shortest decay, matched to session-length browsing.
-    pub async fn get_view_event_fof_recommendations(
-        &self,
-        user_address: &str,
-    ) -> Result<Vec<(String, f64)>> {
-        let user = checked_address(user_address, "get_view_event_fof_recommendations")?;
-        let user_address = user.as_str();
-
-        // FOF-GO-002: replaced 2-hop MATCH with GO FROM pipe chain.
-        // NOTE: GO WHERE on edge properties is evaluated at graphd, NOT storaged.
-        // view_event_duration_idx (migration 06) is only consumed by LOOKUP ON,
-        // not by GO FROM — storaged deserializes and ships all edges to graphd,
-        // which then applies the WHERE filter. The filter still reduces result set
-        // size for downstream stages, but does not avoid edge deserialization.
-        let query = nql_read::fof_view_event(&user);
-
-        self.fof_traverse(user_address, &query, FofBucket::ViewEvent).await
+        Ok(scores)
     }
 
     /// Follow suggestions from the VIEWER'S OWN graph (design and scoring: see
@@ -234,127 +138,6 @@ impl<T: GraphTransport> GraphClient<T> {
                 Vec::new()
             }
         }
-    }
-
-    /// Parameterised scaffold shared by comment/purchase/share/bookmark FoF methods.
-    ///
-    /// All four follow the same pipe structure:
-    ///   follows LIMIT 200 → signal_edge LIMIT 5000 → GROUP BY → score → ORDER LIMIT 50
-    ///
-    /// Score formula is determined by `FofSimpleScore`:
-    ///   Weighted(m)    → friend_count × m × exp(-age/hl)
-    ///   CountWeighted  → interaction_count × friend_count × exp(-age/hl)
-    async fn fof_traverse_simple(
-        &self,
-        user_address: &str,
-        cfg: FofSimpleConfig,
-    ) -> Result<Vec<(String, f64)>> {
-        let user = checked_address(user_address, cfg.fn_name)?;
-        let addr = user.as_str();
-
-        // Deferred binding holds the heap-allocated String for the Weighted branch;
-        // CountWeighted borrows static consts — zero intermediate allocation.
-        let weighted_score_buf;
-        let (extra_agg, score_expr): (&str, &str) = match cfg.score {
-            FofSimpleScore::Weighted(m) => {
-                weighted_score_buf = format!("toFloat($-.friend_count) * {m}");
-                ("", &weighted_score_buf)
-            }
-            FofSimpleScore::CountWeighted => (COUNT_EXTRA_AGG, COUNT_SCORE_EXPR),
-        };
-
-        let query = nql_read::fof_simple(&user, cfg.edge_type, cfg.ts_prop, cfg.ts_alias, cfg.half_life, extra_agg, score_expr);
-
-        self.fof_traverse(addr, &query, cfg.bucket).await
-    }
-
-    /// Comment-weighted FoF. Score = comment_count × friend_count × exp(-age/14d).
-    ///
-    /// 14-day half-life: composing text is deliberate engagement — decays slower than
-    /// a passive view (3d) or single-tap like (7d).
-    /// MIGRATION note: FOF-GO-003 replaced 2-hop MATCH with GO FROM pipe — ~1.2 MB
-    /// fewer intermediate bytes per query at the 5000-edge limit.
-    pub async fn get_comment_fof_recommendations(&self, user_address: &str) -> Result<Vec<(String, f64)>> {
-        self.fof_traverse_simple(user_address, FofSimpleConfig {
-            fn_name:   "get_comment_fof_recommendations",
-            edge_type: EDGE_COMMENTS_ON,
-            ts_prop:   PROP_COMMENTED_AT,
-            ts_alias:  "commented_at",
-            half_life: 14.0,
-            score:     FofSimpleScore::CountWeighted,
-            bucket:    FofBucket::Comment,
-        }).await
-    }
-
-    /// Purchase-weighted FoF. Score = friend_count × 3.0 × exp(-age/30d).
-    ///
-    /// 30-day half-life: ownership persists. 3× multiplier: a friend purchase
-    /// outweighs a like 3× in prediction quality.
-    /// MIGRATION 15: uses dedicated `purchases` edge — no WHERE clause over likes.
-    /// BACKFILL: pre-migration purchases in `likes` (reaction_type="purchase") are
-    /// not returned here; run theragraph-nebula/init/15-add-purchases-edge.ngql.
-    pub async fn get_purchase_fof_recommendations(&self, user_address: &str) -> Result<Vec<(String, f64)>> {
-        self.fof_traverse_simple(user_address, FofSimpleConfig {
-            fn_name:   "get_purchase_fof_recommendations",
-            edge_type: EDGE_PURCHASES,
-            ts_prop:   PROP_PURCHASED_AT,
-            ts_alias:  "purchased_at",
-            half_life: 30.0,
-            score:     FofSimpleScore::Weighted(3.0),
-            bucket:    FofBucket::Purchase,
-        }).await
-    }
-
-    /// Share-weighted FoF. Score = friend_count × 1.5 × exp(-age/15d).
-    ///
-    /// 15d half-life: shares persist in social context longer than a like but
-    /// lose relevance faster than economic commitment (purchase 30d).
-    pub async fn get_shared_fof_recommendations(&self, user_address: &str) -> Result<Vec<(String, f64)>> {
-        self.fof_traverse_simple(user_address, FofSimpleConfig {
-            fn_name:   "get_shared_fof_recommendations",
-            edge_type: EDGE_SHARED,
-            ts_prop:   PROP_SHARED_AT,
-            ts_alias:  "shared_at",
-            half_life: 15.0,
-            score:     FofSimpleScore::Weighted(1.5),
-            bucket:    FofBucket::Share,
-        }).await
-    }
-
-    /// Bookmark-weighted FoF. Score = friend_count × 1.2 × exp(-age/10d).
-    ///
-    /// 10d half-life: saved content loses relevance faster than shares as the
-    /// feed evolves. 1.2× above view/comment, below share (1.5×).
-    pub async fn get_bookmark_fof_recommendations(&self, user_address: &str) -> Result<Vec<(String, f64)>> {
-        self.fof_traverse_simple(user_address, FofSimpleConfig {
-            fn_name:   "get_bookmark_fof_recommendations",
-            edge_type: EDGE_BOOKMARKED,
-            ts_prop:   PROP_BOOKMARKED_AT,
-            ts_alias:  "bookmarked_at",
-            half_life: 10.0,
-            score:     FofSimpleScore::Weighted(1.2),
-            bucket:    FofBucket::Bookmark,
-        }).await
-    }
-
-    /// Vid-watch FoF. Score = friend_count × 2.0 × exp(-age/14d).
-    ///
-    /// 14-day half-life: video completion is deliberate intent — decays slower than
-    /// a like (7d) but faster than a purchase (30d). 2.0× multiplier: a friend
-    /// who watched a vid is a stronger signal than a view_event (1.0×) because
-    /// `vid_watch` only fires on intentional playback, not feed scroll-past.
-    /// pct_played + rewatch_count (stored on the edge) are not yet folded into the
-    /// FoF score here — they weight the edge in future traversal passes.
-    pub async fn get_vid_watch_fof_recommendations(&self, user_address: &str) -> Result<Vec<(String, f64)>> {
-        self.fof_traverse_simple(user_address, FofSimpleConfig {
-            fn_name:   "get_vid_watch_fof_recommendations",
-            edge_type: EDGE_VID_WATCH,
-            ts_prop:   PROP_WATCHED_AT,
-            ts_alias:  "watched_at",
-            half_life: 14.0,
-            score:     FofSimpleScore::Weighted(2.0),
-            bucket:    FofBucket::VidWatch,
-        }).await
     }
 
     /// Read style_preference edges written by `write_companion_preference_edges`

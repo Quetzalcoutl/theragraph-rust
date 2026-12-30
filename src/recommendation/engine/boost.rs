@@ -4,35 +4,14 @@
 //! (`get_enhanced_feed`, `get_recommendations`, `get_following_feed`)
 //! and live in one place so any tuning change touches all three.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use sqlx::PgPool;
 use crate::recommendation::cache::{rec_dirty_debounce_secs, RecCache};
-use crate::recommendation::graph_client::{FofBucket, GraphTraversal};
+use crate::recommendation::graph_client::GraphTraversal;
 use crate::recommendation::candidate_repository::{self as repo, CandidateNft};
 use crate::recommendation::features::NftFeatures;
 use crate::recommendation::scoring::{nan_safe_sort_desc, ScoredNft};
-
-// ── FoF boost weights ─────────────────────────────────────────────────────────
-
-/// Follow-based FoF boost weight (follows → liked content).
-const FOF_FOLLOW_WEIGHT:   f32 = 0.10;
-/// View-event FoF boost weight (follows → viewed content).
-const FOF_VIEW_WEIGHT:     f32 = 0.05;
-/// Comment FoF boost weight (follows → commented content).
-const FOF_COMMENT_WEIGHT:  f32 = 0.05;
-/// Purchase FoF boost weight (follows → purchased content, 30-day half-life).
-/// Highest of the FoF weights: purchase is a 1000 THERA economic commitment.
-const FOF_PURCHASE_WEIGHT: f32 = 0.15;
-/// Share FoF boost weight (follows → shared content, 15-day half-life).
-const FOF_SHARE_WEIGHT:    f32 = 0.12;
-/// Bookmark FoF boost weight (follows → bookmarked content, 10-day half-life).
-const FOF_BOOKMARK_WEIGHT: f32 = 0.08;
-/// Vid-watch FoF boost weight (follows → vid watched, 14-day half-life).
-/// Stronger than view_event (passive scroll) and bookmark; equal to purchase
-/// in social signal quality — deliberate completion signals peer taste.
-const FOF_VID_WEIGHT:     f32 = 0.08;
 
 /// Companion (AiFriendz chat) style-preference boost weight.
 /// A style mentioned in passing conversation is a real but weaker signal than
@@ -49,70 +28,22 @@ const GENRE_PREF_WEIGHT: f32 = 0.10;
 
 // ── Boost application ─────────────────────────────────────────────────────────
 
-/// How strong one bucket's score is, in 0..1, on a curve that never goes flat: `one` (what a single
-/// friend doing it once, today, scores in that bucket) gives 0.5, and more friends or fresher
-/// actions always give more. A hard cap at 1.0 stood here; one friend's purchase stayed above it
-/// for a month, so its age and the number of friends made no difference.
-#[inline]
-fn strength(score: f32, one: f32) -> f32 {
-    let s = score.max(0.0);
-    s / (s + one)
-}
-
-/// Accumulate FoF scores from one cache bucket into the boost map.
-#[inline]
-fn accumulate_fof(map: &mut HashMap<Box<str>, f32>, scores: Option<Box<[(Box<str>, f32)]>>, weight: f32, one: f32) {
-    if let Some(scores) = scores {
-        for (id, s) in scores {
-            *map.entry(id).or_insert(0.0) += weight * strength(s, one);
-        }
-    }
-}
-
-/// EFF-001: Apply FoF signal boosts and topic-affinity boosts to a scored list.
+/// Add what friends did, topic affinity, and the style and genre preferences to a scored list.
 ///
-/// Concurrently reads seven Redis FoF caches via `tokio::join!`, merges them into
-/// one additive boost map, applies in a single O(n) pass, then applies
-/// topic-affinity boosts from board-dwell signals written by Elixir.
-///
-/// ByteGraph signal hierarchy (highest to lowest weight):
-///   purchase (0.15) → share (0.12) → follow-like (0.10) → vid-watch/bookmark (0.08) → comment/view (0.05)
+/// What friends did is one stored map per person: see `friends` for what counts and how much.
 pub(crate) async fn apply_cache_boosts(
     scored: &mut Vec<ScoredNft>,
     cache: &RecCache,
     user_address: &str,
     graph: Option<&Arc<dyn GraphTraversal>>,
 ) {
-    let (fof_opt, view_opt, comment_opt, purchase_opt, share_opt, bookmark_opt, vid_opt) = tokio::join!(
-        cache.get_fof_recs(FofBucket::FollowLike, user_address),
-        cache.get_fof_recs(FofBucket::ViewEvent,  user_address),
-        cache.get_fof_recs(FofBucket::Comment,    user_address),
-        cache.get_fof_recs(FofBucket::Purchase,   user_address),
-        cache.get_fof_recs(FofBucket::Share,      user_address),
-        cache.get_fof_recs(FofBucket::Bookmark,   user_address),
-        cache.get_fof_recs(FofBucket::VidWatch,  user_address),
-    );
-
-    let mut boost_map: HashMap<Box<str>, f32> = HashMap::new();
-    accumulate_fof(&mut boost_map, fof_opt,      FOF_FOLLOW_WEIGHT, 3.5);
-    accumulate_fof(&mut boost_map, view_opt,     FOF_VIEW_WEIGHT, 1.0);
-    accumulate_fof(&mut boost_map, comment_opt,  FOF_COMMENT_WEIGHT, 1.0);
-    accumulate_fof(&mut boost_map, purchase_opt, FOF_PURCHASE_WEIGHT, 3.0);
-    accumulate_fof(&mut boost_map, share_opt,    FOF_SHARE_WEIGHT, 1.5);
-    accumulate_fof(&mut boost_map, bookmark_opt, FOF_BOOKMARK_WEIGHT, 1.2);
-    accumulate_fof(&mut boost_map, vid_opt,     FOF_VID_WEIGHT, 2.0);
-
-    if !boost_map.is_empty() {
-        let mut fof_changed = false;
+    if let Some(friends) = cache.get_friend_scores(user_address).await.filter(|f| !f.is_empty()) {
         for s in scored.iter_mut() {
-            if let Some(&b) = boost_map.get(s.nft_id.as_ref()) {
+            if let Some(&b) = friends.get(s.nft_id.as_ref()) {
                 s.score = (s.score + b).clamp(0.0, 1.0);
-                fof_changed = true;
             }
         }
-        if fof_changed {
-            nan_safe_sort_desc(scored);
-        }
+        nan_safe_sort_desc(scored);
     }
 
     // Topic affinity boost (+15% max) — board dwell signals written by Elixir.
@@ -361,16 +292,6 @@ mod friend_boost_tests {
         }
     }
 
-    /// More friends count more, an older action counts less, and neither ever stops counting.
-    #[test]
-    fn strength_grows_with_friends_and_fades_with_age() {
-        let purchase = |friends: f32, days: f32| strength(friends * 3.0 * (-days / 30.0f32).exp(), 3.0);
-        assert!((purchase(1.0, 0.0) - 0.5).abs() < 1e-6);
-        assert!(purchase(1.0, 0.0) > purchase(1.0, 7.0) && purchase(1.0, 7.0) > purchase(1.0, 30.0));
-        assert!(purchase(1.0, 0.0) < purchase(2.0, 0.0) && purchase(50.0, 0.0) < purchase(200.0, 0.0));
-        assert!(purchase(1e9, 0.0) <= 1.0 && strength(-1.0, 1.0) == 0.0);
-    }
-
     // Live (runs only with REDIS_URL): the whole way from the graph's answer, through the cache, to the
     // feed. The graph says `post:<id>` and the feed `<id>`; when they do not meet, friends change nothing.
     #[tokio::test]
@@ -380,13 +301,13 @@ mod friend_boost_tests {
         let addr = format!("0x{}{}", uuid::Uuid::new_v4().simple(), &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let (bought, other) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
 
-        let answer = format!("+--+\n| post_id | score |\n+--+\n| \"post:{bought}\" | 3.0 |\n+--+\n");
+        let answer = format!("| friend | work | kind | at | secs |\n| \"user:0x1\" | \"post:{bought}\" | \"purchases\" | __NULL__ | __NULL__ |\n");
         let graph = GraphClient::with_transport(CannedTransport::new(&answer).0).with_cache(Some(cache.clone()));
-        graph.get_purchase_fof_recommendations(&addr).await.unwrap();
+        graph.refresh_friend_scores(&addr).await.unwrap();
 
         let mut feed = vec![work(&other, 0.50), work(&bought, 0.45)];
         apply_cache_boosts(&mut feed, &cache, &addr, None).await;
-        cache.delete_fof_all(&addr).await;
+        cache.delete_friend_scores(&addr).await;
 
         assert_eq!(feed[0].nft_id.as_ref(), bought, "the friend's purchase did not lift the work");
         assert!((feed[0].score - 0.525).abs() < 1e-5 && feed[1].score == 0.50, "{} / {}", feed[0].score, feed[1].score);

@@ -72,27 +72,15 @@ async fn update_user(
 ) {
     // Each read writes its answer to Redis. GraphTraversal impls are infallible (errors are
     // logged inside), so a graph that is down only means ranking without fresh signals.
-    let (like, view, comment, purchase, share, bookmark, vid, style) = tokio::join!(
-        graph.get_fof_recommendations(user_address),
-        graph.get_view_event_fof_recommendations(user_address),
-        graph.get_comment_fof_recommendations(user_address),
-        graph.get_purchase_fof_recommendations(user_address),
-        graph.get_shared_fof_recommendations(user_address),
-        graph.get_bookmark_fof_recommendations(user_address),
-        graph.get_vid_watch_fof_recommendations(user_address),
-        // Companion chat signal: like the friend signals, ranking only reads its cached copy.
+    let (friends, style) = tokio::join!(
+        graph.refresh_friend_scores(user_address),
+        // Companion chat signal: like the friend scores, ranking only reads its cached copy.
         graph.get_style_preferences(user_address),
     );
     tracing::debug!(
-        fof_like_count = like.len(),
-        fof_view_count = view.len(),
-        fof_comment_count = comment.len(),
-        fof_purchase_count = purchase.len(),
-        fof_share_count = share.len(),
-        fof_bookmark_count = bookmark.len(),
-        fof_vid_count = vid.len(),
+        works_from_friends = friends.len(),
         style_prefs_count = style.len(),
-        "friend signals refreshed for {user_address}",
+        "graph signals refreshed for {user_address}",
     );
 
     // CC-002: the coalesced call, so concurrent updates of one person share one scoring pass.
@@ -446,9 +434,10 @@ mod prune_statement_tests {
 #[cfg(test)]
 mod friend_signal_tests {
     use super::*;
-    use crate::recommendation::cache::{CacheKey, RecCache, FOF_RECS_TTL};
+    use crate::recommendation::cache::{CacheKey, RecCache, FRIEND_SCORES_TTL};
     use crate::recommendation::graph_client::test_support::{CannedTransport, FailingTransport};
-    use crate::recommendation::graph_client::{FofBucket, GraphClient};
+    use crate::recommendation::graph_client::GraphClient;
+    use crate::recommendation::friends::SIGNALS;
     use crate::recommendation::recorder::purge_user_recommendation_caches;
 
     async fn live_cache() -> Option<(RecCache, redis::aio::MultiplexedConnection)> {
@@ -461,9 +450,12 @@ mod friend_signal_tests {
         format!("0x{}{}", uuid::Uuid::new_v4().simple(), &uuid::Uuid::new_v4().simple().to_string()[..8])
     }
 
-    /// A graph that answers every friend read with this one work.
+    /// A graph where one friend just did everything a friend can do to this one work.
     fn friends_chose(work: &str, cache: &RecCache) -> GraphClient<CannedTransport> {
-        let answer = format!("| post_id | score |\n| \"post:{work}\" | 9.0 |\n");
+        let answer = SIGNALS
+            .iter()
+            .map(|s| format!("| \"user:0x1\" | \"post:{work}\" | \"{}\" | __NULL__ | 60 |\n", s.edge))
+            .collect::<String>();
         GraphClient::with_transport(CannedTransport::new(&answer).0).with_cache(Some(cache.clone()))
     }
 
@@ -473,20 +465,20 @@ mod friend_signal_tests {
     async fn every_run_replaces_the_stored_friend_signals_and_a_failed_one_keeps_them() {
         let Some((cache, mut conn)) = live_cache().await else { return };
         let who = someone();
-        let stored = async || cache.get_fof_recs(FofBucket::Purchase, &who).await.expect("stored")[0].0.to_string();
+        let stored = async || cache.get_friend_scores(&who).await.expect("stored").into_keys().next().expect("one work").to_string();
 
-        friends_chose("old", &cache).get_purchase_fof_recommendations(&who).await.unwrap();
+        friends_chose("old", &cache).refresh_friend_scores(&who).await.unwrap();
         assert_eq!(stored().await, "old");
-        friends_chose("new", &cache).get_purchase_fof_recommendations(&who).await.unwrap();
+        friends_chose("new", &cache).refresh_friend_scores(&who).await.unwrap();
         assert_eq!(stored().await, "new", "the run answered from its own previous result");
         let down = GraphClient::with_transport(FailingTransport::always_fail()).with_cache(Some(cache.clone()));
-        assert!(down.get_purchase_fof_recommendations(&who).await.is_err());
+        assert!(down.refresh_friend_scores(&who).await.is_err());
         assert_eq!(stored().await, "new", "a graph that is down must not wipe the last good answer");
 
-        let key = CacheKey::fof_bucket(FofBucket::Purchase, &who);
+        let key = CacheKey::friends(&who);
         let ttl: i64 = redis::cmd("TTL").arg(&key).query_async(&mut conn).await.unwrap();
-        cache.delete_fof_all(&who).await;
-        assert!(ttl > 3600 && ttl <= FOF_RECS_TTL as i64, "must outlive the hourly run: {ttl}s");
+        cache.delete_friend_scores(&who).await;
+        assert!(ttl > 3600 && ttl <= FRIEND_SCORES_TTL as i64, "must outlive the hourly run: {ttl}s");
     }
 
     // Live (runs only with DATABASE_URL and REDIS_URL, and only where there are works to rank): ONE run
@@ -503,13 +495,13 @@ mod friend_signal_tests {
         let before = update_user(&engine, &nobody, &who).await.0.unwrap();
         let picked = before.last().cloned();
         purge_user_recommendation_caches(&pool, Some(&cache), &who).await;
-        cache.delete_fof_all(&who).await;
+        cache.delete_friend_scores(&who).await;
         let after = match &picked {
             Some(p) => update_user(&engine, &friends_chose(&p.nft_id, &cache), &who).await.0.unwrap(),
             None => Vec::new(),
         };
         purge_user_recommendation_caches(&pool, Some(&cache), &who).await;
-        cache.delete_fof_all(&who).await;
+        cache.delete_friend_scores(&who).await;
 
         let Some(picked) = picked else { return };
         println!("{} works ranked", before.len());

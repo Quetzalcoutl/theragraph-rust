@@ -1,69 +1,34 @@
 //! Social graph cache operations on `RecCache`.
 //!
-//! Covers: FoF recommendation buckets, Nebula vertex-seen bloom filter,
+//! Covers: what friends did, Nebula vertex-seen bloom filter,
 //! and "Who to Follow" user suggestions.
+
+use std::collections::HashMap;
 
 use redis::AsyncCommands;
 use tracing::warn;
 
-use super::keys::{CacheKey, FOF_RECS_TTL, NEBULA_QUERY_TTL};
+use super::keys::{CacheKey, FRIEND_SCORES_TTL, NEBULA_QUERY_TTL};
 use super::ops::RecCache;
-use super::super::graph_client::FofBucket;
 
 impl RecCache {
-    // ── FoF recommendations ───────────────────────────────────────────────────
+    // ── What friends did ──────────────────────────────────────────────────────
 
-    /// Get cached FoF recommendations for any bucket.
-    ///
-    /// Returns `f32` scores — scoring engine uses f32 throughout; storing f64
-    /// wastes ~11 bytes/entry with zero precision benefit.
-    pub(crate) async fn get_fof_recs(
-        &self,
-        bucket: FofBucket,
-        user_address: &str,
-    ) -> Option<Box<[(Box<str>, f32)]>> {
-        self.get_json(&CacheKey::fof_bucket(bucket, user_address)).await
+    /// What friends add to each work's score (see `friends`), as the last hourly run stored it.
+    pub(crate) async fn get_friend_scores(&self, user_address: &str) -> Option<HashMap<Box<str>, f32>> {
+        let scores: Vec<(Box<str>, f32)> = self.get_json(&CacheKey::friends(user_address)).await?;
+        Some(scores.into_iter().collect())
     }
 
-    /// Cache FoF recommendations for any bucket.
-    ///
-    /// Downcasts f64 → f32 before serialization. Guards NaN/Inf: unlike JSON
-    /// (which has no NaN literal and would emit `null`), MessagePack encodes
-    /// NaN as a real IEEE754 bit pattern and round-trips it faithfully — an
-    /// unguarded NaN from Nebula would silently re-enter scoring arithmetic
-    /// downstream instead of erroring at deserialize time.
-    pub(crate) async fn set_fof_recs(
-        &self,
-        bucket: FofBucket,
-        user_address: &str,
-        recs: &[(String, f64)],
-    ) {
-        let key = CacheKey::fof_bucket(bucket, user_address);
-        let recs_f32: Vec<(String, f32)> = recs
-            .iter()
-            .map(|(k, v)| {
-                let safe = if v.is_finite() { *v as f32 } else {
-                    warn!(fof_key = %key, score = v, "non-finite FoF score from Nebula — storing 0.0");
-                    0.0f32
-                };
-                (k.clone(), safe)
-            })
-            .collect();
-        self.set_json(&key, &recs_f32, FOF_RECS_TTL).await;
+    pub(crate) async fn set_friend_scores(&self, user_address: &str, scores: &[(String, f32)]) {
+        self.set_json(&CacheKey::friends(user_address), scores, FRIEND_SCORES_TTL).await;
     }
 
-    /// Invalidate all FoF cache slots for a user in one round-trip.
-    ///
-    /// Iterates `FofBucket::all()` so a new bucket is automatically invalidated.
-    /// EFF-008: single DEL for all bucket keys.
-    pub async fn delete_fof_all(&self, addr: &str) {
-        let keys: Vec<String> = FofBucket::all()
-            .iter()
-            .map(|b| CacheKey::fof_bucket(*b, addr))
-            .collect();
+    /// Forget them: the person's follows changed, or their account is being erased.
+    pub async fn delete_friend_scores(&self, user_address: &str) {
         let mut conn = self.conn_clone();
-        if let Err(e) = conn.del::<_, ()>(keys.as_slice()).await {
-            warn!("RecCache DEL fof_all error for {}: {}", addr, e);
+        if let Err(e) = conn.del::<_, ()>(CacheKey::friends(user_address)).await {
+            warn!("RecCache DEL friend scores error for {}: {}", user_address, e);
         }
     }
 

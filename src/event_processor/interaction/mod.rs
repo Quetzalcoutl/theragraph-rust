@@ -319,7 +319,7 @@ impl EventDispatcher {
             let nft_uuid_str = nft_uuid.to_string();
 
             // WIRE-03: write the likes / unlike edge to Nebula so the FoF scoring
-            // traversal (get_fof_recommendations) can walk the social graph.
+            // friends read (friend_actions) can walk the social graph.
             // Best-effort — Nebula failure is logged but does not roll back the
             // Postgres write above.
             match interaction_type {
@@ -387,7 +387,7 @@ impl EventDispatcher {
             enrich_and_record(self, &nft_uuid, Some(meta), commenter, InteractionType::Comment, "feed", event).await?;
 
             // WIRE-03: write comments_on edge to Nebula so comment-FoF traversal
-            // (get_comment_fof_recommendations) can walk the social graph.
+            // (friend_actions) can walk the social graph.
             // Best-effort — Nebula failure does not roll back the Postgres write above.
             //
             // COMMENT-RANDOM-EDGE-ID: use transaction_hash as edge ID (matches the pattern

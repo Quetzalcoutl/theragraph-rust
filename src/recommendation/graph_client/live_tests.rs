@@ -73,52 +73,39 @@ fn close(a: f64, b: f64) -> bool { (a - b).abs() < 1e-3 }
 
 #[tokio::test]
 #[ignore]
-async fn friend_reads_find_what_friends_did() {
+async fn one_read_finds_everything_friends_did() {
     let (gc, id) = (live().await, Ids::new());
-    let (me, f1, f2, fof) = (id.addr(1), id.addr(2), id.addr(3), id.addr(4));
-    let (both, one, bought) = (id.post(1), id.post(2), id.post(3));
-    for (a, b) in [(&me, &f1), (&me, &f2), (&f1, &fof), (&f2, &fof)] {
+    let (me, f1, f2, stranger) = (id.addr(1), id.addr(2), id.addr(3), id.addr(4));
+    let (both, one, bought, passed, far) = (id.post(1), id.post(2), id.post(3), id.post(4), id.post(5));
+    for (a, b) in [(&me, &f1), (&me, &f2), (&f1, &stranger)] {
         follow(&gc, a, b).await;
     }
     let e = EventId::parse("e").unwrap();
     let like = ReactionType::parse("like").unwrap();
-    // likes are read two steps away (friends of friends); a purchase "like" must not count
-    run(&gc, &nql::likes((&user(&fof), false), (&PostId::parse(&both).unwrap(), false), &e, &like, 1.0)).await;
-    run(&gc, &nql::likes((&user(&fof), false), (&PostId::parse(&bought).unwrap(), false), &e, &ReactionType::purchase(), 1.0)).await;
-    // every other signal is read one step away: two friends on `both`, one on `one`
+    // two friends did everything to `both`, one friend did everything to `one`
     for (who, work) in [(&f1, &both), (&f2, &both), (&f1, &one)] {
         let (u, p) = (user(who), PostId::parse(work).unwrap());
         let (u, p) = ((&u, false), (&p, false));
+        run(&gc, &nql::likes(u, p, &e, &like, 1.0)).await;
         run(&gc, &nql::view_event(u, p, &e, 60)).await;
         run(&gc, &nql::comments_on(u, p, &e, &crate::recommendation::schema_consts::CommentPreview::sanitize("nice"), true)).await;
         run(&gc, &nql::purchases(u, p, &e)).await;
         run(&gc, &nql::shared(u, p, &e)).await;
         run(&gc, &nql::bookmarked(u, p, &e)).await;
         run(&gc, &nql::vid_watch(u, p, &e, 60, 0.5)).await;
+        gc.write_music_listen_edge(who, work, "e", 60, 0.5).await;
     }
+    // not counted: the copy of a purchase kept in `likes`, a scroll past, and what a stranger liked
+    run(&gc, &nql::likes((&user(&f1), false), (&PostId::parse(&bought).unwrap(), false), &e, &ReactionType::purchase(), 1.0)).await;
+    run(&gc, &nql::view_event((&user(&f1), false), (&PostId::parse(&passed).unwrap(), false), &e, 5)).await;
+    run(&gc, &nql::likes((&user(&stranger), false), (&PostId::parse(&far).unwrap(), false), &e, &like, 1.0)).await;
 
-    // works come back under the id the feed uses, without the graph's `post:`
-    // one friend of a friend, reached through two friends: 1 * 2.0 + 2 * 1.5
-    let likes = gc.get_fof_recommendations(&me).await.unwrap();
-    assert_eq!(likes.len(), 1, "{likes:?}");
-    assert!(likes[0].0 == both && close(likes[0].1, 5.0), "{likes:?}");
-
-    // (read, score with two friends, score with one)
-    let reads = [
-        ("view", gc.get_view_event_fof_recommendations(&me).await, 4.0, 1.0),
-        ("comment", gc.get_comment_fof_recommendations(&me).await, 4.0, 1.0),
-        ("purchase", gc.get_purchase_fof_recommendations(&me).await, 6.0, 3.0),
-        ("share", gc.get_shared_fof_recommendations(&me).await, 3.0, 1.5),
-        ("bookmark", gc.get_bookmark_fof_recommendations(&me).await, 2.4, 1.2),
-        ("vid watch", gc.get_vid_watch_fof_recommendations(&me).await, 4.0, 2.0),
-    ];
-    for (name, rows, two, single) in reads {
-        let rows = rows.unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), [both.as_str(), one.as_str()], "{name}: strongest first");
-        assert!(close(rows[0].1, two) && close(rows[1].1, single), "{name}: {rows:?}");
-    }
+    // the eight weights add up to 0.71; one friend now gives 1/2 of each, two friends 2/3
+    let got = gc.refresh_friend_scores(&me).await.unwrap();
+    assert_eq!(got.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), [both.as_str(), one.as_str()], "{got:?}");
+    assert!(close(got[0].1 as f64, 0.71 * 2.0 / 3.0) && close(got[1].1 as f64, 0.71 / 2.0), "{got:?}");
     // someone who follows nobody gets an empty list, not an error
-    assert!(gc.get_fof_recommendations(&id.addr(99)).await.unwrap().is_empty());
+    assert!(gc.refresh_friend_scores(&id.addr(99)).await.unwrap().is_empty());
 }
 
 #[tokio::test]

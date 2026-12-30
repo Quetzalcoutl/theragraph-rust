@@ -34,6 +34,7 @@ pub(crate) mod test_works;
 pub mod feature_extractor;
 pub mod feature_store;
 pub mod follow_suggestions;
+pub(crate) mod friends;
 pub mod features;
 pub mod graph_client;
 pub mod graph_dlq;

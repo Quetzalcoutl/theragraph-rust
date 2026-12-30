@@ -1,26 +1,25 @@
 use super::*;
-    use super::super::graph_client::FofBucket;
     use crate::token_id::TokenId;
 
-    // ── fof_bucket ───────────────────────────────────────────────────────────
+    // ── friends ───────────────────────────────────────────────────────────
 
     #[test]
-    fn cache_key_fof_bucket_lowercases_address() {
+    fn cache_key_friends_lowercases_address() {
         assert_eq!(
-            CacheKey::fof_bucket(FofBucket::FollowLike, "0xABCDEF1234567890ABCDEF1234567890ABCDEF12"),
-            "rec:fof:v2:0xabcdef1234567890abcdef1234567890abcdef12"
+            CacheKey::friends("0xABCDEF1234567890ABCDEF1234567890ABCDEF12"),
+            "rec:fof:v3:0xabcdef1234567890abcdef1234567890abcdef12"
         );
     }
 
     #[test]
-    fn cache_key_fof_bucket_already_lowercase_is_identity() {
+    fn cache_key_friends_already_lowercase_is_identity() {
         let addr = "0xabcdef1234567890abcdef1234567890abcdef12";
-        assert_eq!(CacheKey::fof_bucket(FofBucket::FollowLike, addr), format!("rec:fof:v2:{addr}"));
+        assert_eq!(CacheKey::friends(addr), format!("rec:fof:v3:{addr}"));
     }
 
     #[test]
-    fn cache_key_fof_bucket_short_address_still_lowercased() {
-        assert_eq!(CacheKey::fof_bucket(FofBucket::FollowLike, "0xABC"), "rec:fof:v2:0xabc");
+    fn cache_key_friends_short_address_still_lowercased() {
+        assert_eq!(CacheKey::friends("0xABC"), "rec:fof:v3:0xabc");
     }
 
     // ── features ─────────────────────────────────────────────────────────────
@@ -139,7 +138,7 @@ use super::*;
         let feed = "trending";
 
         let keys = vec![
-            CacheKey::fof_bucket(FofBucket::FollowLike, addr),
+            CacheKey::friends(addr),
             CacheKey::features(nft_id),
             CacheKey::prefs(addr),
             CacheKey::recs(addr, feed),
@@ -147,10 +146,6 @@ use super::*;
             CacheKey::seen(addr),
             CacheKey::board("trending"),
             CacheKey::session(addr),
-            CacheKey::fof_bucket(FofBucket::ViewEvent, addr),
-            CacheKey::fof_bucket(FofBucket::Comment, addr),
-            CacheKey::fof_bucket(FofBucket::Purchase, addr),
-            CacheKey::fof_bucket(FofBucket::VidWatch, addr),
             CacheKey::user_suggestions(addr, addr),
         ];
 
@@ -201,9 +196,9 @@ use super::*;
     // ── empty-string inputs ──────────────────────────────────────────────────
 
     #[test]
-    fn cache_key_fof_bucket_empty_string_does_not_panic() {
-        let key = CacheKey::fof_bucket(FofBucket::FollowLike, "");
-        assert_eq!(key, "rec:fof:v2:");
+    fn cache_key_friends_empty_string_does_not_panic() {
+        let key = CacheKey::friends("");
+        assert_eq!(key, "rec:fof:v3:");
     }
 
     #[test]
@@ -665,57 +660,6 @@ use super::*;
     }
 
     #[test]
-    fn fof_vec_tuple_serde_roundtrip() {
-        // FoF caches store Vec<(String, f32)> — scores are cast from f64 at write time
-        // (set_fof_recommendations) and returned as f32 at read time.
-        // f32 is sufficient: the scoring engine (apply_cache_boosts) uses f32 throughout.
-        let recs: Vec<(String, f32)> = vec![
-            ("0xaaaa".to_string(), 0.9_f32),
-            ("0xbbbb".to_string(), 0.5_f32),
-            ("0xcccc".to_string(), 0.1_f32),
-        ];
-
-        let json = serde_json::to_string(&recs).expect("serialize");
-        let decoded: Vec<(String, f32)> = serde_json::from_str(&json).expect("deserialize");
-
-        assert_eq!(decoded.len(), recs.len());
-        for ((addr_orig, score_orig), (addr_dec, score_dec)) in recs.iter().zip(decoded.iter()) {
-            assert_eq!(addr_orig, addr_dec);
-            assert!((score_orig - score_dec).abs() < f32::EPSILON);
-        }
-    }
-
-    // ── FoF sub-bucket key distinctness ─────────────────────────────────────
-
-    /// All FofBucket variants produce distinct keys for the same address.
-    /// A new bucket added to FofBucket::all() is automatically tested here.
-    #[test]
-    fn fof_sub_bucket_keys_are_distinct_for_same_address() {
-        let addr = "0xaaaa000000000000000000000000000000000000";
-
-        let keys: Vec<String> = FofBucket::all()
-            .iter()
-            .map(|b| CacheKey::fof_bucket(*b, addr))
-            .collect();
-
-        for (i, a) in keys.iter().enumerate() {
-            for (j, b) in keys.iter().enumerate() {
-                if i != j {
-                    assert_ne!(a, b, "FofBucket variant {i} collides with variant {j}: {a}");
-                }
-            }
-        }
-
-        // Spot-check exact prefixes so a rename is caught immediately.
-        assert_eq!(CacheKey::fof_bucket(FofBucket::FollowLike, addr), format!("rec:fof:v2:{addr}"));
-        assert_eq!(CacheKey::fof_bucket(FofBucket::ViewEvent,  addr), format!("rec:fof_view:v2:{addr}"));
-        assert_eq!(CacheKey::fof_bucket(FofBucket::Comment,    addr), format!("rec:fof_comment:v2:{addr}"));
-        assert_eq!(CacheKey::fof_bucket(FofBucket::Purchase,   addr), format!("rec:fof_purchase:v2:{addr}"));
-        assert_eq!(CacheKey::fof_bucket(FofBucket::Share,      addr), format!("rec:fof_share:v2:{addr}"));
-        assert_eq!(CacheKey::fof_bucket(FofBucket::Bookmark,   addr), format!("rec:fof_bookmark:v2:{addr}"));
-    }
-
-    #[test]
     fn user_suggestions_key_uses_dedicated_prefix() {
         let viewer  = "0xaaaa000000000000000000000000000000000000";
         let creator = "0xbbbb000000000000000000000000000000000000";
@@ -726,10 +670,8 @@ use super::*;
             key.starts_with("rec:suggestions:"),
             "user_suggestions key must start with 'rec:suggestions:', got: {key}"
         );
-        // Must not alias any fof bucket key for the same viewer address.
-        assert_ne!(key, CacheKey::fof_bucket(FofBucket::FollowLike, viewer), "must not collide with fof key");
-        assert_ne!(key, CacheKey::fof_bucket(FofBucket::ViewEvent,  viewer), "must not collide with fof_view key");
-        assert_ne!(key, CacheKey::fof_bucket(FofBucket::Comment,    viewer), "must not collide with fof_comment key");
+        // Must not alias the friends key for the same viewer address.
+        assert_ne!(key, CacheKey::friends(viewer), "must not collide with fof key");
     }
 
     #[test]
@@ -751,26 +693,19 @@ use super::*;
 
     /// `TheraGraph.Cache.CacheKey.rust_social_keys/1` (theragraph-indexer/lib/theragraph/cache/cache_key.ex) builds
     /// EXACTLY these strings, in this order, to clear a person's recommendation caches when their follow graph changes
-    /// (Rust's own follow path clears the same set via `delete_following`, `delete_recommendations`, `delete_fof_all`).
+    /// (Rust's own follow path clears the same set via `delete_following`, `delete_recommendations`, `delete_friend_scores`).
     /// Elixir used to delete the pre-v2 `rec:fof:<addr>` instead, a key nothing here reads, so a new follow stayed
-    /// invisible until the TTLs (300 s / 600 s) ran out. If a prefix or version is bumped in keys.rs or
-    /// `FofBucket::prefix()`, this test fails: update the Elixir list and its pinned test (cache_key_test.exs) with it.
+    /// invisible until the TTLs (300 s / 600 s) ran out. If a prefix or version is bumped in keys.rs,
+    /// this test fails: update the Elixir list and its pinned test (cache_key_test.exs) with it.
     #[test]
     fn keys_elixir_clears_on_follow_are_pinned() {
         let a = "0xABC";
-        let mut keys: Vec<String> = FofBucket::all().iter().map(|b| CacheKey::fof_bucket(*b, a)).collect();
-        keys.push(CacheKey::following(a));
+        let mut keys = vec![CacheKey::friends(a), CacheKey::following(a)];
         keys.extend(CacheKey::all_recs(a));
         assert_eq!(
             keys,
             vec![
-                "rec:fof:v2:0xabc",
-                "rec:fof_view:v2:0xabc",
-                "rec:fof_comment:v2:0xabc",
-                "rec:fof_purchase:v2:0xabc",
-                "rec:fof_share:v2:0xabc",
-                "rec:fof_bookmark:v2:0xabc",
-                "rec:fof_vid:v2:0xabc",
+                "rec:fof:v3:0xabc",
                 "rec:following:v2:0xabc",
                 "rec:results:v2:0xabc:personalized",
                 "rec:results:v2:0xabc:personalized:snap",

@@ -1,96 +1,51 @@
 //! Typed read-side nGQL builders (stage 2). Like `nql`, every function takes only the
 //! validated newtypes, so a raw `&str` cannot reach a `GO FROM "{vid}"` or an
 //! `UPDATE EDGE`. The emitted text is pinned by `traversal_goldens.rs`.
-//!
-//! `fof_simple` also takes `edge_type`/`ts_prop`/`ts_alias` as `&'static str`: those come
-//! from the `EDGE_*`/`PROP_*` constants in `traversal.rs`, never from request input.
 
 use super::stmt::Stmt;
 use crate::recommendation::follow_suggestions as fs;
+use crate::recommendation::friends;
 use crate::recommendation::schema_consts::{
     ValidAddr, EDGE_COMMENTS_ON, PROP_COMMENTED_AT, EDGE_CREATOR_AFFINITY, EDGE_FOLLOWS, EDGE_GENRE_PREFERENCE, EDGE_LIKES,
     EDGE_STYLE_PREFERENCE, EDGE_VIEW_EVENT, PROP_CONFIDENCE,
-    PROP_DURATION_SECONDS, PROP_EVENT_TIME, PROP_LIKED_AT, PROP_REACTION_TYPE,
+    PROP_DURATION_SECONDS, PROP_REACTION_TYPE,
     PROP_SIGNAL_SOURCE, PROP_WEIGHT, SPACE_THERAGRAPH,
 };
 
-/// Friends-of-friends via `follows`, then their `likes` (purchase likes excluded).
-pub(crate) fn fof_follow_like(user: &ValidAddr) -> Stmt {
-    let addr_vid = user.vid();
+/// Everything the people `user` follows did to works, newest first: one row per action,
+/// `(friend, work, kind, at, secs)`. No scoring here: `friends::friend_scores` does it.
+///
+/// `likes` also holds a copy of every purchase (`reaction_type == "purchase"`), left out so that
+/// buying counts once. Over several edge types a property an edge does not have reads as NULL.
+pub(crate) fn friend_actions(user: &ValidAddr) -> Stmt {
+    let edges: Vec<&str> = friends::SIGNALS.iter().map(|s| s.edge).collect();
+    let times: Vec<String> = friends::SIGNALS.iter().map(|s| format!("properties(edge).{}", s.at)).collect();
     Stmt::built(format!(
             r#"USE {space};
 GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
-  YIELD dst(edge) AS f_vid, {e_follows}.{p_weight} AS f_weight
-| ORDER BY $-.f_weight DESC
-| LIMIT 500
-| GO 1 STEPS FROM $-.f_vid OVER {e_follows}
-  YIELD $-.f_vid AS f_vid, dst(edge) AS fof_vid
-| LIMIT 5000
-| GROUP BY $-.fof_vid
-  YIELD $-.fof_vid AS fof_vid,
-        count(DISTINCT $-.f_vid) AS friend_count
-| ORDER BY $-.friend_count DESC
-| LIMIT 1000
-| GO 1 STEPS FROM $-.fof_vid OVER {e_likes}
-  WHERE {e_likes}.{p_rt} != "purchase"
-  YIELD $-.fof_vid AS fof_vid, $-.friend_count AS friend_count,
-        dst(edge) AS n_vid, {e_likes}.{p_weight} AS w, {e_likes}.{p_liked_at} AS liked_at
-| LIMIT 5000
-| GROUP BY $-.n_vid
-  YIELD $-.n_vid AS post_id,
-        count(DISTINCT $-.fof_vid) AS fof_count,
-        sum($-.friend_count) AS friend_paths,
-        avg($-.w) AS avg_weight,
-        max($-.liked_at) AS most_recent
-| YIELD $-.post_id AS post_id,
-        ($-.fof_count * 2.0 + $-.friend_paths * 1.5) * $-.avg_weight
-            * CASE WHEN $-.most_recent IS NULL OR $-.most_recent > timestamp() THEN 1.0
-               ELSE exp(-1.0 * toFloat(timestamp() - $-.most_recent) / 86400.0 / 7.0)
-               END AS score
-| ORDER BY $-.score DESC | LIMIT 50;"#,
+  YIELD dst(edge) AS friend, {e_follows}.{p_weight} AS closeness
+| ORDER BY $-.closeness DESC
+| LIMIT {friends_read}
+| GO 1 STEPS FROM $-.friend OVER {edges}
+  WHERE (type(edge) != "{e_likes}" OR properties(edge).{p_rt} != "purchase")
+    AND (type(edge) != "{e_view}" OR properties(edge).{p_dur} > {min_secs})
+  YIELD $-.friend AS friend, dst(edge) AS work, type(edge) AS kind,
+        coalesce({times}) AS at, properties(edge).{p_dur} AS secs
+| ORDER BY $-.at DESC
+| LIMIT {actions_read};"#,
             space = SPACE_THERAGRAPH,
-            addr_vid = addr_vid,
+            addr_vid = user.vid(),
             e_follows = EDGE_FOLLOWS,
+            p_weight = PROP_WEIGHT,
+            friends_read = friends::FRIENDS_READ,
+            edges = edges.join(", "),
             e_likes = EDGE_LIKES,
-            p_weight = PROP_WEIGHT,
-            p_liked_at = PROP_LIKED_AT,
             p_rt = PROP_REACTION_TYPE,
-        ))
-}
-
-/// Friends-of-friends via `follows`, then the `view_event` edges they dwelt on.
-pub(crate) fn fof_view_event(user: &ValidAddr) -> Stmt {
-    let addr_vid = user.vid();
-    Stmt::built(format!(
-            r#"USE {space};
-GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
-  YIELD dst(edge) AS f_vid, {e_follows}.{p_weight} AS f_weight
-| ORDER BY $-.f_weight DESC
-| LIMIT 500
-| GO 1 STEPS FROM $-.f_vid OVER {e_view_event}
-  WHERE {e_view_event}.{p_dur} > 5
-  YIELD $-.f_vid AS f_vid, dst(edge) AS n_vid,
-        {e_view_event}.{p_dur} AS dur_secs,
-        {e_view_event}.{p_event_time} AS etime
-| LIMIT 10000
-| GROUP BY $-.n_vid
-  YIELD $-.n_vid AS post_id,
-        count(DISTINCT $-.f_vid) AS friend_count,
-        sum(toFloat($-.dur_secs)) AS total_dwell,
-        max($-.etime) AS most_recent_view
-| YIELD $-.post_id AS post_id,
-        $-.friend_count * ($-.total_dwell / 60.0)
-            * CASE WHEN $-.most_recent_view IS NULL OR $-.most_recent_view > timestamp() THEN 1.0
-               ELSE exp(-1.0 * toFloat(timestamp() - $-.most_recent_view) / 86400.0 / 3.0)
-               END AS score
-| ORDER BY $-.score DESC | LIMIT 50;"#,
-            space = SPACE_THERAGRAPH,
-            addr_vid = addr_vid,
-            e_follows = EDGE_FOLLOWS,
-            e_view_event = EDGE_VIEW_EVENT,
+            e_view = EDGE_VIEW_EVENT,
             p_dur = PROP_DURATION_SECONDS,
-            p_event_time = PROP_EVENT_TIME,
-            p_weight = PROP_WEIGHT,
+            min_secs = friends::VIEW_MIN_SECS,
+            times = times.join(", "),
+            actions_read = friends::ACTIONS_READ,
         ))
 }
 
@@ -243,45 +198,6 @@ GO 1 STEPS FROM "{creator_vid}" OVER {e_creator_affinity} REVERSELY
         rows = fs::AUDIENCE_ROWS,
         cap = fs::SIGNAL_CANDIDATE_CAP,
     ))
-}
-
-/// Parameterised FoF over one signal edge (comment/purchase/share/bookmark/vid_watch).
-pub(crate) fn fof_simple(
-    user: &ValidAddr,
-    edge_type: &str,
-    ts_prop: &str,
-    ts_alias: &str,
-    half_life: f64,
-    extra_agg: &str,
-    score_expr: &str,
-) -> Stmt {
-    let addr_vid = user.vid();
-    Stmt::built(format!(
-            r#"USE {space};
-GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
-  YIELD dst(edge) AS f_vid
-| LIMIT 200
-| GO 1 STEPS FROM $-.f_vid OVER {edge_type}
-  YIELD $-.f_vid AS f_vid, dst(edge) AS n_vid,
-        {edge_type}.{ts_prop} AS {ts_alias}
-| LIMIT 5000
-| GROUP BY $-.n_vid
-  YIELD $-.n_vid AS post_id,
-        count(DISTINCT $-.f_vid) AS friend_count,
-{extra_agg}        max($-.{ts_alias}) AS most_recent
-| YIELD $-.post_id AS post_id,
-        {score_expr}
-            * CASE WHEN $-.most_recent IS NULL OR $-.most_recent > timestamp() THEN 1.0
-               ELSE exp(-1.0 * toFloat(timestamp() - $-.most_recent) / 86400.0 / {hl})
-               END AS score
-| ORDER BY $-.score DESC | LIMIT 50;"#,
-            space     = SPACE_THERAGRAPH,
-            e_follows = EDGE_FOLLOWS,
-            edge_type = edge_type,
-            ts_prop   = ts_prop,
-            ts_alias  = ts_alias,
-            hl        = half_life,
-        ))
 }
 
 /// `style_preference` edges of a user, strongest first.

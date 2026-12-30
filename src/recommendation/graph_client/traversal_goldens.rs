@@ -18,22 +18,12 @@ fn sent(gc: &GraphClient<CapturingTransport>) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn golden_read_fof_like() {
+async fn golden_read_friend_actions() {
     let gc = client();
-    let _ = gc.get_fof_recommendations(A).await;
+    let _ = gc.refresh_friend_scores(A).await;
     assert_eq!(sent(&gc), vec![
         r####"USE theragraph;
-GO 1 STEPS FROM "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" OVER follows YIELD dst(edge) AS f_vid, follows.weight AS f_weight | ORDER BY $-.f_weight DESC | LIMIT 500 | GO 1 STEPS FROM $-.f_vid OVER follows YIELD $-.f_vid AS f_vid, dst(edge) AS fof_vid | LIMIT 5000 | GROUP BY $-.fof_vid YIELD $-.fof_vid AS fof_vid, count(DISTINCT $-.f_vid) AS friend_count | ORDER BY $-.friend_count DESC | LIMIT 1000 | GO 1 STEPS FROM $-.fof_vid OVER likes WHERE likes.reaction_type != "purchase" YIELD $-.fof_vid AS fof_vid, $-.friend_count AS friend_count, dst(edge) AS n_vid, likes.weight AS w, likes.liked_at AS liked_at | LIMIT 5000 | GROUP BY $-.n_vid YIELD $-.n_vid AS post_id, count(DISTINCT $-.fof_vid) AS fof_count, sum($-.friend_count) AS friend_paths, avg($-.w) AS avg_weight, max($-.liked_at) AS most_recent | YIELD $-.post_id AS post_id, ($-.fof_count * 2.0 + $-.friend_paths * 1.5) * $-.avg_weight * CASE WHEN $-.most_recent IS NULL OR $-.most_recent > timestamp() THEN 1.0 ELSE exp(-1.0 * toFloat(timestamp() - $-.most_recent) / 86400.0 / 7.0) END AS score | ORDER BY $-.score DESC | LIMIT 50;"####
-    ]);
-}
-
-#[tokio::test]
-async fn golden_read_fof_view() {
-    let gc = client();
-    let _ = gc.get_view_event_fof_recommendations(A).await;
-    assert_eq!(sent(&gc), vec![
-        r####"USE theragraph;
-GO 1 STEPS FROM "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" OVER follows YIELD dst(edge) AS f_vid, follows.weight AS f_weight | ORDER BY $-.f_weight DESC | LIMIT 500 | GO 1 STEPS FROM $-.f_vid OVER view_event WHERE view_event.duration_seconds > 5 YIELD $-.f_vid AS f_vid, dst(edge) AS n_vid, view_event.duration_seconds AS dur_secs, view_event.event_time AS etime | LIMIT 10000 | GROUP BY $-.n_vid YIELD $-.n_vid AS post_id, count(DISTINCT $-.f_vid) AS friend_count, sum(toFloat($-.dur_secs)) AS total_dwell, max($-.etime) AS most_recent_view | YIELD $-.post_id AS post_id, $-.friend_count * ($-.total_dwell / 60.0) * CASE WHEN $-.most_recent_view IS NULL OR $-.most_recent_view > timestamp() THEN 1.0 ELSE exp(-1.0 * toFloat(timestamp() - $-.most_recent_view) / 86400.0 / 3.0) END AS score | ORDER BY $-.score DESC | LIMIT 50;"####
+GO 1 STEPS FROM "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" OVER follows YIELD dst(edge) AS friend, follows.weight AS closeness | ORDER BY $-.closeness DESC | LIMIT 200 | GO 1 STEPS FROM $-.friend OVER purchases, shared, likes, bookmarked, vid_watch, music_listen, comments_on, view_event WHERE (type(edge) != "likes" OR properties(edge).reaction_type != "purchase") AND (type(edge) != "view_event" OR properties(edge).duration_seconds > 5) YIELD $-.friend AS friend, dst(edge) AS work, type(edge) AS kind, coalesce(properties(edge).purchased_at, properties(edge).shared_at, properties(edge).liked_at, properties(edge).bookmarked_at, properties(edge).watched_at, properties(edge).listened_at, properties(edge).commented_at, properties(edge).event_time) AS at, properties(edge).duration_seconds AS secs | ORDER BY $-.at DESC | LIMIT 2000;"####
     ]);
 }
 
@@ -53,56 +43,6 @@ async fn viewer_suggestions_read_only_viewer_rooted_signals_and_empty_graph_is_e
     let gc = client();
     let _ = gc.get_viewer_suggestions(A, None, 10).await.unwrap();
     assert_eq!(sent(&gc).len(), 7);
-}
-
-#[tokio::test]
-async fn golden_read_fof_comment() {
-    let gc = client();
-    let _ = gc.get_comment_fof_recommendations(A).await;
-    assert_eq!(sent(&gc), vec![
-        r####"USE theragraph;
-GO 1 STEPS FROM "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" OVER follows YIELD dst(edge) AS f_vid | LIMIT 200 | GO 1 STEPS FROM $-.f_vid OVER comments_on YIELD $-.f_vid AS f_vid, dst(edge) AS n_vid, comments_on.commented_at AS commented_at | LIMIT 5000 | GROUP BY $-.n_vid YIELD $-.n_vid AS post_id, count(DISTINCT $-.f_vid) AS friend_count, count($-.f_vid) AS interaction_count, max($-.commented_at) AS most_recent | YIELD $-.post_id AS post_id, toFloat($-.interaction_count) * toFloat($-.friend_count) * CASE WHEN $-.most_recent IS NULL OR $-.most_recent > timestamp() THEN 1.0 ELSE exp(-1.0 * toFloat(timestamp() - $-.most_recent) / 86400.0 / 14) END AS score | ORDER BY $-.score DESC | LIMIT 50;"####
-    ]);
-}
-
-#[tokio::test]
-async fn golden_read_fof_purchase() {
-    let gc = client();
-    let _ = gc.get_purchase_fof_recommendations(A).await;
-    assert_eq!(sent(&gc), vec![
-        r####"USE theragraph;
-GO 1 STEPS FROM "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" OVER follows YIELD dst(edge) AS f_vid | LIMIT 200 | GO 1 STEPS FROM $-.f_vid OVER purchases YIELD $-.f_vid AS f_vid, dst(edge) AS n_vid, purchases.purchased_at AS purchased_at | LIMIT 5000 | GROUP BY $-.n_vid YIELD $-.n_vid AS post_id, count(DISTINCT $-.f_vid) AS friend_count, max($-.purchased_at) AS most_recent | YIELD $-.post_id AS post_id, toFloat($-.friend_count) * 3 * CASE WHEN $-.most_recent IS NULL OR $-.most_recent > timestamp() THEN 1.0 ELSE exp(-1.0 * toFloat(timestamp() - $-.most_recent) / 86400.0 / 30) END AS score | ORDER BY $-.score DESC | LIMIT 50;"####
-    ]);
-}
-
-#[tokio::test]
-async fn golden_read_fof_shared() {
-    let gc = client();
-    let _ = gc.get_shared_fof_recommendations(A).await;
-    assert_eq!(sent(&gc), vec![
-        r####"USE theragraph;
-GO 1 STEPS FROM "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" OVER follows YIELD dst(edge) AS f_vid | LIMIT 200 | GO 1 STEPS FROM $-.f_vid OVER shared YIELD $-.f_vid AS f_vid, dst(edge) AS n_vid, shared.shared_at AS shared_at | LIMIT 5000 | GROUP BY $-.n_vid YIELD $-.n_vid AS post_id, count(DISTINCT $-.f_vid) AS friend_count, max($-.shared_at) AS most_recent | YIELD $-.post_id AS post_id, toFloat($-.friend_count) * 1.5 * CASE WHEN $-.most_recent IS NULL OR $-.most_recent > timestamp() THEN 1.0 ELSE exp(-1.0 * toFloat(timestamp() - $-.most_recent) / 86400.0 / 15) END AS score | ORDER BY $-.score DESC | LIMIT 50;"####
-    ]);
-}
-
-#[tokio::test]
-async fn golden_read_fof_bookmark() {
-    let gc = client();
-    let _ = gc.get_bookmark_fof_recommendations(A).await;
-    assert_eq!(sent(&gc), vec![
-        r####"USE theragraph;
-GO 1 STEPS FROM "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" OVER follows YIELD dst(edge) AS f_vid | LIMIT 200 | GO 1 STEPS FROM $-.f_vid OVER bookmarked YIELD $-.f_vid AS f_vid, dst(edge) AS n_vid, bookmarked.bookmarked_at AS bookmarked_at | LIMIT 5000 | GROUP BY $-.n_vid YIELD $-.n_vid AS post_id, count(DISTINCT $-.f_vid) AS friend_count, max($-.bookmarked_at) AS most_recent | YIELD $-.post_id AS post_id, toFloat($-.friend_count) * 1.2 * CASE WHEN $-.most_recent IS NULL OR $-.most_recent > timestamp() THEN 1.0 ELSE exp(-1.0 * toFloat(timestamp() - $-.most_recent) / 86400.0 / 10) END AS score | ORDER BY $-.score DESC | LIMIT 50;"####
-    ]);
-}
-
-#[tokio::test]
-async fn golden_read_fof_vidwatch() {
-    let gc = client();
-    let _ = gc.get_vid_watch_fof_recommendations(A).await;
-    assert_eq!(sent(&gc), vec![
-        r####"USE theragraph;
-GO 1 STEPS FROM "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" OVER follows YIELD dst(edge) AS f_vid | LIMIT 200 | GO 1 STEPS FROM $-.f_vid OVER vid_watch YIELD $-.f_vid AS f_vid, dst(edge) AS n_vid, vid_watch.watched_at AS watched_at | LIMIT 5000 | GROUP BY $-.n_vid YIELD $-.n_vid AS post_id, count(DISTINCT $-.f_vid) AS friend_count, max($-.watched_at) AS most_recent | YIELD $-.post_id AS post_id, toFloat($-.friend_count) * 2 * CASE WHEN $-.most_recent IS NULL OR $-.most_recent > timestamp() THEN 1.0 ELSE exp(-1.0 * toFloat(timestamp() - $-.most_recent) / 86400.0 / 14) END AS score | ORDER BY $-.score DESC | LIMIT 50;"####
-    ]);
 }
 
 #[tokio::test]
@@ -149,10 +89,8 @@ GO FROM "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" OVER style_preference 
 async fn golden_hostile_reads_reach_no_transport() {
     let gc = client();
     let bad = "0xAAAA\"; DROP";
-    assert!(gc.get_fof_recommendations(bad).await.is_err());
-    assert!(gc.get_view_event_fof_recommendations(bad).await.is_err());
+    assert!(gc.refresh_friend_scores(bad).await.is_err());
     assert!(gc.get_viewer_suggestions(A, Some(bad), 5).await.is_err());
-    assert!(gc.get_comment_fof_recommendations(bad).await.is_err());
     assert!(gc.get_style_preferences(bad).await.is_err());
     assert!(gc.get_genre_preferences(bad).await.is_err());
     assert!(gc.get_declared_genre_slugs(bad).await.is_err());

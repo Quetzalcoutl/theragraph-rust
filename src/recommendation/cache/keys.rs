@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use super::super::graph_client::FofBucket;
 use super::super::schema_consts::{
     FEED_TYPE_ENHANCED, FEED_TYPE_FOLLOWING, FEED_TYPE_PERSONALIZED, FEED_TYPE_TRENDING,
     REDIS_TOPIC_AFFINITY_PREFIX,
@@ -19,7 +18,7 @@ use super::super::types::ContentType;
 pub const NEBULA_QUERY_TTL: u64 = 300;       // 5 min — graph traversals change slowly
 /// 70 min: friend signals are refreshed by the hourly update job and only read in between, so they
 /// must outlive the hour (same rule as the 70-min feeds that job warms).
-pub const FOF_RECS_TTL: u64 = 4200;
+pub const FRIEND_SCORES_TTL: u64 = 4200;
 pub const NFT_FEATURES_TTL: u64 = 1800;      // 30 min — features are near-immutable
 pub const USER_PREFS_TTL: u64 = 300;          // 5 min — preferences shift slowly
 pub const FOLLOWING_TTL: u64 = 300;           // 5 min — follow graph changes infrequently
@@ -51,8 +50,7 @@ pub const GENRE_POOL_TTL: u64 = 300;
 /// miss, so every prefix that round-trips through `get_json`/`set_json` (or,
 /// for `PREFIX_SESSION`, the LPUSH/LRANGE `encode`/`decode` pair) bumped in the
 /// same pass: features v2→v3, prefs/recs/following/board/session v1→v2, plus
-/// the FoF bucket prefixes in `FofBucket::prefix()` and the inline
-/// `rec:suggestions:` key. Old-version entries simply miss (→ DB fetch →
+/// the friend scores and the inline `rec:suggestions:` key. Old-version entries simply miss (→ DB fetch →
 /// store new-version entry); no manual flush required, they expire naturally.
 /// Bump this version any time the serialised shape OR wire format of a cached
 /// type changes.
@@ -63,7 +61,8 @@ const PREFIX_SEEN: &str = "rec:seen:";
 const PREFIX_RECS: &str = "rec:results:v2:";
 /// Dirty-plus-debounce marker: "this person's cached recommendations are stale since <unix secs>" (see `dirty.rs`).
 const PREFIX_REC_DIRTY: &str = "rec:dirty:v1:";
-// FoF Redis key prefixes live in FofBucket::prefix() — not duplicated here.
+/// v3: one entry per person with the finished scores. v2 was seven entries, one per kind of action.
+const PREFIX_FRIENDS: &str = "rec:fof:v3:";
 const PREFIX_BOARD: &str = "board:v2:";
 const PREFIX_SESSION: &str = "rec:session:v2:";
 const PREFIX_STYLE_PREFS: &str = "rec:style_prefs:v1:";
@@ -96,18 +95,14 @@ pub struct SessionSignal {
 ///
 /// Every Redis key in the recommendation namespace is built here so that
 /// prefix strings live in exactly one place. Callers import `CacheKey` and
-/// call e.g. `CacheKey::fof_bucket(FofBucket::FollowLike, addr)` — a typo in a prefix is now a compile
+/// call e.g. `CacheKey::friends(addr)` — a typo in a prefix is now a compile
 /// error rather than a silent cache miss.
 pub struct CacheKey;
 
 impl CacheKey {
-    /// Key for any FoF bucket — single constructor parameterised by bucket type.
-    ///
-    /// Replaces the 6 per-bucket methods (fof/fof_view/fof_comment/…).
-    /// Prefix is owned by `FofBucket::prefix()` so adding a new bucket
-    /// only requires a new enum variant, not a new constant + new method here.
-    pub(crate) fn fof_bucket(bucket: FofBucket, addr: &str) -> String {
-        format!("{}{}", bucket.prefix(), addr.to_lowercase())
+    /// What friends add to each work's score, for one person.
+    pub(crate) fn friends(addr: &str) -> String {
+        format!("{PREFIX_FRIENDS}{}", addr.to_lowercase())
     }
 
     /// Vertex-seen bloom-filter key.
