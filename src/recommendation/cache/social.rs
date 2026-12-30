@@ -6,7 +6,7 @@
 use redis::AsyncCommands;
 use tracing::warn;
 
-use super::keys::{CacheKey, NEBULA_QUERY_TTL};
+use super::keys::{CacheKey, FOF_RECS_TTL, NEBULA_QUERY_TTL};
 use super::ops::RecCache;
 use super::super::graph_client::FofBucket;
 
@@ -49,7 +49,7 @@ impl RecCache {
                 (k.clone(), safe)
             })
             .collect();
-        self.set_json(&key, &recs_f32, NEBULA_QUERY_TTL).await;
+        self.set_json(&key, &recs_f32, FOF_RECS_TTL).await;
     }
 
     /// Invalidate all FoF cache slots for a user in one round-trip.

@@ -2,6 +2,7 @@ use crate::recommendation::engine::RecommendationEngine;
 use crate::recommendation::graph_client::GraphTraversal;
 use crate::recommendation::graph_client::{nql, nql_read::{self, StaleEdge}};
 use crate::recommendation::schema_consts::{EdgeKey, GraphVid};
+use crate::recommendation::scoring::ScoredNft;
 use chrono::{Duration as ChronoDuration, NaiveDateTime, Utc};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -53,6 +54,56 @@ pub async fn select_active_users(pool: &PgPool, active_since: NaiveDateTime) -> 
     } else {
         active_users
     }
+}
+
+/// Refresh one person: first what their friends did, then the feeds that are ranked with it.
+///
+/// The order matters. Ranking only reads friend signals from Redis, so feeds computed while the
+/// graph reads were still running were ranked without them.
+async fn update_user(
+    engine: &RecommendationEngine,
+    graph: &dyn GraphTraversal,
+    user_address: &str,
+) -> (
+    anyhow::Result<Vec<ScoredNft>>,
+    anyhow::Result<Vec<ScoredNft>>,
+    anyhow::Result<()>,
+    anyhow::Result<()>,
+) {
+    // Each read writes its answer to Redis. GraphTraversal impls are infallible (errors are
+    // logged inside), so a graph that is down only means ranking without fresh signals.
+    let (like, view, comment, purchase, share, bookmark, vid, style) = tokio::join!(
+        graph.get_fof_recommendations(user_address),
+        graph.get_view_event_fof_recommendations(user_address),
+        graph.get_comment_fof_recommendations(user_address),
+        graph.get_purchase_fof_recommendations(user_address),
+        graph.get_shared_fof_recommendations(user_address),
+        graph.get_bookmark_fof_recommendations(user_address),
+        graph.get_vid_watch_fof_recommendations(user_address),
+        // Companion chat signal: like the friend signals, ranking only reads its cached copy.
+        graph.get_style_preferences(user_address),
+    );
+    tracing::debug!(
+        fof_like_count = like.len(),
+        fof_view_count = view.len(),
+        fof_comment_count = comment.len(),
+        fof_purchase_count = purchase.len(),
+        fof_share_count = share.len(),
+        fof_bookmark_count = bookmark.len(),
+        fof_vid_count = vid.len(),
+        style_prefs_count = style.len(),
+        "friend signals refreshed for {user_address}",
+    );
+
+    // CC-002: the coalesced call, so concurrent updates of one person share one scoring pass.
+    // The enhanced and genre warm-ups store for 70 minutes, to outlive the hour between runs;
+    // the genre one does nothing for people without favourite genres.
+    tokio::join!(
+        engine.get_recommendations_coalesced(user_address, 50, None, true, &[]),
+        engine.get_following_feed(user_address, 50, 0, None),
+        engine.warmup_enhanced_feed(user_address),
+        engine.warmup_genre_feed(user_address),
+    )
 }
 
 /// Update recommendations for all active users.
@@ -112,55 +163,8 @@ pub async fn update_all_recommendations(
         set.spawn(async move {
             let _permit = permit; // Hold permit until task completion
 
-            // Run all independent calls in parallel (tokio::join!)
-            // enhanced_result uses warmup_enhanced_feed (70-min TTL) so the cache
-            // survives the full 1-hour update interval; get_enhanced_feed_cached
-            // only writes 5-min TTL which expires 55 mins before the next run.
-            // genre_result mirrors that same 70-vs-short-TTL split for a user's
-            // PRIMARY genre-filtered feed (GENRE-02 follow-up) — see
-            // `engine::feeds::warmup_genre_feed`; it no-ops for users with no
-            // declared `genre_preference` edges, so this costs nothing extra
-            // for users who never set genre favorites.
-            //
-            // CC-002: use get_recommendations_coalesced (not get_recommendations)
-            // so concurrent background update tasks for the same user are coalesced
-            // through the per-user mutex rather than running duplicate scoring passes.
-            //
-            // WIRE-04: remove leading underscores — these values ARE used: each
-            // get_*_fof_* call writes its results to the Redis cache so that
-            // get_recommendations/get_enhanced_feed can read them during scoring.
-            let (rec_result, follow_result, enhanced_result, genre_result, fof_recs, view_fof_recs, comment_fof_recs, purchase_fof_recs, share_fof_recs, bookmark_fof_recs, vid_fof_recs, style_prefs) = tokio::join!(
-                engine.get_recommendations_coalesced(&user_address, 50, None, true, &[]),
-                engine.get_following_feed(&user_address, 50, 0, None),
-                engine.warmup_enhanced_feed(&user_address),
-                engine.warmup_genre_feed(&user_address),
-                // GraphTraversal impls are infallible (errors swallowed + logged inside).
-                // All seven FoF variants are pre-warmed so the Redis cache is hot at request time.
-                // ByteGraph signal hierarchy: purchase (0.15) → share (0.12) → follow-like (0.10) → vid_watch (0.08) → bookmark (0.08) → comment (0.05) → view (0.05)
-                graph_client.get_fof_recommendations(&user_address),
-                graph_client.get_view_event_fof_recommendations(&user_address),
-                graph_client.get_comment_fof_recommendations(&user_address),
-                graph_client.get_purchase_fof_recommendations(&user_address),
-                graph_client.get_shared_fof_recommendations(&user_address),
-                graph_client.get_bookmark_fof_recommendations(&user_address),
-                graph_client.get_vid_watch_fof_recommendations(&user_address),
-                // Companion chat signal (style_preference edges) — same pre-warm
-                // pattern as FoF: apply_cache_boosts only ever reads the Redis
-                // cache this populates, never traverses Nebula on the request path.
-                graph_client.get_style_preferences(&user_address),
-            );
-            tracing::debug!(
-                fof_like_count = fof_recs.len(),
-                fof_view_count = view_fof_recs.len(),
-                fof_comment_count = comment_fof_recs.len(),
-                fof_purchase_count = purchase_fof_recs.len(),
-                fof_share_count = share_fof_recs.len(),
-                fof_bookmark_count = bookmark_fof_recs.len(),
-                fof_vid_count = vid_fof_recs.len(),
-                style_prefs_count = style_prefs.len(),
-                "FoF cache pre-warm counts for {}",
-                user_address,
-            );
+            let (rec_result, follow_result, enhanced_result, genre_result) =
+                update_user(&engine, graph_client.as_ref(), &user_address).await;
 
             (user_address, rec_result, follow_result, enhanced_result, genre_result)
         });
@@ -484,5 +488,81 @@ mod prune_statement_tests {
         prune_stale_comments_on(&gc, 90).await.unwrap();
         let log = log.lock().unwrap().clone();
         assert_eq!(log.len(), 1, "only the LOOKUP ran: {log:?}");
+    }
+}
+
+#[cfg(test)]
+mod friend_signal_tests {
+    use super::*;
+    use crate::recommendation::cache::{CacheKey, RecCache, FOF_RECS_TTL};
+    use crate::recommendation::graph_client::test_support::{CannedTransport, FailingTransport};
+    use crate::recommendation::graph_client::{FofBucket, GraphClient};
+    use crate::recommendation::recorder::purge_user_recommendation_caches;
+
+    async fn live_cache() -> Option<(RecCache, redis::aio::MultiplexedConnection)> {
+        let url = std::env::var("REDIS_URL").ok()?;
+        let conn = redis::Client::open(url.as_str()).ok()?.get_multiplexed_async_connection().await.ok()?;
+        Some((RecCache::connect(&url).await?, conn))
+    }
+
+    fn someone() -> String {
+        format!("0x{}{}", uuid::Uuid::new_v4().simple(), &uuid::Uuid::new_v4().simple().to_string()[..8])
+    }
+
+    /// A graph that answers every friend read with this one work.
+    fn friends_chose(work: &str, cache: &RecCache) -> GraphClient<CannedTransport> {
+        let answer = format!("| post_id | score |\n| \"post:{work}\" | 9.0 |\n");
+        GraphClient::with_transport(CannedTransport::new(&answer).0).with_cache(Some(cache.clone()))
+    }
+
+    // Live (runs only with REDIS_URL): the stored signals outlive the hour, so a run that found them
+    // and stopped there would never refresh them.
+    #[tokio::test]
+    async fn every_run_replaces_the_stored_friend_signals_and_a_failed_one_keeps_them() {
+        let Some((cache, mut conn)) = live_cache().await else { return };
+        let who = someone();
+        let stored = async || cache.get_fof_recs(FofBucket::Purchase, &who).await.expect("stored")[0].0.to_string();
+
+        friends_chose("old", &cache).get_purchase_fof_recommendations(&who).await.unwrap();
+        assert_eq!(stored().await, "old");
+        friends_chose("new", &cache).get_purchase_fof_recommendations(&who).await.unwrap();
+        assert_eq!(stored().await, "new", "the run answered from its own previous result");
+        let down = GraphClient::with_transport(FailingTransport::always_fail()).with_cache(Some(cache.clone()));
+        assert!(down.get_purchase_fof_recommendations(&who).await.is_err());
+        assert_eq!(stored().await, "new", "a graph that is down must not wipe the last good answer");
+
+        let key = CacheKey::fof_bucket(FofBucket::Purchase, &who);
+        let ttl: i64 = redis::cmd("TTL").arg(&key).query_async(&mut conn).await.unwrap();
+        cache.delete_fof_all(&who).await;
+        assert!(ttl > 3600 && ttl <= FOF_RECS_TTL as i64, "must outlive the hourly run: {ttl}s");
+    }
+
+    // Live (runs only with DATABASE_URL and REDIS_URL, and only where there are works to rank): ONE run
+    // with nothing stored beforehand already ranks with what friends did.
+    #[tokio::test]
+    async fn one_run_ranks_with_the_friend_signals_it_fetched() {
+        let Ok(db) = std::env::var("DATABASE_URL") else { return };
+        let Some((cache, _)) = live_cache().await else { return };
+        let pool = PgPool::connect(&db).await.expect("connect");
+        let engine = RecommendationEngine::new(pool.clone()).with_cache(Some(cache.clone()));
+        let who = someone();
+
+        let nobody = GraphClient::with_transport(CannedTransport::new("").0).with_cache(Some(cache.clone()));
+        let before = update_user(&engine, &nobody, &who).await.0.unwrap();
+        let picked = before.last().cloned();
+        purge_user_recommendation_caches(&pool, Some(&cache), &who).await;
+        cache.delete_fof_all(&who).await;
+        let after = match &picked {
+            Some(p) => update_user(&engine, &friends_chose(&p.nft_id, &cache), &who).await.0.unwrap(),
+            None => Vec::new(),
+        };
+        purge_user_recommendation_caches(&pool, Some(&cache), &who).await;
+        cache.delete_fof_all(&who).await;
+
+        let Some(picked) = picked else { return };
+        println!("{} works ranked", before.len());
+        let now = after.iter().position(|w| w.nft_id == picked.nft_id).expect("still in the feed");
+        assert!(after[now].score > picked.score + 0.1, "{} -> {}", picked.score, after[now].score);
+        assert!(now < before.len() / 2, "was last of {}, now at {now}", before.len());
     }
 }

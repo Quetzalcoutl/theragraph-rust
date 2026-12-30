@@ -17,6 +17,9 @@ use super::super::types::ContentType;
 // ── TTL constants (seconds) ───────────────────────────────────────────────────
 
 pub const NEBULA_QUERY_TTL: u64 = 300;       // 5 min — graph traversals change slowly
+/// 70 min: friend signals are refreshed by the hourly update job and only read in between, so they
+/// must outlive the hour (same rule as the 70-min feeds that job warms).
+pub const FOF_RECS_TTL: u64 = 4200;
 pub const NFT_FEATURES_TTL: u64 = 1800;      // 30 min — features are near-immutable
 pub const USER_PREFS_TTL: u64 = 300;          // 5 min — preferences shift slowly
 pub const FOLLOWING_TTL: u64 = 300;           // 5 min — follow graph changes infrequently

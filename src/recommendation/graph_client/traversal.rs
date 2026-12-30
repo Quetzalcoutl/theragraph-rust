@@ -1,6 +1,6 @@
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
-use tracing::{debug, error, warn};
+use tracing::{error, warn};
 
 use super::{nql_read, GraphClient, GraphTransport, FofBucket, Stmt};
 use crate::recommendation::cache::RecCache;
@@ -119,41 +119,30 @@ impl<T: GraphTransport> GraphClient<T> {
         Ok(result)
     }
 
-    /// Scaffold shared by the three FoF methods: cache-aside over the per-user bucket slot,
-    /// the nGQL query as the miss path, `parse_nebula_table` as the parse.
+    /// Scaffold shared by the FoF methods: ask the graph, then store the answer in the per-user
+    /// bucket slot the feeds read.
     ///
-    /// Each public method validates and normalises `user_address`, builds its
-    /// specific nGQL query, then delegates here.
+    /// It never answers from that slot. Its one caller is the hourly update job, and the slot
+    /// outlives the hour, so reading it first would hand the job its own previous answer and the
+    /// friend signals would then expire without a refresh. A failed read stores nothing: the last
+    /// good answer stays until it expires.
     pub(super) async fn fof_traverse(
         &self,
         user_address: &str,
         query: &Stmt,
         bucket: FofBucket,
     ) -> Result<Vec<(String, f64)>> {
-        self.cache_aside(
-            async |cache| cache.get_fof_recs(bucket, user_address).await,
-            |results| {
-                debug!("FoF cache HIT for {}", user_address);
-                metrics::counter!("nebula_fof_cache_hits_total").increment(1);
-                // Upcast f32→f64: Redis stores f32 (half the JSON bytes); public API
-                // returns f64 for the updater pre-warm path. Engine reads f32 directly
-                // via cache.get_fof_recs() and never calls fof_traverse.
-                results.into_vec().into_iter().map(|(k, v)| (k.into(), v as f64)).collect()
-            },
-            async || {
-                // The per-user FoF slot is the only cache: delete_fof_all clears it on
-                // follow/unfollow, so the miss path always asks Nebula afresh.
-                let output = self.execute_query(query).await?;
-                // The graph names a work `post:<id>`; everything that reads these scores (the
-                // cache, the feed's boost) knows it as `<id>`.
-                Ok(parse_nebula_table(&output, 1, 2)
-                    .into_iter()
-                    .filter_map(|(vid, score)| vid.strip_prefix("post:").map(|id| (id.to_owned(), score)))
-                    .collect::<Vec<_>>())
-            },
-            async |cache, results| cache.set_fof_recs(bucket, user_address, results).await,
-        )
-        .await
+        let output = self.execute_query(query).await?;
+        // The graph names a work `post:<id>`; everything that reads these scores (the cache, the
+        // feed's boost) knows it as `<id>`.
+        let results: Vec<(String, f64)> = parse_nebula_table(&output, 1, 2)
+            .into_iter()
+            .filter_map(|(vid, score)| vid.strip_prefix("post:").map(|id| (id.to_owned(), score)))
+            .collect();
+        if let Some(ref cache) = self.cache {
+            cache.set_fof_recs(bucket, user_address, &results).await;
+        }
+        Ok(results)
     }
 
     /// ByteGraph FoF traversal — friends-of-friends who liked the same content.

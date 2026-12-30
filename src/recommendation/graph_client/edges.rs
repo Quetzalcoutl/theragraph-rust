@@ -445,10 +445,9 @@ impl<T: GraphTransport> GraphClient<T> {
         let (buyer_seen, pid_seen) = self.vertex_bloom_check(&buyer_vid, &pid_vid).await;
         let query = nql::purchases((&buyer, buyer_seen), (&post, pid_seen), &event);
         self.execute_write_or_dlq("purchases_edge", &buyer_vid, &pid_vid, &query).await;
-        // Invalidate the buyer's FoF and recommendation caches so their followers
-        // see the purchase signal on the next feed open rather than after the full TTL.
+        // The buyer's own feed changes. Their friend signals do not (those come from what the
+        // people they follow did), so they are kept.
         if let Some(ref cache) = self.cache {
-            cache.delete_fof_all(buyer.as_str()).await;
             cache.delete_recommendations(buyer.as_str()).await;
         }
         self.mark_vertices_seen(buyer_vid, pid_vid);
