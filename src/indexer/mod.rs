@@ -12,14 +12,11 @@
 //!   name — so every event was processed twice from two independent block
 //!   cursors. Removed; see the comment on `spawn_indexers` in main.rs for the
 //!   full history.
-//! - `thera_friendz_v2` - the indexer for the v10 `TheraFriendzV2` contract
-//!   (`THERA_FRIENDZ_V2_ADDRESS`), which the app has minted against since the
-//!   v10 cutover but which, until this indexer existed, no watcher observed.
-//!   Runs alongside `thera_friendz` (v1), never replacing it — old content
-//!   must keep working. See its module doc for the event-ABI mapping.
+//!
+//! The marketplace (`TheraFriendzV2`/V3) is NOT indexed here: the Elixir indexer's `MarketV2` projector is the one projection of it.
+//! A second translator fed the same events to Elixir's v1 handlers over Kafka.
 
 pub mod thera_friendz;
-pub mod thera_friendz_v2;
 pub mod thera_social;
 
 use crate::error::{Error, Result};
@@ -27,7 +24,7 @@ use crate::kafka::KafkaProducer;
 use alloy::primitives::Address;
 use alloy::network::Ethereum;
 use alloy::providers::{Provider, RootProvider};
-use alloy::rpc::types::{Filter, Log};
+use alloy::rpc::types::Filter;
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,23 +47,6 @@ pub trait ContractType: Send + Sync + 'static {
     fn event_parse_type(&self) -> &'static str;
     /// Human-readable name for log messages.
     fn display_name(&self) -> &'static str;
-
-    /// Turn one fetched batch of raw logs into the outgoing parsed events.
-    ///
-    /// Default: parse each log independently via `events::parse_log` — today's
-    /// behavior for every existing indexer (one raw log == one logical event).
-    /// Override this when a contract's logical event is split across multiple
-    /// raw logs in the same transaction and needs batch-local correlation
-    /// before it can be emitted. `TheraFriendzV2Contract` is the first such
-    /// case: its `ListingCreated` + `ContentMetadata` pair (always emitted
-    /// together) only becomes one "ContentMinted" event once both are seen.
-    /// A transaction's logs can never span a block-range batch boundary, so
-    /// correlating within one `parse_logs` call is always sufficient.
-    fn parse_logs(&self, logs: &[Log]) -> Vec<Result<crate::events::ParsedEvent>> {
-        logs.iter()
-            .map(|log| crate::events::parse_log(log, self.event_parse_type()))
-            .collect()
-    }
 }
 
 /// One indexer instance for any `ContractType`.
@@ -180,12 +160,11 @@ impl<C: ContractType> GenericIndexer<C> {
         // Fan out log processing concurrently — each event independently hits Kafka
         // (and no shared mutable state), so processing them in parallel gives
         // ~N× throughput on busy blocks without any coordination overhead.
-        //
-        // Parsing happens up front via `parse_logs` (not per-log inside the
-        // fan-out) so a `ContractType` that needs to correlate multiple raw
-        // logs into one event (see the trait doc) sees the whole batch at once.
         if !logs.is_empty() {
-            let parsed_events = self.contract.parse_logs(&logs);
+            let parsed_events: Vec<_> = logs
+                .iter()
+                .map(|log| crate::events::parse_log(log, self.contract.event_parse_type()))
+                .collect();
             let kafka = self.kafka.clone();
             let indexer_name = self.contract.display_name();
             let direct = self.direct.clone();
@@ -226,8 +205,7 @@ impl<C: ContractType> GenericIndexer<C> {
     }
 
     /// Send one already-parsed event to Kafka (or the direct-handler path when
-    /// Kafka is disabled). Shared by every `parse_logs` result (which may synthesize an event from
-    /// more than one raw log, or emit zero events for a log that doesn't produce one).
+    /// Kafka is disabled).
     async fn dispatch_parsed_event(
         parsed: crate::events::ParsedEvent,
         kafka: &KafkaProducer,

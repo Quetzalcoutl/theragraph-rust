@@ -307,12 +307,6 @@ pub struct ApiConfig {
 pub struct ContractAddresses {
     pub thera_friendz: String,
     pub thera_social: String,
-    /// v10 `TheraFriendzV2` — the contract therafriendz actually mints every
-    /// content type against today (see `therafriendz/tokens.ts`). Separate
-    /// from `thera_friendz` (v1/legacy) because its event ABI is completely
-    /// different (`ListingCreated`/`CopyPurchased`/… vs `ContentMinted`/…) —
-    /// see `indexer::thera_friendz_v2`.
-    pub thera_friendz_v2: String,
 }
 
 // ============================================================================
@@ -327,12 +321,6 @@ pub struct ContractAddresses {
 /// SignatureChecker.isValidSignatureNow, paired with a matching fix in
 /// TheraAccount.sol's isValidSignature. See therawallet/contracts/TheraFriendz.sol.
 pub const THERA_FRIENDZ: &str = "0x11d0e8f0ed3e7bbbf2fd4ca33ad9cd9aa798b0e8";
-
-// The v3 market (`TheraFriendzV3`, same event ABI as `TheraFriendzV2`) is not a constant any more: it mints copy ids `(originalId << 64) | serial`
-// (ticket 037, `crate::token_id`) and a redeploy replaces it, so its address comes from the chain manifest (`chain_manifest::marketplace`, the same
-// file the app, the indexer and the bundler read). `THERA_FRIENDZ_V2_ADDRESS` in the environment still wins; a stale override beats the manifest,
-// so do not leave one set after a redeploy. A fresh cursor starts at `START_BLOCK`; set `START_BLOCK` to the manifest's
-// `marketStartBlock` to begin at the deployment instead of replaying older blocks.
 
 /// Starting block for TheraFriendz contract indexing (sepolia — 2026-09-21 redeploy)
 pub const START_BLOCK: u64 = 11748133;
@@ -406,14 +394,13 @@ impl Config {
         }
 
         let blockchain = BlockchainConfig::from_env()?;
-        let chain_id = blockchain.chain_id;
         let config = Self {
             blockchain,
             kafka: KafkaConfig::from_env()?,
             database: DatabaseConfig::from_env()?,
             elixir_database: DatabaseConfig::from_env_elixir()?,
             api: ApiConfig::from_env()?,
-            contracts: ContractAddresses::from_env(chain_id)?,
+            contracts: ContractAddresses::from_env()?,
             recommendation: RecommendationConfig::from_env()?,
             nebula: NebulaConfig::from_env()?,
             purchase_signals: PurchaseSignalsConfig::from_env()?,
@@ -440,7 +427,6 @@ impl Config {
         for (name, addr) in [
             ("THERA_FRIEND_ADDRESS", &self.contracts.thera_friendz),
             ("THERA_SOCIAL_ADDRESS", &self.contracts.thera_social),
-            ("THERA_FRIENDZ_V2_ADDRESS", &self.contracts.thera_friendz_v2),
         ] {
             if !addr.starts_with("0x") || addr.len() != 42 {
                 return Err(Error::InvalidConfig {
@@ -471,7 +457,6 @@ impl Config {
         info!("    Poll Interval: {:?}", self.blockchain.poll_interval);
         info!("  Contracts:");
         info!("    TheraFriendz (v1):  {}", self.contracts.thera_friendz);
-        info!("    TheraFriendzV2 (v10): {}", self.contracts.thera_friendz_v2);
         info!("  Database:");
         info!(
             "    Pool Size: {}-{}",
@@ -638,7 +623,7 @@ impl ApiConfig {
 }
 
 impl ContractAddresses {
-    pub fn from_env(chain_id: u64) -> Result<Self> {
+    pub fn from_env() -> Result<Self> {
         // Accept multiple environment variable names for compatibility
         let friends_addr = std::env::var("THERA_FRIEND_ADDRESS")
             .or_else(|_| std::env::var("THERA_FRIENDZ_ADDRESS"))
@@ -649,20 +634,9 @@ impl ContractAddresses {
         let social_addr =
             std::env::var("THERA_SOCIAL_ADDRESS").unwrap_or_else(|_| friends_addr.clone());
 
-        // The marketplace: the environment wins, otherwise the chain manifest's address for this chain. A chain whose manifest names
-        // none refuses to start (a market address of ANOTHER chain is worse than none).
-        let friendz_v2_addr = match std::env::var("THERA_FRIENDZ_V2_ADDRESS") {
-            Ok(address) => address,
-            Err(_) => chain_manifest::marketplace(chain_id).ok_or_else(|| Error::InvalidConfig {
-                key: "THERA_FRIENDZ_V2_ADDRESS",
-                message: format!("the chain manifest names no marketplace for CHAIN_ID={chain_id}: set THERA_FRIENDZ_V2_ADDRESS").into(),
-            })?,
-        };
-
         Ok(Self {
             thera_friendz: friends_addr,
             thera_social: social_addr,
-            thera_friendz_v2: friendz_v2_addr,
         })
     }
 }
@@ -775,8 +749,6 @@ fn mask_url(url: &str) -> String {
 // Tests
 // ============================================================================
 
-
-mod chain_manifest;
 
 #[cfg(test)]
 mod tests;

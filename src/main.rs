@@ -342,17 +342,6 @@ fn spawn_indexers(state: Arc<AppState>) -> Vec<tokio::task::JoinHandle<()>> {
         }
     }));
 
-    // TheraFriendzV2 (v10) indexer — the contract the app actually mints
-    // against today. Additive: runs alongside the v1 indexer above on its own
-    // contract address and block cursor, never replacing it. See
-    // indexer::thera_friendz_v2 for the event-ABI mapping.
-    let v2_state = state.clone();
-    handles.push(tokio::spawn(async move {
-        if let Err(e) = indexer::thera_friendz_v2::run_with_state(v2_state).await {
-            error!("Indexer 'thera_friendz_v2' failed: {:?}", e);
-        }
-    }));
-
     handles
 }
 
