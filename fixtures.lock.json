@@ -39,7 +39,7 @@
         "theragraph/theragraph-indexer/test/support/fixtures/rust-route-manifest.json"
       ],
       "path": "contract/route_manifest.json",
-      "sha256": "7f5934e514a858ce51dd4e5a713c45425c42d7eb31bf20f5cf4514bb26ed0dcc"
+      "sha256": "5ad3c097bdb35bba4d487f5d54099a7e4e3b93817a3ecd0fec70b46acfca907b"
     }
   ]
 }

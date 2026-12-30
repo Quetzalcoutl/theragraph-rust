@@ -94,11 +94,6 @@
     },
     {
       "method": "POST",
-      "path": "/api/v1/interactions/batch",
-      "policy": "allowed"
-    },
-    {
-      "method": "POST",
       "path": "/api/v1/preferences/seed",
       "policy": "internal_only"
     },

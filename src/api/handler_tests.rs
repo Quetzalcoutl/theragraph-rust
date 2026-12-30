@@ -197,23 +197,6 @@ async fn a_valid_interaction_whose_database_write_fails_is_a_503() {
     assert_infrastructure_failure(status, &body, "interactions");
 }
 
-#[tokio::test]
-async fn the_view_batch_refuses_an_empty_or_wholly_invalid_batch() {
-    let app = app();
-    refused(&app, "POST", "/api/v1/interactions/batch", Some(serde_json::json!({ "interactions": [] })), StatusCode::BAD_REQUEST).await;
-    let only_a_like = serde_json::json!({ "interactions": [interaction("like", serde_json::json!({}))] });
-    refused(&app, "POST", "/api/v1/interactions/batch", Some(only_a_like), StatusCode::BAD_REQUEST).await;
-    let too_many = serde_json::json!({ "interactions": (0..=crate::recommendation::recorder::MAX_VIEW_BATCH).map(|_| interaction("view", serde_json::json!({}))).collect::<Vec<_>>() });
-    refused(&app, "POST", "/api/v1/interactions/batch", Some(too_many), StatusCode::BAD_REQUEST).await;
-}
-
-#[tokio::test]
-async fn a_valid_view_batch_whose_database_write_fails_is_a_503() {
-    let body = serde_json::json!({ "interactions": [interaction("view", serde_json::json!({ "view_duration_ms": 1000 }))] });
-    let (status, text) = call(&app(), "POST", "/api/v1/interactions/batch", Some(body)).await;
-    assert_infrastructure_failure(status, &text, "interactions/batch");
-}
-
 // ── preferences, seeding, rebuilds ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]

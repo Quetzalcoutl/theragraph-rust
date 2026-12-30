@@ -13,12 +13,10 @@
 //! | `decay`   | apply_preference_decay — daily maintenance pass |
 //! | `rebuild` | rebuild_user_preferences / rebuild_all_user_preferences — on-demand recovery by replaying user_interactions |
 
-mod batch;
 mod decay;
 mod rebuild;
 mod seeding;
 
-pub use batch::*;
 pub use decay::*;
 pub use rebuild::*;
 pub use seeding::*;
