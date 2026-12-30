@@ -267,7 +267,7 @@ mod tests {
         ok(&format!("{PRE}INSERT EDGE comments_on(c) VALUES \"a\" -> \"b\":(\"x; DROP SPACE theragraph\");"));
         // read / schema statements are not replayable writes
         no_unknown(&format!("{PRE}GO FROM \"user:{A}\" OVER follows;"));
-        no_unknown(&format!("{PRE}LOOKUP ON recommended_to WHERE recommended_to.computed_at < 1;"));
+        no_unknown(&format!("{PRE}LOOKUP ON comments_on WHERE comments_on.commented_at < 1;"));
         no_unknown(&format!("{PRE}UPDATE VERTEX ON post \"post:p\" SET price = 1;"));
         // shape of the count
         no(&format!("{PRE}"), DlqRejected::WrongStatementCount(0));

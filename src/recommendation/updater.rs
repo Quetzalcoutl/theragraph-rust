@@ -1,6 +1,6 @@
 use crate::recommendation::engine::RecommendationEngine;
 use crate::recommendation::graph_client::GraphTraversal;
-use crate::recommendation::graph_client::{nql, nql_read::{self, StaleEdge}};
+use crate::recommendation::graph_client::{nql, nql_read};
 use crate::recommendation::schema_consts::{EdgeKey, GraphVid};
 use crate::recommendation::scoring::ScoredNft;
 use chrono::{Duration as ChronoDuration, NaiveDateTime, Utc};
@@ -200,14 +200,6 @@ pub async fn update_all_recommendations(
         stats.total_count
     );
 
-    // Prune stale recommended_to edges (older than 30 days).
-    // Called here so pruning runs once per update cycle rather than on a separate timer.
-    // prune_stale_recommended_to uses rec_to_computed_index (migration 11) which is a
-    // LOOKUP ON — index-backed and fast at steady state.
-    prune_stale_recommended_to(graph_client.as_ref(), 30)
-        .await
-        .unwrap_or_else(|e| warn!("prune_stale_recommended_to failed: {e}"));
-
     // Prune stale comments_on edges (older than 90 days).
     // comments_on grows ~N_comments/day unboundedly. 90-day window keeps enough
     // signal for FoF traversals while bounding edge count.
@@ -295,15 +287,14 @@ fn cutoff_secs(older_than_days: u32) -> u64 {
 }
 
 /// Phase 1 LOOKUP, parse, phase 2 DELETE in 100-edge batches (keeps statement size bounded).
-async fn prune_stale_edges(
+async fn prune_comments(
     graph_client: &dyn GraphTraversal,
-    which: StaleEdge,
     older_than_days: u32,
     op: &'static str,
 ) -> anyhow::Result<()> {
     let cutoff = cutoff_secs(older_than_days);
 
-    let lookup_out = graph_client.write_stmt(&nql_read::stale_edges_lookup(which, cutoff)).await
+    let lookup_out = graph_client.write_stmt(&nql_read::stale_comments_lookup(cutoff)).await
         .map_err(|e| { error!("{op}: lookup failed: {e}"); e })?;
 
     let edges = parse_nebula_edge_rows(&lookup_out);
@@ -316,7 +307,7 @@ async fn prune_stale_edges(
     info!(older_than_days, cutoff, count = edges.len(), "{op}: deleting stale edges");
 
     for chunk in edges.chunks(100) {
-        if let Some(delete) = nql::delete_ranked_edges(which, chunk) {
+        if let Some(delete) = nql::delete_comments(chunk) {
             if let Err(e) = graph_client.write_stmt(&delete).await {
                 error!("{op}: batch delete failed: {e}");
                 return Err(e);
@@ -328,24 +319,6 @@ async fn prune_stale_edges(
     Ok(())
 }
 
-/// Delete stale `recommended_to` edges older than `older_than_days`.
-///
-/// Migration 11 (rec_to_computed_index) must be applied first or the LOOKUP scan
-/// degrades to a full edge-type scan on large clusters.
-///
-/// Uses a two-phase approach (see `parse_nebula_edge_rows`) because nebula-console's
-/// interactive mode isolates `$var` per statement — compound queries with `$var`
-/// spanning statement boundaries always fail with -1009 "Missing yield clause".
-///
-/// Call from a periodic timer (recommended: daily). Default cutoff: 30 days.
-#[instrument(skip(graph_client), fields(older_than_days))]
-pub async fn prune_stale_recommended_to(
-    graph_client: &dyn GraphTraversal,
-    older_than_days: u32,
-) -> anyhow::Result<()> {
-    prune_stale_edges(graph_client, StaleEdge::RecommendedTo, older_than_days, "prune_stale_recommended_to").await
-}
-
 /// Delete stale `comments_on` edges older than `older_than_days`.
 ///
 /// Requires `comments_on_prune_idx` (migration 19) — without it NebulaGraph
@@ -354,19 +327,19 @@ pub async fn prune_stale_recommended_to(
 /// 90-day default keeps enough recency signal for FoF traversal while bounding
 /// unbounded growth (~N_comments/day at steady state).
 ///
-/// Same two-phase approach as `prune_stale_recommended_to` — see that function's
-/// doc for why the `$var` compound-query pattern fails in interactive mode.
+/// Two phases (see `parse_nebula_edge_rows`): nebula-console isolates `$var` per statement, so a
+/// LOOKUP piped into a DELETE through a variable always fails.
 #[instrument(skip(graph_client), fields(older_than_days))]
 pub async fn prune_stale_comments_on(
     graph_client: &dyn GraphTraversal,
     older_than_days: u32,
 ) -> anyhow::Result<()> {
-    prune_stale_edges(graph_client, StaleEdge::CommentsOn, older_than_days, "prune_stale_comments_on").await
+    prune_comments(graph_client, older_than_days, "prune_stale_comments_on").await
 }
 
 #[cfg(test)]
 mod prune_statement_tests {
-    //! Pins the exact nGQL the two prune jobs emit (LOOKUP then batched DELETE EDGE),
+    //! Pins the exact nGQL the prune job emits (LOOKUP then batched DELETE EDGE),
     //! so moving them onto typed builders cannot change a byte of it.
     use super::*;
     use crate::recommendation::graph_client::test_support::CannedTransport;
@@ -395,27 +368,6 @@ mod prune_statement_tests {
     }
 
     #[tokio::test]
-    async fn golden_prune_recommended_to_lookup_then_delete() {
-        let rows = vec![
-            (q(USER_A), q("post:abc-1"), 0),
-            (q(USER_A), q("post:def_2"), 7),
-        ];
-        let (t, log) = CannedTransport::new(&table(&rows));
-        let gc = GraphClient::with_transport(t);
-        prune_stale_recommended_to(&gc, 30).await.unwrap();
-        let log = log.lock().unwrap().clone();
-        assert_eq!(log.len(), 2, "{log:?}");
-        assert_eq!(
-            mask_cutoff(&log[0]),
-            "USE theragraph; LOOKUP ON recommended_to WHERE recommended_to.computed_at < <CUTOFF> YIELD src(edge) AS src, dst(edge) AS dst, rank(edge) AS rank;"
-        );
-        assert_eq!(
-            log[1],
-            format!("USE theragraph; DELETE EDGE recommended_to \"{USER_A}\" -> \"post:abc-1\" @ 0, \"{USER_A}\" -> \"post:def_2\" @ 7;")
-        );
-    }
-
-    #[tokio::test]
     async fn golden_prune_comments_on_lookup_then_delete() {
         let rows = vec![(q(USER_A), q("post:p1"), 1002855686531440931)];
         let (t, log) = CannedTransport::new(&table(&rows));
@@ -438,7 +390,7 @@ mod prune_statement_tests {
         let rows: Vec<_> = (0..250).map(|i| (q(USER_A), q(&format!("post:p{i}")), 0)).collect();
         let (t, log) = CannedTransport::new(&table(&rows));
         let gc = GraphClient::with_transport(t);
-        prune_stale_recommended_to(&gc, 30).await.unwrap();
+        prune_stale_comments_on(&gc, 90).await.unwrap();
         let log = log.lock().unwrap().clone();
         assert_eq!(log.len(), 4, "1 lookup + 3 delete batches");
         assert_eq!(log[1].matches(" -> ").count(), 100);
@@ -470,12 +422,12 @@ mod prune_statement_tests {
         ];
         let (t, log) = CannedTransport::new(&table(&rows));
         let gc = GraphClient::with_transport(t);
-        prune_stale_recommended_to(&gc, 30).await.unwrap();
+        prune_stale_comments_on(&gc, 90).await.unwrap();
         let log = log.lock().unwrap().clone();
         assert_eq!(log.len(), 2, "{log:?}");
         assert_eq!(
             log[1],
-            format!("USE theragraph; DELETE EDGE recommended_to \"{USER_A}\" -> \"post:good-1\" @ 0, \"{USER_A}\" -> \"post:good-2\" @ 3;")
+            format!("USE theragraph; DELETE EDGE comments_on \"{USER_A}\" -> \"post:good-1\" @ 0, \"{USER_A}\" -> \"post:good-2\" @ 3;")
         );
         assert!(!log[1].contains("DROP") && !log[1].contains("usr:") && !log[1].contains("other:"), "{}", log[1]);
     }

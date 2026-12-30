@@ -20,7 +20,7 @@
 //! only come from `Stmt::constant` (a literal) or `Stmt::from_dlq_row` (a validated replay).
 //! `migrated_files_have_no_raw_vid_calls` enforces that for every file in the crate.
 
-use super::nql_read::{StaleEdge, TasteEdge};
+use super::nql_read::TasteEdge;
 use super::stmt::Stmt;
 use crate::recommendation::schema_consts::{
     comment_rank, ensure_post_vertex_nql, ensure_user_vertex_nql, CommentPreview, EdgeKey, EventId,
@@ -481,9 +481,9 @@ pub(crate) fn ensure_user_vertex(user: &ValidAddr) -> Stmt {
     Stmt::built(format!("USE {SPACE_THERAGRAPH}; {}", ensure_user_vertex_nql(&user.vid(), user.as_str())))
 }
 
-/// `USE {space}; DELETE EDGE {edge} "src" -> "dst" @ rank, ...;` for edges a LOOKUP returned,
+/// `USE {space}; DELETE EDGE comments_on "src" -> "dst" @ rank, ...;` for edges a LOOKUP returned,
 /// or None when `rows` is empty. Endpoints are `GraphVid`s validated when the rows were parsed.
-pub(crate) fn delete_ranked_edges(which: StaleEdge, rows: &[EdgeKey]) -> Option<Stmt> {
+pub(crate) fn delete_comments(rows: &[EdgeKey]) -> Option<Stmt> {
     if rows.is_empty() {
         return None;
     }
@@ -491,7 +491,7 @@ pub(crate) fn delete_ranked_edges(which: StaleEdge, rows: &[EdgeKey]) -> Option<
         .iter()
         .map(|r| format!("\"{}\" -> \"{}\" @ {}", r.src.as_str(), r.dst.as_str(), r.rank))
         .collect();
-    Some(Stmt::built(format!("USE {SPACE_THERAGRAPH}; DELETE EDGE {} {};", which.edge(), list.join(", "))))
+    Some(Stmt::built(format!("USE {SPACE_THERAGRAPH}; DELETE EDGE {EDGE_COMMENTS_ON} {};", list.join(", "))))
 }
 
 #[cfg(test)]

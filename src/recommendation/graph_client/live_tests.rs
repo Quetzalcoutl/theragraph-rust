@@ -201,25 +201,3 @@ async fn accumulating_writes_add_up() {
     // 900 seconds in all, counted once
     assert!(got[0] == 2.0 && got[1] == 900.0 && close(got[2], 10.0 * (1.0 - (-0.5f64).exp())), "{got:?}");
 }
-
-#[tokio::test]
-#[ignore]
-async fn served_flag_is_set_and_a_missing_edge_is_not_a_graph_failure() {
-    let (gc, id) = (live().await, Ids::new());
-    let (me, p1, p2) = (id.addr(1), id.post(1), id.post(2));
-    let (src, never) = (format!("user:{me}"), id.post(99));
-    gc.write_recommended_to_batch(&me, &[(p1.as_str().into(), 3.0), (p2.as_str().into(), 1.0)]).await.unwrap();
-    gc.mark_recommendation_served(&me, &p1).await;
-    // a missing edge first in the batch does not stop the ones after it
-    gc.mark_recommendations_served_batch(&me, &[never.clone(), p2.clone()]).await;
-    for p in [&p1, &p2] {
-        let q = Stmt::built(format!(
-            "USE theragraph;\nFETCH PROP ON recommended_to \"{src}\" -> \"post:{p}\" YIELD recommended_to.served AS served;"
-        ));
-        assert!(run(&gc, &q).await.contains("| true"), "{p} not marked served");
-    }
-    for _ in 0..4 {
-        gc.mark_recommendation_served(&me, &never).await;
-    }
-    assert!(!gc.write_cb.is_open(), "clicks on works never recommended opened the write breaker");
-}

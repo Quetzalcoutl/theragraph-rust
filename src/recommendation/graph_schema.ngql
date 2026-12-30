@@ -21,7 +21,7 @@
 --   purchases          — user → post, dedicated purchase edge (migration 15)
 --   view_event         — user → post, dwell-time view
 --   creator_affinity   — user → user, accumulated view-derived affinity toward a creator
---   recommended_to     — user → post, served-recommendation audit trail (feedback loop)
+--   recommended_to     — unused since 2026-12-30: nothing writes or reads it
 --   comments_on        — user → post
 --   bookmarked         — user → post
 --   shared             — user → post

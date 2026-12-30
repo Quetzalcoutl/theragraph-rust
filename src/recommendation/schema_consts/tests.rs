@@ -160,7 +160,6 @@ Empty set (time spent 123/456 us)\n";
         assert_eq!(EDGE_PURCHASES, "purchases");
         assert_eq!(EDGE_VIEW_EVENT, "view_event");
         assert_eq!(EDGE_CREATOR_AFFINITY, "creator_affinity");
-        assert_eq!(EDGE_RECOMMENDED_TO, "recommended_to");
         assert_eq!(EDGE_COMMENTS_ON, "comments_on");
         assert_eq!(SPACE_THERAGRAPH, "theragraph");
         assert_eq!(PROP_PURCHASED_AT, "purchased_at");

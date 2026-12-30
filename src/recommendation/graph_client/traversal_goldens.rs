@@ -1,5 +1,4 @@
-//! Stage-2 safety net: the EXACT nGQL text of every `traversal.rs` read and
-//! recommended_to write, one statement per line. Literal on
+//! Stage-2 safety net: the EXACT nGQL text of every `traversal.rs` read, one statement per line. Literal on
 //! purpose; the typed read builders must reproduce these byte for byte. That a real NebulaGraph
 //! accepts them is checked by `live_tests` (ignored by default: it needs a server).
 //! `A`/`B` are lowercase; `*_mixed` pins that a checksummed address is lowercased.
@@ -147,66 +146,6 @@ GO FROM "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" OVER style_preference 
 }
 
 #[tokio::test]
-async fn golden_write_rec_batch() {
-    let gc = client();
-    gc.write_recommended_to_batch(A, &[("p1".into(), 3.0), ("p2".into(), 1.0)]).await.unwrap();
-    assert_eq!(sent(&gc), vec![
-        r####"USE theragraph;
-INSERT VERTEX IF NOT EXISTS user(id, username, followers_count, following_count, total_likes_given, total_posts) VALUES "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "", 0, 0, 0, 0);
-INSERT VERTEX IF NOT EXISTS post(id, content, author_id, views, likes, hashtags, content_type) VALUES "post:p1":("p1", "", "", 0, 0, "", "");
-INSERT EDGE IF NOT EXISTS recommended_to(score, served, computed_at) VALUES "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" -> "post:p1"@0:(1, false, now());
-UPDATE EDGE ON recommended_to "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" -> "post:p1"@0 SET score = 1, computed_at = now() WHEN recommended_to.served == false YIELD recommended_to.served AS served;
-INSERT VERTEX IF NOT EXISTS post(id, content, author_id, views, likes, hashtags, content_type) VALUES "post:p2":("p2", "", "", 0, 0, "", "");
-INSERT EDGE IF NOT EXISTS recommended_to(score, served, computed_at) VALUES "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" -> "post:p2"@0:(0, false, now());
-UPDATE EDGE ON recommended_to "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" -> "post:p2"@0 SET score = 0, computed_at = now() WHEN recommended_to.served == false YIELD recommended_to.served AS served;
-"####
-    ]);
-}
-
-#[tokio::test]
-async fn golden_write_rec_multi() {
-    let gc = client();
-    gc.write_recommended_to_batch_multi(&[(A.to_string(), vec![("p1".into(), 3.0f32), ("p2".into(), 1.0)].into_boxed_slice()), (B.to_string(), vec![("p3".into(), 2.0f32)].into_boxed_slice())]).await.unwrap();
-    assert_eq!(sent(&gc), vec![
-        r####"USE theragraph;
-INSERT VERTEX IF NOT EXISTS user(id, username, followers_count, following_count, total_likes_given, total_posts) VALUES "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "", 0, 0, 0, 0);
-INSERT VERTEX IF NOT EXISTS post(id, content, author_id, views, likes, hashtags, content_type) VALUES "post:p1":("p1", "", "", 0, 0, "", "");
-INSERT EDGE IF NOT EXISTS recommended_to(score, served, computed_at) VALUES "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" -> "post:p1"@0:(1, false, now());
-UPDATE EDGE ON recommended_to "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" -> "post:p1"@0 SET score = 1, computed_at = now() WHEN recommended_to.served == false YIELD recommended_to.served AS served;
-INSERT VERTEX IF NOT EXISTS post(id, content, author_id, views, likes, hashtags, content_type) VALUES "post:p2":("p2", "", "", 0, 0, "", "");
-INSERT EDGE IF NOT EXISTS recommended_to(score, served, computed_at) VALUES "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" -> "post:p2"@0:(0, false, now());
-UPDATE EDGE ON recommended_to "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" -> "post:p2"@0 SET score = 0, computed_at = now() WHEN recommended_to.served == false YIELD recommended_to.served AS served;
-INSERT VERTEX IF NOT EXISTS user(id, username, followers_count, following_count, total_likes_given, total_posts) VALUES "user:0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb":("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "", 0, 0, 0, 0);
-INSERT VERTEX IF NOT EXISTS post(id, content, author_id, views, likes, hashtags, content_type) VALUES "post:p3":("p3", "", "", 0, 0, "", "");
-INSERT EDGE IF NOT EXISTS recommended_to(score, served, computed_at) VALUES "user:0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" -> "post:p3"@0:(1, false, now());
-UPDATE EDGE ON recommended_to "user:0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" -> "post:p3"@0 SET score = 1, computed_at = now() WHEN recommended_to.served == false YIELD recommended_to.served AS served;
-"####
-    ]);
-}
-
-#[tokio::test]
-async fn golden_write_served() {
-    let gc = client();
-    gc.mark_recommendation_served(A, "p1").await;
-    assert_eq!(sent(&gc), vec![
-        r####"USE theragraph;
-UPDATE EDGE ON recommended_to "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" -> "post:p1"@0 SET served = true, computed_at = now() WHEN recommended_to.served == false YIELD recommended_to.served AS served;"####
-    ]);
-}
-
-#[tokio::test]
-async fn golden_write_served_batch() {
-    let gc = client();
-    gc.mark_recommendations_served_batch(A, &["p1".to_string(), "p2".to_string()]).await;
-    assert_eq!(sent(&gc), vec![
-        r####"USE theragraph;
-UPDATE EDGE ON recommended_to "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" -> "post:p1"@0 SET served = true, computed_at = now() WHEN recommended_to.served == false YIELD recommended_to.served AS served;
-UPDATE EDGE ON recommended_to "user:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" -> "post:p2"@0 SET served = true, computed_at = now() WHEN recommended_to.served == false YIELD recommended_to.served AS served;
-"####
-    ]);
-}
-
-#[tokio::test]
 async fn golden_hostile_reads_reach_no_transport() {
     let gc = client();
     let bad = "0xAAAA\"; DROP";
@@ -217,8 +156,5 @@ async fn golden_hostile_reads_reach_no_transport() {
     assert!(gc.get_style_preferences(bad).await.is_err());
     assert!(gc.get_genre_preferences(bad).await.is_err());
     assert!(gc.get_declared_genre_slugs(bad).await.is_err());
-    gc.write_recommended_to_batch(bad, &[("p1".into(), 1.0)]).await.unwrap();
-    gc.mark_recommendation_served(A, "p\"; DROP").await;
-    gc.mark_recommendations_served_batch(bad, &["p1".to_string()]).await;
     assert!(sent(&gc).is_empty());
 }

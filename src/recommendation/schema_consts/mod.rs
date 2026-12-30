@@ -93,7 +93,6 @@ pub const EDGE_LIKES: &str = "likes";
 pub const EDGE_PURCHASES: &str = "purchases";
 pub const EDGE_VIEW_EVENT: &str = "view_event";
 pub const EDGE_CREATOR_AFFINITY: &str = "creator_affinity";
-pub const EDGE_RECOMMENDED_TO: &str = "recommended_to";
 pub const EDGE_COMMENTS_ON: &str = "comments_on";
 /// TAG-S29-04: bookmark and share edges — highest-intent signals missing from the
 /// recommendation graph.  Schema defined in migration 009.
@@ -125,14 +124,11 @@ pub const PROP_REWATCH_COUNT: &str = "rewatch_count";
 // will flag any addition to the catalog that is not yet wired up.
 pub const PROP_DURATION_SECONDS: &str = "duration_seconds";
 pub const PROP_WEIGHT: &str = "weight";
-pub const PROP_SCORE: &str = "score";
-pub const PROP_SERVED: &str = "served";
 pub const PROP_EVENT_ID: &str = "event_id";
 #[cfg(test)]
 pub const PROP_FOLLOWED_AT: &str = "followed_at";
 pub const PROP_LIKED_AT: &str = "liked_at";
 pub const PROP_COMMENTED_AT: &str = "commented_at";
-pub const PROP_COMPUTED_AT: &str = "computed_at";
 pub const PROP_EVENT_TIME: &str = "event_time";
 pub const PROP_TOTAL_VIEWS: &str = "total_views";
 pub const PROP_TOTAL_DURATION_SECS: &str = "total_duration_secs";

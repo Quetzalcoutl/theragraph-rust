@@ -392,22 +392,11 @@ pub async fn start_server(
     let cors_origins = api_config.cors_origins.clone();
     let graph: Option<Arc<dyn GraphTraversal>> = graph_client;
 
-    let rec_to_tx = graph.as_ref().map(|gt| {
-        crate::recommendation::recommended_to_buffer::start_flusher(
-            Arc::clone(gt),
-            Some(Arc::clone(&task_tracker)),
-        )
-    });
-
     let engine = {
         let mut e = RecommendationEngine::new(pool.clone())
-            .with_cache(rec_cache.clone())
-            .with_task_tracker(Arc::clone(&task_tracker));
+            .with_cache(rec_cache.clone());
         if let Some(ref gt) = graph {
             e = e.with_graph_client(Arc::clone(gt));
-        }
-        if let Some(tx) = rec_to_tx {
-            e = e.with_recommended_to_sender(tx);
         }
         e
     };

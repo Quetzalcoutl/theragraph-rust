@@ -56,21 +56,11 @@ pub struct RecommendationEngine {
     // Arc<RwLock<>> allows live weight updates from the score-updater task
     // without restarting the engine. Clone is cheap (Arc refcount bump).
     pub(super) weights: std::sync::Arc<std::sync::RwLock<ScoringWeights>>,
-    /// Optional graph client — when present, the engine writes `recommended_to`
-    /// edges after each serve so the feedback loop is closed at the graph layer.
+    /// Optional graph client: declared genre preferences are read through it while ranking.
     pub(super) graph_client: Option<Arc<dyn GraphTraversal>>,
-    /// RS-03: optional TaskTracker shared with AppState.
-    /// When present, fire-and-forget graph writes use task_tracker.spawn() so
-    /// shutdown can drain them via task_tracker.wait().
-    pub(super) task_tracker: Option<Arc<tokio_util::task::TaskTracker>>,
     /// Stampede-guard kernel: owns per-key mutexes and the scoring semaphore.
     /// Testable without a live PgPool or Redis connection.
     pub(super) coalescer: super::coalescer::StampedeCoalescer,
-    /// Sherman Ye: buffered writer for `recommended_to` edges.
-    /// When Some, `spawn_feedback_write` sends to this channel instead of
-    /// spawning per-user tasks — serialises all Nebula writes through one
-    /// background flusher.
-    pub(super) recommended_to_tx: Option<super::recommended_to_buffer::RecommendedToSender>,
 }
 
 impl RecommendationEngine {
@@ -84,7 +74,7 @@ impl RecommendationEngine {
         self
     }
 
-    /// Attach a graph client — enables `recommended_to` feedback writes after each serve.
+    /// Attach a graph client, for the declared genre preferences ranking reads.
     pub fn with_graph_client(mut self, gc: Arc<dyn GraphTraversal>) -> Self {
         self.graph_client = Some(gc);
         self
@@ -116,27 +106,8 @@ impl RecommendationEngine {
             store: CandidateStore::new(pool),
             weights: std::sync::Arc::new(std::sync::RwLock::new(weights)),
             graph_client: None,
-            task_tracker: None,
             coalescer: super::coalescer::StampedeCoalescer::new(scoring_capacity),
-            recommended_to_tx: None,
         }
-    }
-
-    /// Attach a buffered writer for `recommended_to` edges (Sherman Ye's concurrency fix).
-    ///
-    /// Call `recommended_to_buffer::start_flusher` to obtain the sender, then pass it here.
-    /// When set, `spawn_feedback_write` sends to the channel instead of spawning per-user tasks.
-    pub fn with_recommended_to_sender(
-        mut self,
-        tx: super::recommended_to_buffer::RecommendedToSender,
-    ) -> Self {
-        self.recommended_to_tx = Some(tx);
-        self
-    }
-
-    pub fn with_task_tracker(mut self, tracker: Arc<tokio_util::task::TaskTracker>) -> Self {
-        self.task_tracker = Some(tracker);
-        self
     }
 
     /// Hot-reload scoring weights without restarting — called by the score-updater task.
@@ -388,46 +359,5 @@ impl RecommendationEngine {
         offset: usize,
     ) -> Result<Vec<CandidateNft>> {
         repo::get_nfts_from_creators(self.store.pool(), creators, contract_type, limit, offset).await
-    }
-
-    // ── Feedback loop ─────────────────────────────────────────────────────────
-
-    /// Fire-and-forget: write `recommended_to` edges for every served NFT.
-    ///
-    /// Uses task_tracker.spawn() when available so the shutdown path can drain
-    /// in-flight writes; falls back to tokio::spawn() otherwise.
-    pub(super) fn spawn_feedback_write(&self, user_address: &str, result: &[ScoredNft]) {
-        if result.is_empty() {
-            return;
-        }
-        let Some(ref gc) = self.graph_client else {
-            return;
-        };
-        let pairs: Box<[(Box<str>, f32)]> = result.iter().map(|n| (n.nft_id.clone(), n.score)).collect();
-
-        // Sherman Ye: prefer buffered writer — serialises all Nebula writes through one
-        // background task rather than spawning one per user serve.
-        if let Some(ref tx) = self.recommended_to_tx {
-            if let Err(e) = tx.try_send((user_address.to_string(), pairs)) {
-                warn!("recommended_to buffer full — dropping write for {user_address}: {e}");
-                metrics::counter!("rec_recommended_to_buffer_overflow_total").increment(1);
-            }
-            return;
-        }
-
-        // Fallback: legacy per-task spawn (used when buffer not configured).
-        let gc = Arc::clone(gc);
-        let addr = user_address.to_string();
-        let task = async move {
-            if let Err(e) = gc.write_recommended_to_batch(&addr, &pairs).await {
-                tracing::warn!("spawn_feedback_write: write_recommended_to_batch failed for {addr}: {e}");
-            }
-        };
-
-        if let Some(ref tt) = self.task_tracker {
-            tt.spawn(task);
-        } else {
-            tokio::spawn(task);
-        }
     }
 }

@@ -117,7 +117,6 @@ impl RecommendationEngine {
             user_address
         );
 
-        self.spawn_feedback_write(user_address, &result);
 
         Ok(result)
     }
@@ -298,7 +297,6 @@ impl RecommendationEngine {
             }
         }
 
-        self.spawn_feedback_write(user_address, &result);
 
         debug!(
             "Generated {} personalized recommendations for user {}",
@@ -447,7 +445,6 @@ impl RecommendationEngine {
         }
 
         let scored = apply_diversity_shuffle_static(scored, limit);
-        self.spawn_feedback_write(user_address, &scored);
 
         Ok(scored)
     }

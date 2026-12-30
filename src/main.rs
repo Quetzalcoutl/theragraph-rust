@@ -523,10 +523,6 @@ async fn run_score_update_cycle(
     if let Err(e) = recommendation::updater::update_all_recommendations(update_engine, graph_client.clone()).await {
         error!("Failed to update user recommendations: {:?}", e);
     }
-    // NASA-S20-02: prune recommended_to edges older than 30 days.
-    if let Err(e) = recommendation::updater::prune_stale_recommended_to(graph_client.as_ref(), 30).await {
-        error!("Failed to prune stale recommended_to edges: {:?}", e);
-    }
 
     info!("✅ Score updates completed");
 }

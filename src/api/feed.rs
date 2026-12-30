@@ -145,22 +145,6 @@ pub(super) async fn get_recommendations(
         .await
         .map_err(|e| ApiError::failed("get recommendations", e))?;
 
-    // WIRE-01: mark every delivered recommendation as served=true so the
-    // recommended_to edge feedback loop is closed at serve time.
-    if let Some(ref graph) = state.graph {
-        let graph = Arc::clone(graph);
-        let addr = user_address.to_string();
-        let nft_ids: Vec<String> = items.iter().map(|s| s.nft_id.to_string()).collect();
-        // S24-BATCH: single nGQL round-trip instead of N sequential subprocess spawns.
-        let mark_fut = async move {
-            graph.mark_recommendations_served_batch(&addr, &nft_ids).await;
-        };
-        if let Some(ref tracker) = state.task_tracker {
-            tracker.spawn(mark_fut);
-        } else {
-            tokio::spawn(mark_fut);
-        }
-    }
     Ok(Json(build_feed_response(items, limit, Some(false))))
 }
 

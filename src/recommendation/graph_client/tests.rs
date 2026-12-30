@@ -6,10 +6,10 @@ use crate::recommendation::graph_transport::parse_nebula_table;
 use crate::recommendation::schema_consts::{
     vid_user, vid_post, comment_rank,
     SPACE_THERAGRAPH,
-    EDGE_FOLLOWS, EDGE_LIKES, EDGE_PURCHASES, EDGE_RECOMMENDED_TO,
+    EDGE_FOLLOWS, EDGE_LIKES, EDGE_PURCHASES,
     EDGE_COMMENTS_ON, EDGE_BOOKMARKED,
     PROP_WEIGHT, PROP_EVENT_ID, PROP_FOLLOWED_AT, PROP_LIKED_AT, PROP_PURCHASED_AT,
-    PROP_COMMENTED_AT, PROP_BOOKMARKED_AT, PROP_REACTION_TYPE, PROP_COMMENT_TEXT, PROP_SERVED,
+    PROP_COMMENTED_AT, PROP_BOOKMARKED_AT, PROP_REACTION_TYPE, PROP_COMMENT_TEXT,
     ensure_user_vertex_nql, ensure_post_vertex_nql,
 };
 
@@ -165,52 +165,6 @@ async fn golden_delete_bookmark_edge() {
         pid_vid = vid_post(POST_ID),
     );
     assert_eq!(transport.last_query(), expected);
-}
-
-// ── Regression tests: UPDATE EDGE ... WHEN must carry an explicit YIELD ──
-// Nebula rejects `UPDATE EDGE ... WHEN <cond>;` with no YIELD clause as
-// `SemanticError: Missing yield clause` — a real production failure that
-// opened the write circuit breaker after 6-7 consecutive failures on
-// every recommendation-serving write (write_recommended_to_batch is
-// called on every feed request). The other two UPDATE-EDGE-WHEN call
-// sites had the identical gap; they just hadn't been observed failing
-// yet since they only fire on click/purchase, not every feed request.
-
-#[tokio::test]
-async fn write_recommended_to_batch_includes_yield_clause() {
-    let gc = GraphClient::with_transport(CapturingTransport::new());
-    let transport = Arc::clone(&gc.transport);
-    gc.write_recommended_to_batch(ADDR_A, &[(POST_ID.into(), 1.0)]).await.unwrap();
-    let query = transport.last_query();
-    assert!(query.contains("UPDATE EDGE"), "expected an UPDATE EDGE statement: {query}");
-    assert!(
-        query.contains(&format!("YIELD {EDGE_RECOMMENDED_TO}.{PROP_SERVED} AS served")),
-        "UPDATE EDGE ... WHEN needs an explicit YIELD or Nebula rejects it: {query}"
-    );
-}
-
-#[tokio::test]
-async fn mark_recommendation_served_includes_yield_clause() {
-    let gc = GraphClient::with_transport(CapturingTransport::new());
-    let transport = Arc::clone(&gc.transport);
-    gc.mark_recommendation_served(ADDR_A, POST_ID).await;
-    let query = transport.last_query();
-    assert!(
-        query.contains(&format!("YIELD {EDGE_RECOMMENDED_TO}.{PROP_SERVED} AS served")),
-        "UPDATE EDGE ... WHEN needs an explicit YIELD or Nebula rejects it: {query}"
-    );
-}
-
-#[tokio::test]
-async fn mark_recommendations_served_batch_includes_yield_clause() {
-    let gc = GraphClient::with_transport(CapturingTransport::new());
-    let transport = Arc::clone(&gc.transport);
-    gc.mark_recommendations_served_batch(ADDR_A, &[POST_ID.to_owned()]).await;
-    let query = transport.last_query();
-    assert!(
-        query.contains(&format!("YIELD {EDGE_RECOMMENDED_TO}.{PROP_SERVED} AS served")),
-        "UPDATE EDGE ... WHEN needs an explicit YIELD or Nebula rejects it: {query}"
-    );
 }
 
 // RS-09: circuit opens after CIRCUIT_OPEN_THRESHOLD consecutive failures.
@@ -700,24 +654,4 @@ async fn golden_hostile_inputs_emit_nothing() {
     gc.write_companion_preference_edges(bad_addr, &[], &[1], 0.5, "night").await;
     gc.write_genre_preference_edges(bad_addr, &["techno".to_string()]).await;
     assert!(t.queries.lock().unwrap().is_empty(), "{:?}", t.queries.lock().unwrap());
-}
-
-/// NebulaGraph answers an UPDATE of an absent edge with an error. For the served flag that is an
-/// ordinary "never recommended to this person", so it must not open the write breaker.
-#[tokio::test]
-async fn marking_an_absent_edge_served_does_not_open_the_write_breaker() {
-    struct Answers(&'static str);
-    impl GraphTransport for Answers {
-        fn execute(&self, _q: &Stmt) -> impl std::future::Future<Output = Result<String>> + Send {
-            let msg = self.0;
-            async move { anyhow::bail!("Nebula query error: {msg}") }
-        }
-    }
-    for (answer, opens) in [("[ERROR (-1005)]: Storage Error: Vertex or edge not found.", false), ("[ERROR (-1005)]: Storage Error: RPC failure", true)] {
-        let gc = GraphClient::with_transport(Answers(answer));
-        for _ in 0..4 {
-            gc.mark_recommendation_served(ADDR_A, POST_ID).await;
-        }
-        assert_eq!(gc.write_cb.is_open(), opens, "{answer}");
-    }
 }

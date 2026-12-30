@@ -84,49 +84,10 @@ pub trait GraphTraversal: Send + Sync {
         viewing_creator: Option<&str>,
         limit: usize,
     ) -> Vec<RankedSuggestion>;
-    /// Batch-write `recommended_to` edges after serving a feed.
-    ///
-    /// Each `(nft_id, score)` pair records that the engine served this NFT to
-    /// `user_address` at the given score. `served` defaults to `false` — it is
-    /// flipped to `true` when `mark_recommendation_served` is called on click.
-    /// Best-effort: implementations must never propagate errors to caller.
-    async fn write_recommended_to_batch(&self, user_address: &str, served: &[(Box<str>, f32)]) -> Result<()>;
-
-    /// Write `recommended_to` edges for multiple users in a single Nebula round-trip.
-    ///
-    /// Default implementation: sequential loop — safe for test doubles and any
-    /// `GraphTraversal` implementor that does not override it. Errors are swallowed
-    /// per-user so a single bad address does not abort the batch.
-    ///
-    /// `GraphClient` overrides with the batched single-query path that cuts Nebula
-    /// connection count from N users to 1 per flush interval.
-    async fn write_recommended_to_batch_multi(
-        &self,
-        batch: &[(String, Box<[(Box<str>, f32)]>)],
-    ) -> Result<()> {
-        for (addr, pairs) in batch {
-            let _ = self.write_recommended_to_batch(addr, pairs).await;
-        }
-        Ok(())
-    }
-    /// Mark a previously served recommendation as clicked/purchased.
-    ///
-    /// Flips the `served` property on the `recommended_to` edge so the engine
-    /// can learn which of its recommendations actually drove engagement.
-    // Called via dyn GraphTraversal in the API router — compiler can't trace through dynamic dispatch.
-    #[allow(dead_code)]
-    async fn mark_recommendation_served(&self, user_address: &str, nft_id: &str);
-    /// Batch variant of mark_recommendation_served — one nGQL round-trip for N NFTs.
-    ///
-    /// Replaces per-NFT loop in recommendation serving path (S24 finding 2).
-    // Called via dyn GraphTraversal in the API router.
-    #[allow(dead_code)]
-    async fn mark_recommendations_served_batch(&self, user_address: &str, nft_ids: &[String]);
-
     /// Execute a statement a builder (or `Stmt::from_dlq_row` / `Stmt::constant`) produced and
     /// return the response text.
     ///
-    /// Exposed on the trait so maintenance operations like `prune_stale_recommended_to` can work
+    /// Exposed on the trait so maintenance operations like `prune_stale_comments_on` can work
     /// through `dyn GraphTraversal` without a concrete `GraphClient<T>`. It takes a `&Stmt`, which
     /// cannot be made from a hand-built string (this replaced the string-taking `raw_write`).
     async fn write_stmt(&self, stmt: &Stmt) -> Result<String>;
@@ -412,26 +373,6 @@ impl<T: GraphTransport> GraphClient<T> {
         ).await
     }
 
-    /// `execute_write` for the served flag. NebulaGraph answers an UPDATE of an edge that is not
-    /// there with an error, but here that only means "this work was never recommended to this
-    /// person". It must not count as a graph failure, or three such clicks would open the write
-    /// breaker and stop everyone's follows and likes for 30 seconds.
-    async fn execute_mark_served(&self, query: &Stmt) -> Result<String> {
-        let transport = Arc::clone(&self.transport);
-        let query = query.clone();
-        run_circuit_breaker(
-            &self.write_cb,
-            async move {
-                match transport.execute(&query).await {
-                    Err(e) if e.to_string().contains("edge not found") => Ok(String::new()),
-                    other => other,
-                }
-            },
-            "nebula_writes_total",
-            "nebula_write_errors_total",
-        ).await
-    }
-
     /// Execute a read nGQL query through the read circuit breaker.
     ///
     /// Circuit breaker: opens after 3 consecutive failures; closes on first success.
@@ -566,27 +507,8 @@ impl<T: GraphTransport + 'static> GraphTraversal for GraphClient<T> {
         }
     }
 
-    async fn write_recommended_to_batch(&self, user_address: &str, served: &[(Box<str>, f32)]) -> Result<()> {
-        GraphClient::write_recommended_to_batch(self, user_address, served).await
-    }
-
-    async fn write_recommended_to_batch_multi(
-        &self,
-        batch: &[(String, Box<[(Box<str>, f32)]>)],
-    ) -> Result<()> {
-        GraphClient::write_recommended_to_batch_multi(self, batch).await
-    }
-
-    async fn mark_recommendation_served(&self, user_address: &str, nft_id: &str) {
-        GraphClient::mark_recommendation_served(self, user_address, nft_id).await;
-    }
-
     async fn write_purchases_edge(&self, buyer: &str, post_id: &str, event_id: &str) {
         GraphClient::write_purchases_edge(self, buyer, post_id, event_id).await;
-    }
-
-    async fn mark_recommendations_served_batch(&self, user_address: &str, nft_ids: &[String]) {
-        GraphClient::mark_recommendations_served_batch(self, user_address, nft_ids).await;
     }
 
     async fn write_stmt(&self, stmt: &Stmt) -> Result<String> {

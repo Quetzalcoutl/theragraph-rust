@@ -31,7 +31,6 @@ pub mod coalescer;
 pub mod engine;
 #[cfg(test)]
 pub(crate) mod test_works;
-pub mod recommended_to_buffer;
 pub mod feature_extractor;
 pub mod feature_store;
 pub mod follow_suggestions;

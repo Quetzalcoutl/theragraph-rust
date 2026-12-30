@@ -8,10 +8,10 @@
 use super::stmt::Stmt;
 use crate::recommendation::follow_suggestions as fs;
 use crate::recommendation::schema_consts::{
-    PostId, ValidAddr, EDGE_COMMENTS_ON, PROP_COMMENTED_AT, EDGE_CREATOR_AFFINITY, EDGE_FOLLOWS, EDGE_GENRE_PREFERENCE, EDGE_LIKES,
-    EDGE_RECOMMENDED_TO, EDGE_STYLE_PREFERENCE, EDGE_VIEW_EVENT, PROP_COMPUTED_AT, PROP_CONFIDENCE,
-    PROP_DURATION_SECONDS, PROP_EVENT_TIME, PROP_LIKED_AT, PROP_REACTION_TYPE, PROP_SCORE,
-    PROP_SERVED, PROP_SIGNAL_SOURCE, PROP_WEIGHT, SPACE_THERAGRAPH,
+    ValidAddr, EDGE_COMMENTS_ON, PROP_COMMENTED_AT, EDGE_CREATOR_AFFINITY, EDGE_FOLLOWS, EDGE_GENRE_PREFERENCE, EDGE_LIKES,
+    EDGE_STYLE_PREFERENCE, EDGE_VIEW_EVENT, PROP_CONFIDENCE,
+    PROP_DURATION_SECONDS, PROP_EVENT_TIME, PROP_LIKED_AT, PROP_REACTION_TYPE,
+    PROP_SIGNAL_SOURCE, PROP_WEIGHT, SPACE_THERAGRAPH,
 };
 
 /// Friends-of-friends via `follows`, then their `likes` (purchase likes excluded).
@@ -356,26 +356,6 @@ pub(crate) fn taste_edges(which: TasteEdge, user: &ValidAddr) -> Stmt {
     ))
 }
 
-/// Flip `served = true` on one `recommended_to` edge (no-op when the edge does not exist).
-pub(crate) fn mark_served(user: &ValidAddr, post: &PostId) -> Stmt {
-    let addr_vid = user.vid();
-    let nft_vid = post.vid();
-    Stmt::built(format!(
-            r#"USE {space};
-UPDATE EDGE ON {e_rec_to} "{addr_vid}" -> "{nft_vid}"@0
-SET {p_served} = true,
-    {p_computed_at} = now()
-WHEN {e_rec_to}.{p_served} == false
-YIELD {e_rec_to}.{p_served} AS served;"#,
-            space = SPACE_THERAGRAPH,
-            e_rec_to = EDGE_RECOMMENDED_TO,
-            addr_vid = addr_vid,
-            nft_vid = nft_vid,
-            p_served = PROP_SERVED,
-            p_computed_at = PROP_COMPUTED_AT,
-        ))
-}
-
 /// The slugs a user DECLARED (`source == "declared"`), strongest first. Companion-inferred edges are excluded.
 pub(crate) fn declared_genre_slugs(user: &ValidAddr) -> Stmt {
     let usr_vid = user.vid();
@@ -389,77 +369,13 @@ pub(crate) fn declared_genre_slugs(user: &ValidAddr) -> Stmt {
     ))
 }
 
-/// One `UPDATE EDGE` line (with trailing newline) for the batched mark-served statement.
-pub(crate) fn mark_served_line(user: &ValidAddr, post: &PostId) -> Fragment {
-    Fragment(format!(
-        "UPDATE EDGE ON {e_rec_to} \"{addr_vid}\" -> \"{nft_vid}\"@0 \
-         SET {p_served} = true, {p_computed_at} = now() \
-         WHEN {e_rec_to}.{p_served} == false \
-         YIELD {e_rec_to}.{p_served} AS served;\n",
-        e_rec_to = EDGE_RECOMMENDED_TO,
-        addr_vid = user.vid(),
-        nft_vid = post.vid(),
-        p_served = PROP_SERVED,
-        p_computed_at = PROP_COMPUTED_AT,
-    ))
-}
-
-/// The `INSERT VERTEX IF NOT EXISTS user` line (trailing newline) that opens a user's `recommended_to` body.
-pub(crate) fn recommended_to_user_vertex(user: &ValidAddr) -> Fragment {
-    Fragment(format!(
-        "INSERT VERTEX IF NOT EXISTS user(id, username, followers_count, following_count, total_likes_given, total_posts) VALUES \"{user_vid}\":(\"{addr}\", \"\", 0, 0, 0, 0);\n",
-        user_vid = user.vid(),
-        addr = user.as_str(),
-    ))
-}
-
-/// The post-vertex ensure, `recommended_to` INSERT and conditional UPDATE for one served item
-/// (3 lines, trailing newline). `sc` is the min-max normalised score.
-pub(crate) fn recommended_to_item(user: &ValidAddr, post: &PostId, sc: f32) -> Fragment {
-    let (user_vid, nft_vid) = (user.vid(), post.vid());
-    Fragment(format!(
-        "INSERT VERTEX IF NOT EXISTS post(id, content, author_id, views, likes, hashtags, content_type) VALUES \"{nft_vid}\":(\"{nft}\", \"\", \"\", 0, 0, \"\", \"\");\n\
-         INSERT EDGE IF NOT EXISTS {e_rec_to}({p_score}, {p_served}, {p_computed_at}) VALUES \"{user_vid}\" -> \"{nft_vid}\"@0:({sc}, false, now());\n\
-         UPDATE EDGE ON {e_rec_to} \"{user_vid}\" -> \"{nft_vid}\"@0 SET {p_score} = {sc}, {p_computed_at} = now() WHEN {e_rec_to}.{p_served} == false YIELD {e_rec_to}.{p_served} AS served;\n",
-        nft = post.as_str(),
-        e_rec_to = EDGE_RECOMMENDED_TO,
-        p_score = PROP_SCORE,
-        p_served = PROP_SERVED,
-        p_computed_at = PROP_COMPUTED_AT,
-    ))
-}
-
 // ── Stage 3: maintenance reads, as `Stmt` ─────────────────────────────────────
 
-/// The two edge types the prune jobs sweep, with the timestamp property each is aged by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StaleEdge {
-    RecommendedTo,
-    CommentsOn,
-}
-
-impl StaleEdge {
-    pub(crate) fn edge(self) -> &'static str {
-        match self {
-            Self::RecommendedTo => EDGE_RECOMMENDED_TO,
-            Self::CommentsOn => EDGE_COMMENTS_ON,
-        }
-    }
-
-    fn timestamp_prop(self) -> &'static str {
-        match self {
-            Self::RecommendedTo => PROP_COMPUTED_AT,
-            Self::CommentsOn => PROP_COMMENTED_AT,
-        }
-    }
-}
-
-/// `LOOKUP` the edges of `which` whose timestamp is older than `cutoff` (unix seconds),
-/// yielding `src`, `dst`, `rank`. The only interpolated value is the number.
-pub(crate) fn stale_edges_lookup(which: StaleEdge, cutoff: u64) -> Stmt {
-    let (e, p) = (which.edge(), which.timestamp_prop());
+/// `LOOKUP` the `comments_on` edges written before `cutoff` (unix seconds), yielding `src`, `dst`,
+/// `rank`. The only interpolated value is the number.
+pub(crate) fn stale_comments_lookup(cutoff: u64) -> Stmt {
     Stmt::built(format!(
-        "USE {SPACE_THERAGRAPH}; LOOKUP ON {e} WHERE {e}.{p} < {cutoff} \
+        "USE {SPACE_THERAGRAPH}; LOOKUP ON {EDGE_COMMENTS_ON} WHERE {EDGE_COMMENTS_ON}.{PROP_COMMENTED_AT} < {cutoff} \
          YIELD src(edge) AS src, dst(edge) AS dst, rank(edge) AS rank;"
     ))
 }
@@ -469,38 +385,6 @@ pub(crate) fn schema_meta_version() -> Stmt {
     Stmt::built(format!(
         "USE {SPACE_THERAGRAPH}; FETCH PROP ON schema_meta \"schema_meta\" YIELD properties(vertex).version AS version;"
     ))
-}
-
-// ── Multi-statement scripts built from fragments ──────────────────────────────
-
-/// One or more complete `;\n`-terminated statements, made only by the fragment builders
-/// above. It is not executable on its own: a `Script` adds the `USE` preamble and becomes a `Stmt`.
-pub(crate) struct Fragment(String);
-
-/// Fragments accumulated under one shared `USE {space};\n` preamble.
-pub(crate) struct Script(String);
-
-impl Script {
-    pub(crate) fn with_capacity(bytes: usize) -> Self {
-        Self(String::with_capacity(bytes))
-    }
-
-    pub(crate) fn push(&mut self, f: Fragment) {
-        self.0.push_str(&f.0);
-    }
-
-    /// Append another script's fragments (the preamble is added once, in `into_stmt`).
-    pub(crate) fn append(&mut self, other: Script) {
-        self.0.push_str(&other.0);
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub(crate) fn into_stmt(self) -> Stmt {
-        Stmt::built(format!("USE {SPACE_THERAGRAPH};\n{}", self.0))
-    }
 }
 
 #[cfg(test)]

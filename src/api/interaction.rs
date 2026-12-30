@@ -271,21 +271,13 @@ pub(super) async fn dispatch_graph_interaction(
             let event_id = format!("cmt:{}:{}", user, nft_id);
             graph.write_comments_on(&user, &nft_id, &event_id, &comment_text).await;
         }
-        // WIRE-01 / WIRE-03: write likes edge AND mark recommendation served.
         InteractionType::Like => {
             let event_id = format!("lk:{}:{}", user, nft_id);
-            tokio::join!(
-                graph.write_likes_edge(&user, &nft_id, &event_id, "like"),
-                graph.mark_recommendation_served(&user, &nft_id),
-            );
+            graph.write_likes_edge(&user, &nft_id, &event_id, "like").await;
         }
-        // WIRE-03: purchase closes the feedback loop AND writes the purchases edge.
         InteractionType::Purchase => {
             let event_id = format!("pur:{}:{}", user, nft_id);
-            tokio::join!(
-                graph.write_purchases_edge(&user, &nft_id, &event_id),
-                graph.mark_recommendation_served(&user, &nft_id),
-            );
+            graph.write_purchases_edge(&user, &nft_id, &event_id).await;
         }
         // S30-05: Save/Unsave fell to `_ => {}` before this extraction.
         InteractionType::Save => {

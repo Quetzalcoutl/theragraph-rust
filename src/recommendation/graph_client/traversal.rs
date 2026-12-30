@@ -1,13 +1,13 @@
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
-use tracing::{error, warn};
+use tracing::warn;
 
 use super::{nql_read, GraphClient, GraphTransport, FofBucket, Stmt};
 use crate::recommendation::cache::RecCache;
 use crate::recommendation::follow_suggestions::{self, rank_suggestions, RankedSuggestion, SuggestionSignals};
 use crate::recommendation::graph_transport::parse_nebula_table;
 use crate::recommendation::schema_consts::{
-    PostId, ValidAddr, EDGE_GENRE_PREFERENCE, EDGE_STYLE_PREFERENCE,
+    ValidAddr, EDGE_GENRE_PREFERENCE, EDGE_STYLE_PREFERENCE,
     EDGE_PURCHASES, EDGE_COMMENTS_ON, EDGE_BOOKMARKED, EDGE_SHARED, EDGE_VID_WATCH,
     PROP_COMMENTED_AT, PROP_PURCHASED_AT, PROP_SHARED_AT, PROP_BOOKMARKED_AT, PROP_WATCHED_AT,
 };
@@ -33,52 +33,6 @@ struct FofSimpleConfig {
     half_life: f64,
     score:     FofSimpleScore,
     bucket:    FofBucket,
-}
-
-/// Build the per-user nGQL body for `recommended_to` edges (no `USE` statement).
-///
-/// Returns `None` when the address is invalid or no NFT IDs pass validation —
-/// callers must skip those users rather than emitting an empty body.
-///
-/// P3-04: one user-vertex INSERT outside the loop.
-/// P3-05: pre-allocated String with capacity estimate (130 + N×540 bytes).
-/// Min-max normalisation is applied per-user so relative ranking is preserved.
-fn build_recommended_to_body(user_address: &str, served: &[(Box<str>, f32)]) -> Option<nql_read::Script> {
-    // VID-CASE-001: normalise before validating (EIP-55 checksummed → accepted).
-    let user = ValidAddr::normalizing(user_address)?;
-    if served.is_empty() {
-        return None;
-    }
-    let mut buf = nql_read::Script::with_capacity(130 + served.len() * 540);
-    buf.push(nql_read::recommended_to_user_vertex(&user));
-
-    // Min-max normalize scores within this batch so the recommended_to edge
-    // preserves relative ranking. Clamping to [0,1] would flatten the top ~20-30%
-    // of scores to 1.0 (since FoF scores >> 1.0 are common), destroying the
-    // differentiation needed by the feedback loop to learn which rank drove engagement.
-    let max_score = served.iter().map(|(_, s)| *s).fold(f32::MIN, f32::max);
-    let min_score = served.iter().map(|(_, s)| *s).fold(f32::MAX, f32::min);
-    let score_range = max_score - min_score;
-
-    let mut has_valid = false;
-    for (nft_id, score) in served {
-        let Some(post) = PostId::parse(nft_id) else { continue };
-        has_valid = true;
-        // When all items share the same score (common after FoF clamping), store 1.0
-        // rather than 0.0 (what EPSILON division would produce). 0.0 tells the
-        // feedback loop "lowest quality ever shown", corrupting future ranking.
-        let sc = if score_range < f32::EPSILON {
-            1.0f32
-        } else {
-            ((score - min_score) / score_range).clamp(0.0, 1.0)
-        };
-        // F01: INSERT VERTEX IF NOT EXISTS — never overwrites real user/post data.
-        // F02: Split into INSERT (new edges, served=false) + conditional UPDATE
-        // (existing edges, score/time only, WHEN served==false).
-        buf.push(nql_read::recommended_to_item(&user, &post, sc));
-    }
-
-    if has_valid { Some(buf) } else { None }
 }
 
 /// Normalize `raw` to lowercase hex, then validate with `is_safe_address`.
@@ -476,124 +430,5 @@ impl<T: GraphTransport> GraphClient<T> {
             .into_iter()
             .filter_map(|(vid, _)| vid.strip_prefix("genre:").map(str::to_string))
             .collect())
-    }
-
-    /// Batch-write `recommended_to` edges for a set of served NFTs.
-    ///
-    /// Called after the engine computes and returns a feed. Each edge records
-    /// the score at serve-time and `served = false` (unclicked). When the user
-    /// clicks/purchases, `mark_recommendation_served` flips `served = true`.
-    ///
-    /// Fires in a background task — must not block the API response path.
-    /// Best-effort: errors are logged but never propagated.
-    ///
-    /// For flushing an entire batch of users in one Nebula round-trip, prefer
-    /// `write_recommended_to_batch_multi` (called by the buffer flusher).
-    pub async fn write_recommended_to_batch(
-        &self,
-        user_address: &str,
-        served: &[(Box<str>, f32)],
-    ) -> Result<()> {
-        let body = match build_recommended_to_body(user_address, served) {
-            Some(b) => b,
-            None => return Ok(()),
-        };
-        let query = body.into_stmt();
-        // S30-15: propagate error so caller can log at the call site.
-        self.execute_write(&query).await
-            .map(|_| ())
-            .map_err(|e| {
-                error!("Nebula write_recommended_to_batch failed ({} items): {}", served.len(), e);
-                e
-            })
-    }
-
-    /// Write `recommended_to` edges for all users in a flush batch using a single
-    /// Nebula round-trip.
-    ///
-    /// `build_recommended_to_body` is called per user (min-max score normalisation
-    /// is per-user), bodies are concatenated after one shared `USE` preamble, and
-    /// `execute_write` fires once. At FLUSH_BATCH_SIZE=100 users, this reduces
-    /// Nebula connection count from 100 to 1 per 500ms flush interval.
-    pub async fn write_recommended_to_batch_multi(
-        &self,
-        batch: &[(String, Box<[(Box<str>, f32)]>)],
-    ) -> Result<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let total_nfts: usize = batch.iter().map(|(_, p)| p.len()).sum();
-        // One USE header (32 bytes) + per-user estimates (130 user vertex + 540/NFT).
-        let est_cap = 32 + batch.len() * 130 + total_nfts * 540;
-        let mut script = nql_read::Script::with_capacity(est_cap);
-        for (addr, pairs) in batch {
-            if let Some(body) = build_recommended_to_body(addr, pairs) {
-                script.append(body);
-            }
-        }
-        if script.is_empty() {
-            return Ok(());
-        }
-        let query = script.into_stmt();
-        self.execute_write(&query).await
-            .map(|_| ())
-            .map_err(|e| {
-                error!(
-                    "Nebula write_recommended_to_batch_multi failed ({} users, {} items): {}",
-                    batch.len(), total_nfts, e
-                );
-                e
-            })
-    }
-
-    /// Mark a `recommended_to` edge as clicked/purchased (served = true).
-    ///
-    /// Called by the interaction API when the user opens or purchases an NFT
-    /// that was served via the recommendation engine. This closes the feedback
-    /// loop: the engine now knows its recommendation was acted upon.
-    pub async fn mark_recommendation_served(&self, user_address: &str, nft_id: &str) {
-        let (Some(user), Some(post)) = (ValidAddr::strict(user_address), PostId::parse(nft_id)) else {
-            warn!("mark_recommendation_served: invalid input — addr={user_address} nft={nft_id}");
-            return;
-        };
-        // P3-02: UPDATE EDGE (not UPSERT EDGE) — if the edge doesn't exist (no prior
-        // write_recommended_to_batch call for this pair), nothing is written (see
-        // `execute_mark_served` for the "not found" answer).
-        // UPSERT would create a phantom served=true edge with score=0 and no computed_at,
-        // poisoning the feedback-loop query that reads served=true edges.
-        let query = nql_read::mark_served(&user, &post);
-        if let Err(e) = self.execute_mark_served(&query).await {
-            error!("Nebula mark_recommendation_served failed (best-effort): {e}");
-        }
-    }
-
-    /// Batch-flip `served = true` on multiple `recommended_to` edges in a single nGQL call.
-    ///
-    /// Replaces the N-subprocess-per-request loop in the API handler (finding 2 from S24
-    /// audit). Same UPDATE EDGE ON semantics as the single variant — no-op when edge doesn't
-    /// exist, never creates phantom edges.
-    pub async fn mark_recommendations_served_batch(&self, user_address: &str, nft_ids: &[String]) {
-        if nft_ids.is_empty() {
-            return;
-        }
-        let Some(user) = ValidAddr::strict(user_address) else {
-            warn!("mark_recommendations_served_batch: invalid address={user_address}");
-            return;
-        };
-        let mut script = nql_read::Script::with_capacity(nft_ids.len() * 250);
-        for nft_id in nft_ids {
-            let Some(post) = PostId::parse(nft_id) else {
-                warn!("mark_recommendations_served_batch: unsafe nft_id={nft_id} — skipping");
-                continue;
-            };
-            script.push(nql_read::mark_served_line(&user, &post));
-        }
-        if script.is_empty() {
-            return;
-        }
-        let query = script.into_stmt();
-        if let Err(e) = self.execute_mark_served(&query).await {
-            error!("Nebula mark_recommendations_served_batch failed ({} items): {e}", nft_ids.len());
-        }
     }
 }
