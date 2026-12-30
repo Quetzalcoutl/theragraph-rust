@@ -9,7 +9,7 @@
     {
       "owner": "therawallet/chains/11155111.json",
       "path": "manifest/11155111.json",
-      "sha256": "3749f442505932bb811023d9c1169e9ed8ec15309f40dcea7d356bdbafa582d9"
+      "sha256": "3bb5427cd69bb435dc2a3be6fe488d7661cadcb17a23ba210ed89f5168a1ae9d"
     },
     {
       "owner": "theragraph/theragraph-indexer/priv/seed_markers.json",
