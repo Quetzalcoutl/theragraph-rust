@@ -191,13 +191,18 @@ pub struct FeedResponse {
 #[serde(deny_unknown_fields)]
 pub struct InteractionRequest {
     pub user_address: String,
+    /// The work acted on. Absent only for `profile_view`, which is about a person.
+    #[serde(default)]
     pub nft_id: String,
     pub interaction_type: String,
     pub view_duration_ms: Option<i64>,
     /// Music listen completion rate 0.0–1.0. Required for Listen interactions.
     pub pct_played: Option<f32>,
     pub source: Option<String>,
+    /// A caller sends the work and the action: type, creator and tags are read from the work itself, and these three
+    /// only stand in for a work the database does not hold yet.
     pub nft_contract_type: Option<String>,
+    /// For `profile_view`: the person whose page was seen.
     pub nft_creator_address: Option<String>,
     pub nft_tags: Option<Vec<String>>,
     /// First 120 chars of comment text — used to write comments_on graph edge.

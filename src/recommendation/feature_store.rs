@@ -160,6 +160,10 @@ pub async fn update_trending_scores(pool: &PgPool) -> Result<u64> {
                         WHEN 'like'     THEN 1.0
                         WHEN 'purchase' THEN 3.0
                         WHEN 'view'     THEN 0.1
+                        -- Turning a work away is not popularity.
+                        WHEN 'not_interested' THEN 0.0
+                        WHEN 'unlike'   THEN 0.0
+                        WHEN 'unsave'   THEN 0.0
                         ELSE 0.5
                     END * EXP(-EXTRACT(EPOCH FROM (NOW() - created_at)) / 86400.0)
                 ) AS raw_score
@@ -182,4 +186,47 @@ pub async fn update_trending_scores(pool: &PgPool) -> Result<u64> {
 
     info!("📈 Updated trending scores for {} NFTs", result.rows_affected());
     Ok(result.rows_affected())
+}
+
+#[cfg(test)]
+mod trending_tests {
+    use super::*;
+
+    // Live (runs only with DATABASE_URL).
+    #[tokio::test]
+    async fn turning_a_work_away_does_not_make_it_trend() {
+        let Ok(url) = std::env::var("DATABASE_URL") else { return };
+        let pool = PgPool::connect(&url).await.expect("connect");
+        let creator = "0xcccccccccccccccccccccccccccccccccccccccc";
+        let rejected = crate::recommendation::test_works::insert(&pool, "art", creator, "moss", 0).await;
+        let liked = crate::recommendation::test_works::insert(&pool, "art", creator, "moss", 0).await;
+        for (nft, kind) in [(rejected, "not_interested"), (rejected, "unlike"), (rejected, "unsave"), (liked, "like")] {
+            sqlx::query(
+                "INSERT INTO user_interactions (event_id, user_address, nft_id, interaction_type) \
+                 VALUES (gen_random_uuid()::text, $1, $2, $3)",
+            )
+            .bind(creator)
+            .bind(nft)
+            .bind(kind)
+            .execute(&pool)
+            .await
+            .expect("interaction");
+        }
+
+        update_trending_scores(&pool).await.expect("trending");
+
+        let score = |id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, f32>("SELECT trending_score::real FROM nft_features WHERE nft_id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("score")
+            }
+        };
+        assert_eq!(score(rejected).await, 0.0);
+        assert!(score(liked).await > 0.0);
+        crate::recommendation::test_works::remove(&pool, &[rejected, liked]).await;
+    }
 }

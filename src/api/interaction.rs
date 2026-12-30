@@ -7,10 +7,14 @@ use std::sync::Arc;
 use tracing::warn;
 
 use crate::contract::MIN_LISTEN_MS;
+use crate::event_processor::elixir_db::nft_metadata;
 use crate::recommendation::{
     graph_client::GraphTraversal,
     preferences::{record_interaction, InteractionEvent, InteractionType},
-    recorder::{creator_affinity_delta, record_view_batch, sync_creator_affinity_delta_to_prefs, MAX_VIEW_BATCH},
+    recorder::{
+        creator_affinity_delta, record_view_batch, sync_creator_affinity_delta_to_prefs,
+        sync_creator_affinity_to_prefs, MAX_VIEW_BATCH,
+    },
 };
 use super::{
     ApiError, AppState, InteractionBatchRequest, InteractionRequest,
@@ -18,6 +22,67 @@ use super::{
     MAX_NFT_ID_LEN, MAX_SOURCE_LEN, MAX_CONTRACT_TYPE_LEN, MAX_TAG_LEN, MAX_TAGS,
     MAX_COMMENT_TEXT_LEN,
 };
+
+/// The action that is about a person and not a work: their page was seen. It teaches creator affinity and nothing else
+/// (there is no work to record a row or a graph view edge against).
+const PROFILE_VIEW: &str = "profile_view";
+
+/// Reject negative durations and cap at 1 hour. Without the upper bound,
+/// a large i64 literal (valid JSON) causes a silent as-u32 wrap after / 1000,
+/// writing a fabricated dwell-time of decades onto the Nebula view_event edge
+/// and inflating FoF scores for any content the caller views — exploitable by
+/// any holder of INTERNAL_API_KEY.
+const MAX_VIEW_DURATION_MS: i64 = 3_600_000;
+
+fn validate_duration(req: &InteractionRequest) -> Result<(), StatusCode> {
+    if req.view_duration_ms.map(|d| !(0..=MAX_VIEW_DURATION_MS).contains(&d)).unwrap_or(false) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(())
+}
+
+/// A profile view as `(viewer, person seen, seconds)`, both addresses lowercased.
+fn validate_profile_view(req: &InteractionRequest) -> Result<(String, String, u32), StatusCode> {
+    let viewer = parse_address(&req.user_address)?.as_str().to_lowercase();
+    let seen = req.nft_creator_address.as_deref().ok_or(StatusCode::BAD_REQUEST)?;
+    let seen = parse_address(seen)?.as_str().to_lowercase();
+    if viewer == seen {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    validate_duration(req)?;
+    let seconds = (req.view_duration_ms.unwrap_or(0) / 1000) as u32;
+    Ok((viewer, seen, seconds))
+}
+
+/// The event for one action on a work. The work is looked up here, so its type, creator and tags come from the work
+/// whatever the caller sent; only a work the database does not hold yet (or a failed read) keeps the caller's own.
+async fn work_event(pool: &PgPool, req: &InteractionRequest, interaction_type: InteractionType) -> InteractionEvent {
+    let mut event = InteractionEvent {
+        user_address: req.user_address.clone(),
+        nft_id: req.nft_id.clone(),
+        interaction_type,
+        view_duration_ms: req.view_duration_ms,
+        pct_played: req.pct_played,
+        source: req.source.clone(),
+        nft_contract_type: req.nft_contract_type.clone(),
+        nft_creator_address: req.nft_creator_address.clone(),
+        nft_tags: req.nft_tags.clone().unwrap_or_default(),
+        tag_enrichment: Default::default(),
+        // API interactions are not replayed; no dedup key needed here.
+        event_id: None,
+    };
+    let Ok(nft_id) = uuid::Uuid::parse_str(&req.nft_id) else { return event };
+    match nft_metadata(pool, &nft_id).await {
+        Ok(Some(work)) => {
+            event.nft_contract_type = Some(work.contract_type);
+            event.nft_creator_address = Some(work.creator_address.to_lowercase()).filter(|c| !c.is_empty());
+            event.nft_tags = work.tags.into_iter().filter(|t| t.len() <= MAX_TAG_LEN).take(MAX_TAGS).collect();
+        }
+        Ok(None) => {}
+        Err(e) => warn!("interaction intake: could not read work {nft_id}: {e}"),
+    }
+    event
+}
 
 /// Validate one interaction request and return its parsed type. Shared by the single and the batch handler so both
 /// enforce exactly the same limits (addresses, duration cap, UUID, field lengths, listen minimums).
@@ -29,15 +94,7 @@ fn validate_interaction(req: &InteractionRequest) -> Result<InteractionType, Sta
     if let Some(ref creator) = req.nft_creator_address {
         parse_address(creator)?;
     }
-    // Reject negative durations and cap at 1 hour. Without the upper bound,
-    // a large i64 literal (valid JSON) causes a silent as-u32 wrap after / 1000,
-    // writing a fabricated dwell-time of decades onto the Nebula view_event edge
-    // and inflating FoF scores for any content the caller views — exploitable by
-    // any holder of INTERNAL_API_KEY.
-    const MAX_VIEW_DURATION_MS: i64 = 3_600_000;
-    if req.view_duration_ms.map(|d| d < 0 || d > MAX_VIEW_DURATION_MS).unwrap_or(false) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    validate_duration(req)?;
 
     // TAG-S27-12: validate UUID format before accepting nft_id to prevent garbage
     // from reaching user_interactions / nft_features lookups.
@@ -86,23 +143,11 @@ pub(super) async fn record_user_interaction(
     State(state): State<Arc<AppState>>,
     axum::Json(req): axum::Json<InteractionRequest>,
 ) -> Result<StatusCode, ApiError> {
+    if req.interaction_type == PROFILE_VIEW {
+        return record_profile_view(&state, &req).await;
+    }
     let interaction_type = validate_interaction(&req)?;
-
-    let event = InteractionEvent {
-        user_address: req.user_address.clone(),
-        nft_id: req.nft_id.clone(),
-        // RS-13: InteractionType: Copy — no explicit clone needed.
-        interaction_type,
-        view_duration_ms: req.view_duration_ms,
-        pct_played: req.pct_played,
-        source: req.source.clone(),
-        nft_contract_type: req.nft_contract_type.clone(),
-        nft_creator_address: req.nft_creator_address.clone(),
-        nft_tags: req.nft_tags.clone().unwrap_or_default(),
-        tag_enrichment: Default::default(),
-        // API interactions are not replayed; no dedup key needed here.
-        event_id: None,
-    };
+    let event = work_event(&state.pool, &req, interaction_type).await;
 
     // Fire graph edge writes in the background — never blocks the response.
     // RS-03: use task_tracker.spawn() when available so shutdown can drain these
@@ -114,7 +159,7 @@ pub(super) async fn record_user_interaction(
             interaction_type,
             req.user_address.clone(),
             req.nft_id.clone(),
-            req.nft_creator_address.clone(),
+            event.nft_creator_address.clone(),
             req.view_duration_ms,
             req.pct_played,
             req.comment_text.clone().unwrap_or_default(),
@@ -129,6 +174,30 @@ pub(super) async fn record_user_interaction(
     record_interaction(&state.pool, event, state.engine.cache())
         .await
         .map_err(|e| ApiError::failed("record interaction", e))?;
+    Ok(StatusCode::CREATED)
+}
+
+async fn record_profile_view(state: &AppState, req: &InteractionRequest) -> Result<StatusCode, ApiError> {
+    let (viewer, seen, seconds) = validate_profile_view(req)?;
+    if let Some(ref graph) = state.graph {
+        let (graph, viewer, seen) = (Arc::clone(graph), viewer.clone(), seen.clone());
+        let write_fut = async move { graph.write_creator_affinity(&viewer, &seen, seconds).await };
+        if let Some(ref tracker) = state.task_tracker {
+            tracker.spawn(write_fut);
+        } else {
+            tokio::spawn(write_fut);
+        }
+    }
+    // The delta is an UPDATE: a viewer with no preference row yet gets one first.
+    crate::recommendation::preferences::get_or_create_preferences(&state.pool, state.engine.cache(), &viewer)
+        .await
+        .map_err(|e| ApiError::failed("read preferences", e))?;
+    sync_creator_affinity_to_prefs(&state.pool, &viewer, &seen, seconds)
+        .await
+        .map_err(|e| ApiError::failed("record profile view", e))?;
+    if let Some(cache) = state.engine.cache() {
+        cache.delete_user_prefs(&viewer).await;
+    }
     Ok(StatusCode::CREATED)
 }
 
@@ -321,5 +390,62 @@ pub(super) async fn dispatch_graph_interaction(
             graph.delete_bookmark_edge(&user, &nft_id).await;
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VIEWER: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SEEN: &str = "0xbBbBbBbBbBbBbBbBbBbBbBbBbBbBbBbBbBbBbBbB";
+
+    fn request(body: serde_json::Value) -> InteractionRequest {
+        serde_json::from_value(body).expect("request")
+    }
+
+    #[test]
+    fn a_profile_view_names_a_person_and_no_work() {
+        let req = request(serde_json::json!({
+            "user_address": VIEWER, "interaction_type": "profile_view",
+            "nft_creator_address": SEEN, "view_duration_ms": 4200, "source": "profile_view",
+        }));
+        let (viewer, seen, seconds) = validate_profile_view(&req).expect("valid");
+        assert_eq!((viewer.as_str(), seen.as_str(), seconds), (VIEWER, SEEN.to_lowercase().as_str(), 4));
+    }
+
+    #[test]
+    fn a_profile_view_of_nobody_or_of_oneself_is_refused() {
+        let nobody = request(serde_json::json!({ "user_address": VIEWER, "interaction_type": "profile_view" }));
+        assert!(validate_profile_view(&nobody).is_err());
+        let oneself = request(serde_json::json!({
+            "user_address": VIEWER, "interaction_type": "profile_view", "nft_creator_address": VIEWER,
+        }));
+        assert!(validate_profile_view(&oneself).is_err());
+    }
+
+    #[test]
+    fn an_action_on_a_work_still_needs_the_work() {
+        let req = request(serde_json::json!({ "user_address": VIEWER, "interaction_type": "like" }));
+        assert!(validate_interaction(&req).is_err());
+    }
+
+    // Live (runs only with DATABASE_URL): the caller sends the work and the action, nothing about the work.
+    #[tokio::test]
+    async fn the_intake_reads_type_creator_and_tags_from_the_work() {
+        let Ok(url) = std::env::var("DATABASE_URL") else { return };
+        let pool = PgPool::connect(&url).await.expect("connect");
+        let id = crate::recommendation::test_works::insert(&pool, "music", SEEN, "Deep House", 0).await;
+
+        let req = request(serde_json::json!({
+            "user_address": VIEWER, "nft_id": id.to_string(), "interaction_type": "like",
+            "nft_creator_address": VIEWER, "nft_tags": ["made-up"],
+        }));
+        let event = work_event(&pool, &req, InteractionType::Like).await;
+
+        assert_eq!(event.nft_contract_type.as_deref(), Some("music"));
+        assert_eq!(event.nft_creator_address.as_deref(), Some(SEEN.to_lowercase().as_str()));
+        assert_eq!(event.nft_tags, vec!["deep-house".to_string()]);
+        crate::recommendation::test_works::remove(&pool, &[id]).await;
     }
 }
