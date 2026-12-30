@@ -1,0 +1,10 @@
+{
+  "address": "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01",
+  "topic": "Music",
+  "key": "topic_affinity:0xabcdef0123456789abcdef0123456789abcdef01:music",
+  "cases": [
+    { "score": 0.3, "wire": "0.3" },
+    { "score": 1.5, "wire": "1.5" },
+    { "score": 10.0, "wire": "10.0" }
+  ]
+}

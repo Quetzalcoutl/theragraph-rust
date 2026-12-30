@@ -8,6 +8,12 @@ use tracing::warn;
 use super::keys::{CacheKey, GENRE_PREFS_TTL, SESSION_TTL, STYLE_PREFS_TTL, SessionSignal};
 use super::ops::RecCache;
 
+/// A stored topic affinity: the score as plain decimal text, written by the indexer (`TopicAffinity`). Anything else is
+/// no score.
+fn parse_affinity(raw: &[u8]) -> Option<f32> {
+    std::str::from_utf8(raw).ok()?.parse::<f32>().ok().filter(|score| score.is_finite())
+}
+
 impl RecCache {
     // ── Session recency signals ───────────────────────────────────────────────
 
@@ -114,7 +120,8 @@ impl RecCache {
             .collect();
 
         let mut conn = self.conn_clone();
-        let raw_vals: Vec<Option<String>> = match redis::cmd("MGET")
+        // Bytes, not strings: one value in another format must not fail the read of all the others.
+        let raw_vals: Vec<Option<Vec<u8>>> = match redis::cmd("MGET")
             .arg(&keys)
             .query_async(&mut conn)
             .await
@@ -129,8 +136,8 @@ impl RecCache {
         tags.iter()
             .zip(raw_vals.iter())
             .filter_map(|(tag, raw)| {
-                raw.as_ref()
-                    .and_then(|s| s.parse::<f32>().ok())
+                raw.as_deref()
+                    .and_then(parse_affinity)
                     .map(|score| ((*tag).into(), score))
             })
             .collect()
@@ -181,5 +188,64 @@ impl RecCache {
 
     pub async fn set_board<T: serde::Serialize>(&self, key: &str, value: &T, ttl_secs: u64) {
         self.set_json(&CacheKey::board(key), value, ttl_secs).await;
+    }
+}
+
+#[cfg(test)]
+mod topic_affinity_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    // The same file, byte for byte, as theragraph-indexer/test/support/fixtures: the indexer writes these, this reads them.
+    const FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/topic-affinity-v1.json");
+    const SHA256: &str = "02fe0a37ae74f37de868fbd32323342a8df6c1e8bed3f9c71659ce7aa0700b5e";
+
+    fn fixture() -> serde_json::Value {
+        serde_json::from_slice(FIXTURE).expect("the fixture is JSON")
+    }
+
+    fn cases() -> Vec<(f32, String)> {
+        fixture()["cases"]
+            .as_array()
+            .expect("cases")
+            .iter()
+            .map(|c| (c["score"].as_f64().expect("score") as f32, c["wire"].as_str().expect("wire").to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn what_the_indexer_writes_is_read() {
+        assert_eq!(hex::encode(Sha256::digest(FIXTURE)), SHA256);
+        let f = fixture();
+        assert_eq!(
+            CacheKey::topic_affinity(f["address"].as_str().expect("address"), f["topic"].as_str().expect("topic")),
+            f["key"].as_str().expect("key"),
+        );
+        for (score, wire) in cases() {
+            assert_eq!(parse_affinity(wire.as_bytes()), Some(score), "{wire}");
+        }
+    }
+
+    // Live (runs only with REDIS_URL).
+    #[tokio::test]
+    async fn one_value_in_another_format_does_not_cost_the_others() {
+        let Ok(url) = std::env::var("REDIS_URL") else { return };
+        let Some(cache) = RecCache::connect(&url).await else { return };
+        let user = format!("0x{:0>40}", uuid::Uuid::new_v4().simple());
+        let (score, wire) = cases().remove(1);
+        let mut conn = cache.conn_clone();
+        // An Erlang term (`term_to_binary(1.5)`): what was stored before, and not UTF-8.
+        let term: &[u8] = &[131, 70, 63, 248, 0, 0, 0, 0, 0, 0];
+        for (topic, value) in [("music", wire.as_bytes()), ("old", term)] {
+            let _: () = conn
+                .set_ex(CacheKey::topic_affinity(&user, topic), value, 60)
+                .await
+                .expect("seed");
+        }
+
+        let read = cache.mget_topic_affinities(&user, &["music", "old", "absent"]).await;
+
+        assert_eq!(read.len(), 1);
+        assert_eq!(read.get("music"), Some(&score));
     }
 }
