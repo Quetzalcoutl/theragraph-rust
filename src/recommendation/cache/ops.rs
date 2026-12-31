@@ -3,7 +3,7 @@
 //! Domain-specific methods live in sibling sub-modules:
 //!   - `nft`    — NFT feature + seen-NFTs cache
 //!   - `user`   — user preferences + following + recommendation results
-//!   - `social` — FoF buckets + vertex bloom filter + "Who to Follow" suggestions
+//!   - `social` — what friends did + vertex bloom filter + "Who to Follow" suggestions
 //!   - `signal` — session signals + topic affinity + Nebula query + boards
 //!
 //! All methods degrade gracefully: errors are logged and callers receive `None`

@@ -42,12 +42,12 @@ pub trait GraphTraversal: Send + Sync {
     async fn refresh_friend_scores(&self, user_address: &str) -> Vec<(String, f32)>;
     /// Return this user's style_preference edges (companion chat signal) as
     /// tag → confidence. Pre-warmed into Redis by the same background update
-    /// cycle as the friend scores; `apply_cache_boosts` reads the Redis cache
+    /// cycle as the friend scores; `load_signals` reads the Redis cache
     /// directly rather than calling this on the request path.
     async fn get_style_preferences(&self, user_address: &str) -> HashMap<Box<str>, f32>;
     /// Return this user's genre_preference edges (declared listener taste, up
     /// to 30 slugs) as genre slug → confidence. Called live on the request
-    /// path by `apply_cache_boosts` (self-caches via Redis internally, no
+    /// path by `load_signals` (self-caches via Redis internally, no
     /// background pre-warm — see `GraphClient::get_genre_preferences`).
     async fn get_genre_preferences(&self, user_address: &str) -> HashMap<Box<str>, f32>;
     /// Write a `purchases` edge for an API-submitted purchase (best-effort, never propagates errors).
@@ -169,14 +169,14 @@ pub trait GraphTraversal: Send + Sync {
 /// tests to inject a mock.
 ///
 /// Read and write paths each carry an independent `CircuitBreaker` so a
-/// transient read degradation (slow FoF traversal) does not trip the write
+/// transient read degradation (slow friends read) does not trip the write
 /// path (and vice-versa).
 pub struct GraphClient<T: GraphTransport = NebulaConsoleTransport> {
     transport: Arc<T>,
     cache: Option<RecCache>,
     /// NASA-2: optional Postgres pool for the Nebula write DLQ.
     dlq_pool: Option<sqlx::PgPool>,
-    /// Circuit breaker for read traversals (FoF queries, user suggestions, etc.).
+    /// Circuit breaker for read traversals (what friends did, user suggestions, etc.).
     read_cb: CircuitBreaker,
     /// Circuit breaker for write mutations (edge inserts, vertex upserts).
     /// Trips independently of `read_cb` — a slow read does not block writes.

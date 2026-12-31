@@ -1,7 +1,7 @@
 //! Nebula circuit breaker — shared state and execution guard.
 //!
-//! Independent read and write breakers on `GraphClient` mean a slow FoF
-//! traversal that trips the read breaker does not block edge writes.
+//! Independent read and write breakers on `GraphClient` mean a slow friends
+//! read that trips the read breaker does not block edge writes.
 
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};

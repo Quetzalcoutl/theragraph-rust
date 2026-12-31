@@ -206,7 +206,7 @@ impl CacheKey {
     /// Deliberately a *separate* key from [`Self::recs`] even though both are
     /// keyed by the same hash: `recs(addr, genre_feed_type(..))` holds one
     /// user's fully-scored, fully-personalized *output* (post prefs/session/
-    /// FoF boosts, post seen/not-interested filtering, post diversity
+    /// what friends did, post seen/not-interested filtering, post diversity
     /// shuffle); this key holds the raw, unscored `Vec<CandidateNft>` *input*
     /// that `list_affinity_candidates(genre_slugs, &[], ..)` — a pure
     /// function of the slug set alone, no per-user state — would otherwise

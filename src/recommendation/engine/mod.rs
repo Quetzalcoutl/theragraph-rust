@@ -5,13 +5,13 @@
 //!
 //! Pure scoring logic lives in `super::scoring`.
 //! Feed-serving methods live in `feeds.rs`.
-//! FoF boost helpers live in `boost.rs`.
+//! What friends did and the other signals are loaded in `boost.rs` and weighed in `super::scoring`.
 //!
 //! ## Module layout
 //!
 //! | sub-module | contents |
 //! |-----------|----------|
-//! | `boost`   | FOF weight constants, apply_cache_boosts, filter_not_interested, cache read/write free fns |
+//! | `boost`   | load_signals, filter_not_interested, cache read/write free fns |
 //! | `feeds`   | get_enhanced_feed, get_recommendations, get_following_feed, coalesced wrappers |
 
 mod boost;
@@ -25,7 +25,6 @@ use candidate_store::CandidateStore;
 
 use anyhow::Result;
 use sqlx::PgPool;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout as tokio_timeout;
@@ -38,7 +37,7 @@ use super::features::{NftFeatures, ScoringFeatures};
 // call sites continue to resolve without changes.
 pub use super::scoring::ScoredNft;
 
-use super::scoring::{ScoringSession, ScoringStrategy, ScoringWeights, WeightedScoring};
+use super::scoring::{ScoringSession, ScoringStrategy, ScoringWeights, Signals, WeightedScoring};
 use super::preferences::UserPreferences;
 use super::graph_client::GraphTraversal;
 
@@ -133,23 +132,13 @@ impl RecommendationEngine {
     ///
     /// Captures a consistent weight snapshot at call time so any concurrent
     /// `update_weights` call does not affect this pass.
-    pub fn begin_session(
-        &self,
-        prefs: UserPreferences,
-        session_tag_boosts: HashMap<Box<str>, f32>,
-        session_creator_boosts: HashMap<Box<str>, f32>,
-    ) -> ScoringSession {
+    pub fn begin_session(&self, prefs: UserPreferences, signals: Signals) -> ScoringSession {
         let weights = self
             .weights
             .read()
             .map(|g| *g)
             .unwrap_or_default();
-        ScoringSession::new(
-            Box::new(WeightedScoring { weights }),
-            prefs,
-            session_tag_boosts,
-            session_creator_boosts,
-        )
+        ScoringSession::new(Box::new(WeightedScoring { weights }), prefs, signals)
     }
 
     /// Begin a scoring session with a custom `ScoringStrategy`.
@@ -160,36 +149,21 @@ impl RecommendationEngine {
         &self,
         prefs: UserPreferences,
         strategy: impl ScoringStrategy + 'static,
-        session_tag_boosts: HashMap<Box<str>, f32>,
-        session_creator_boosts: HashMap<Box<str>, f32>,
+        signals: Signals,
     ) -> ScoringSession {
-        ScoringSession::new(
-            Box::new(strategy),
-            prefs,
-            session_tag_boosts,
-            session_creator_boosts,
-        )
+        ScoringSession::new(Box::new(strategy), prefs, signals)
     }
 
-    /// Fetch session signals from Redis and return pre-computed boost maps.
-    ///
-    /// Called before each `ScoringSession` so the rayon blocking pass carries
-    /// a weight snapshot instead of hitting Redis per-NFT.
-    pub(super) async fn load_session_boosts(
+    /// Everything that can lift these candidates for this person (see `boost::load_signals`).
+    pub(super) async fn load_signals(
         &self,
         user_address: &str,
-    ) -> (HashMap<Box<str>, f32>, HashMap<Box<str>, f32>) {
-        if let Some(cache) = self.store.cache_ref() {
-            let signals = cache.get_session_signals(user_address).await;
-            if !signals.is_empty() {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                return super::scoring::compute_session_boost_maps(&signals, now);
-            }
+        candidates: &[(CandidateNft, Option<NftFeatures>)],
+    ) -> Signals {
+        match self.store.cache_ref() {
+            Some(cache) => boost::load_signals(cache, self.graph_client.as_ref(), user_address, candidates).await,
+            None => Signals::default(),
         }
-        (HashMap::new(), HashMap::new())
     }
 
     // ── Scoring ───────────────────────────────────────────────────────────────

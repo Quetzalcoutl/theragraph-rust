@@ -4,7 +4,7 @@
 //!
 //! | method | surface |
 //! |--------|---------|
-//! | `get_enhanced_feed` | Personalized grid with FoF + diversity |
+//! | `get_enhanced_feed` | Personalized grid with diversity |
 //! | `get_recommendations` | Main API endpoint (coalesced via `get_recommendations_coalesced`) |
 //! | `get_following_feed` | Feed from followed creators only |
 //! | `get_enhanced_feed_cached` | Stampede-guarded `get_enhanced_feed` |
@@ -13,7 +13,7 @@
 //! | `warmup_genre_feed` | Background pre-warm for a user's primary genre-filtered feed |
 //!
 //! All scoring goes through `self.score_candidates` (RS-15 semaphore + rayon).
-//! FoF/topic boosts go through `boost::apply_cache_boosts`.
+//! What lifts a work for this person is loaded by `self.load_signals` and weighed in the same pass.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -33,7 +33,7 @@ use crate::recommendation::scoring::{
     apply_diversity_shuffle_static, FollowingScoring, RecommendationReason, ScoredNft,
 };
 
-use super::boost::{apply_cache_boosts, filter_not_interested, try_get_cached_free, write_to_caches_free};
+use super::boost::{filter_not_interested, try_get_cached_free, write_to_caches_free};
 use super::request::{parse_content_type, FeedRequest};
 use super::RecommendationEngine;
 
@@ -63,7 +63,7 @@ impl RecommendationEngine {
     ///
     /// Optimized by Niko Matsakis (async) + Andrew Gallant (parallel performance).
     /// Scoring: rayon parallel via `score_candidates` (RS-15 semaphore + spawn_blocking).
-    /// FoF: `apply_cache_boosts` — see `boost.rs` for signal hierarchy.
+    /// Signals: `load_signals`; the weights are in `scoring::signals` and `friends`.
     #[instrument(skip(self), fields(address = %user_address, limit, offset))]
     pub async fn get_enhanced_feed(
         &self,
@@ -99,15 +99,9 @@ impl RecommendationEngine {
         let candidates = filter_not_interested(candidates, &not_interested_ids);
 
         // A-03: semaphore-bounded blocking rayon pass.
-        let (session_tag_boosts, session_creator_boosts) =
-            self.load_session_boosts(user_address).await;
-        let session = self.begin_session(prefs, session_tag_boosts, session_creator_boosts);
-        let mut scored = self.score_candidates(session, candidates).await?;
-
-        // EFF-001: FoF + topic-affinity boosts.
-        if let Some(cache) = self.store.cache_ref() {
-            apply_cache_boosts(&mut scored, cache, user_address, self.graph_client.as_ref()).await;
-        }
+        let signals = self.load_signals(user_address, &candidates).await;
+        let session = self.begin_session(prefs, signals);
+        let scored = self.score_candidates(session, candidates).await?;
 
         let result = apply_diversity_shuffle_static(scored, limit);
 
@@ -126,7 +120,7 @@ impl RecommendationEngine {
     ///
     /// `genre_slugs` (GENRE-02): optional per-request genre boost — a
     /// separate, ephemeral mechanism from the persisted `genre_preference`
-    /// edges `apply_cache_boosts` reads (see `boost::apply_cache_boosts`).
+    /// edges `load_signals` reads.
     /// This is "show me content matching THESE genres right now"; that is
     /// "boost content matching MY DECLARED favorite genres" on every feed.
     ///
@@ -202,8 +196,7 @@ impl RecommendationEngine {
         let candidates = filter_not_interested(candidates, &not_interested_ids);
 
         // A-03: RS-15 semaphore + spawn_blocking + ScoringSession.
-        let (mut session_tag_boosts, session_creator_boosts) =
-            self.load_session_boosts(user_address).await;
+        let mut signals = self.load_signals(user_address, &candidates).await;
         // GENRE-02: fold the request-scoped genre_slugs into the same
         // session-tag-boost map `ScoringSession::score` already applies (up to
         // +0.125 score contribution per matching tag, capped) — reuses the
@@ -214,18 +207,14 @@ impl RecommendationEngine {
         for slug in genre_slugs {
             let key = slug.trim().to_lowercase();
             if key.is_empty() { continue; }
-            session_tag_boosts
+            signals
+                .session_tags
                 .entry(key.into())
                 .and_modify(|v| *v = v.max(1.0))
                 .or_insert(1.0);
         }
-        let session = self.begin_session(prefs, session_tag_boosts, session_creator_boosts);
-        let mut scored = self.score_candidates(session, candidates).await?;
-
-        // EFF-001: FoF + topic-affinity boosts.
-        if let Some(cache) = self.store.cache_ref() {
-            apply_cache_boosts(&mut scored, cache, user_address, self.graph_client.as_ref()).await;
-        }
+        let session = self.begin_session(prefs, signals);
+        let scored = self.score_candidates(session, candidates).await?;
 
         let result = apply_diversity_shuffle_static(scored, limit);
 
@@ -435,14 +424,9 @@ impl RecommendationEngine {
             user_address,
         )
         .await?;
-        let (session_tag_boosts, session_creator_boosts) =
-            self.load_session_boosts(user_address).await;
-        let session = self.begin_session_with_strategy(prefs, FollowingScoring, session_tag_boosts, session_creator_boosts);
-        let mut scored = self.score_candidates(session, candidates).await?;
-
-        if let Some(cache) = self.store.cache_ref() {
-            apply_cache_boosts(&mut scored, cache, user_address, self.graph_client.as_ref()).await;
-        }
+        let signals = self.load_signals(user_address, &candidates).await;
+        let session = self.begin_session_with_strategy(prefs, FollowingScoring, signals);
+        let scored = self.score_candidates(session, candidates).await?;
 
         let scored = apply_diversity_shuffle_static(scored, limit);
 

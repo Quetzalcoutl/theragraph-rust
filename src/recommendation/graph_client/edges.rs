@@ -76,7 +76,7 @@ impl<T: GraphTransport> GraphClient<T> {
     /// Uses UPSERT (rank 0) so each (viewer, post) pair has exactly one edge.
     /// `duration_seconds` accumulates: a user who watches 3 times gets the total
     /// dwell recorded, not just the most-recent view. This bounds storage at
-    /// O(users × posts_viewed) and makes `sum(duration_seconds)` in FoF queries
+    /// O(users × posts_viewed) and makes `sum(duration_seconds)` in reads
     /// return total dwell rather than the last view's duration.
     ///
     /// Only writes when duration_seconds > 0 so zero-dwell noise is filtered.
@@ -150,7 +150,7 @@ impl<T: GraphTransport> GraphClient<T> {
     ///
     /// UPSERT semantics: one edge per (listener, post). duration_seconds sums
     /// across repeated listens. pct_played uses a running weighted geometric mean
-    /// so full plays dominate over skips (Raph Levien). 10-day half-life in FoF.
+    /// so full plays dominate over skips (Raph Levien). Fades over 10 days in `friends`.
     ///
     /// Rate limiting: caller (dispatch_graph_interaction) checks Redis key
     /// `listen:{user}:{nft_id}` with 1h TTL — skips Nebula write on cache hit

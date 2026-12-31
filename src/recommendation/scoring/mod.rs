@@ -15,6 +15,8 @@
 
 mod compute;
 pub use compute::*;
+mod signals;
+pub use signals::Signals;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -207,36 +209,18 @@ impl ScoringStrategy for FollowingScoring {
 pub struct ScoringSession {
     strategy: Box<dyn ScoringStrategy>,
     prefs: UserPreferences,
-    /// Pre-computed tag → decayed boost map from the current session's interactions.
-    /// Empty when no session signals are available (graceful no-op).
-    session_tag_boosts: HashMap<Box<str>, f32>,
-    /// Pre-computed creator → decayed boost map.
-    session_creator_boosts: HashMap<Box<str>, f32>,
+    signals: Signals,
 }
 
 impl ScoringSession {
-    /// Construct a scoring session from pre-loaded boost maps.
-    ///
-    /// Prefer calling `RecommendationEngine::begin_session` or
-    /// `RecommendationEngine::begin_session_with_strategy`, which handle weight
-    /// snapshotting — this constructor is the single assembly point for the
-    /// `ScoringSession` value. External struct-update patterns (`..session`) are
-    /// no longer needed: callers pass boost maps directly at construction time.
-    pub(crate) fn new(
-        strategy: Box<dyn ScoringStrategy>,
-        prefs: UserPreferences,
-        session_tag_boosts: HashMap<Box<str>, f32>,
-        session_creator_boosts: HashMap<Box<str>, f32>,
-    ) -> Self {
-        Self {
-            strategy,
-            prefs,
-            session_tag_boosts,
-            session_creator_boosts,
-        }
+    /// Prefer `RecommendationEngine::begin_session` or `begin_session_with_strategy`, which take
+    /// care of the weight snapshot.
+    pub(crate) fn new(strategy: Box<dyn ScoringStrategy>, prefs: UserPreferences, signals: Signals) -> Self {
+        Self { strategy, prefs, signals }
     }
 
-    /// Score `candidates` in parallel, dedup same-creator, and sort by score descending.
+    /// Rank `candidates`: score each one, add what the signals say, sort, keep each creator's best
+    /// work. Scores are decided here and nowhere else.
     ///
     /// Runs inside `tokio::task::spawn_blocking` so the async executor stays free
     /// during the CPU-bound rayon work.
@@ -255,7 +239,6 @@ impl ScoringSession {
             .as_secs() as i64;
 
         // Per-chunk diversity maps — parallel chunks don't share mutable state.
-        // Cross-chunk creator dedup happens after the merge below.
         let strategy_ref: &dyn ScoringStrategy = &*strategy;
         let mut scored: Vec<ScoredNft> = candidates
             .into_par_iter()
@@ -268,48 +251,17 @@ impl ScoringSession {
             })
             .collect();
 
-        // Cross-chunk creator dedup: the same creator can appear at the top of
-        // multiple chunks. Keep only the highest-scoring item per creator before
-        // the final sort.
+        for item in &mut scored {
+            item.score += self.signals.lift(item);
+        }
+        // Order first and cut to 0..1 after, so works past the top of the scale do not tie.
+        nan_safe_sort_desc(&mut scored);
         let mut seen_creators: std::collections::HashSet<Box<str>> =
             std::collections::HashSet::with_capacity(scored.len() / 2 + 1);
-        // RS-05: sort before dedup so retain keeps the highest-scored item per creator.
-        // retain preserves relative order, so scored is still sorted descending afterwards.
-        // The previous second nan_safe_sort_desc call was a no-op O(n log n) waste.
-        nan_safe_sort_desc(&mut scored);
         scored.retain(|item| seen_creators.insert(item.creator_address.clone()));
-
-        // YouTube-style session recency boost: add up to +0.125 on top of the
-        // long-term score for tags/creators the user interacted with this session.
-        // (boost raw value capped at 0.5, multiplied by 0.25 → max contribution 0.125)
-        // Applied after dedup so we don't boost already-suppressed duplicates.
-        if !self.session_tag_boosts.is_empty() || !self.session_creator_boosts.is_empty() {
-            for item in &mut scored {
-                let tag_boost: f32 = item
-                    .tags
-                    .iter()
-                    .map(|t| {
-                        self.session_tag_boosts
-                            .get(t.as_ref())
-                            .copied()
-                            .unwrap_or(0.0)
-                    })
-                    .sum::<f32>()
-                    .min(0.5);
-                let creator_boost = self
-                    .session_creator_boosts
-                    .get(item.creator_address.as_ref())
-                    .copied()
-                    .unwrap_or(0.0)
-                    .min(0.5);
-                let boost = (tag_boost + creator_boost * 0.5).min(0.5);
-                item.score = (item.score + boost * 0.25).clamp(0.0, 1.0);
-            }
-            nan_safe_sort_desc(&mut scored);
+        for item in &mut scored {
+            item.score = item.score.clamp(0.0, 1.0);
         }
-
-        // Callers that mutate scores after this call (e.g. FoF boost in
-        // get_recommendations) are responsible for re-sorting afterwards.
 
         scored
     }

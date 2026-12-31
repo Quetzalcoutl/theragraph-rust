@@ -22,7 +22,7 @@ fn checked_address(raw: &str, fn_name: &str) -> anyhow::Result<ValidAddr> {
 }
 
 impl<T: GraphTransport> GraphClient<T> {
-    // ── FoF traversal helpers ─────────────────────────────────────────────────
+    // ── What friends did ─────────────────────────────────────────────────
 
     /// Cache-aside, the one shape every cached traversal read has: ask the cache; a hit is
     /// returned as it is (`from_cache` turns what the cache holds into the return type) and
@@ -145,9 +145,9 @@ impl<T: GraphTransport> GraphClient<T> {
     /// `style:` VID prefix stripped) → confidence (0.0–1.0), highest confidence
     /// first, capped at 50.
     ///
-    /// Cached in Redis for `STYLE_PREFS_TTL` — unlike FoF (pre-warmed by a
+    /// Cached in Redis for `STYLE_PREFS_TTL` — unlike the friend scores (pre-warmed by a
     /// background job), this traversal is only ever invoked from the
-    /// synchronous feed request path (`apply_cache_boosts`), so a request-path
+    /// synchronous feed request path (`load_signals`), so a request-path
     /// cache keeps latency bounded between the infrequent chat-driven writes.
     pub async fn get_style_preferences(&self, user_address: &str) -> Result<HashMap<Box<str>, f32>> {
         let user = checked_address(user_address, "get_style_preferences")?;
@@ -184,7 +184,7 @@ impl<T: GraphTransport> GraphClient<T> {
     /// (folded into `tags` at ingestion — `event_processor::elixir_db::
     /// process_enrichment`) and listener-side genre preference both live in
     /// the same kebab-case slug namespace, matching them is a direct
-    /// tag-string comparison — exactly how `apply_cache_boosts` already
+    /// tag-string comparison — exactly how `load_signals` already
     /// matches `style_preference` tags against `ScoredNft::tags`.
     ///
     /// Cached in Redis for `GENRE_PREFS_TTL`, same request-path cache-aside

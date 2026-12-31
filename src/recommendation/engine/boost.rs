@@ -1,8 +1,5 @@
-//! FoF and topic-affinity boost helpers for the recommendation engine.
-//!
-//! Free functions here are shared by all three feed paths
-//! (`get_enhanced_feed`, `get_recommendations`, `get_following_feed`)
-//! and live in one place so any tuning change touches all three.
+//! What a feed needs from the caches around ranking: the viewer's signals, the works they turned
+//! down, and the stored feeds. No score is decided here (see `scoring`).
 
 use std::sync::Arc;
 
@@ -11,125 +8,45 @@ use crate::recommendation::cache::{rec_dirty_debounce_secs, RecCache};
 use crate::recommendation::graph_client::GraphTraversal;
 use crate::recommendation::candidate_repository::{self as repo, CandidateNft};
 use crate::recommendation::features::NftFeatures;
-use crate::recommendation::scoring::{nan_safe_sort_desc, ScoredNft};
+use crate::recommendation::scoring::{compute_session_boost_maps, ScoredNft, Signals};
 
-/// Companion (AiFriendz chat) style-preference boost weight.
-/// A style mentioned in passing conversation is a real but weaker signal than
-/// an explicit like/purchase (which is what drives tag_preferences directly) —
-/// weighted at the same tier as a single FoF signal, not as strong as an
-/// established, reinforced tag preference.
-const STYLE_PREF_WEIGHT:  f32 = 0.10;
-
-/// Declared genre-preference boost weight (`genre_preference` edges, up to 30
-/// slugs — see `write_genre_preference_edges`). Same tier as
-/// `STYLE_PREF_WEIGHT`: both are explicit, low-frequency-write preference
-/// signals rather than derived-from-behavior FoF signals.
-const GENRE_PREF_WEIGHT: f32 = 0.10;
-
-// ── Boost application ─────────────────────────────────────────────────────────
-
-/// Add what friends did, topic affinity, and the style and genre preferences to a scored list.
+/// Everything known that can lift these candidates for this person, read in one go.
 ///
-/// What friends did is one stored map per person: see `friends` for what counts and how much.
-pub(crate) async fn apply_cache_boosts(
-    scored: &mut Vec<ScoredNft>,
+/// What friends did and the companion styles are filled by the hourly update job and only read
+/// here. A signal that is missing or unreadable is an empty map and adds nothing.
+pub(crate) async fn load_signals(
     cache: &RecCache,
-    user_address: &str,
     graph: Option<&Arc<dyn GraphTraversal>>,
-) {
-    if let Some(friends) = cache.get_friend_scores(user_address).await.filter(|f| !f.is_empty()) {
-        for s in scored.iter_mut() {
-            if let Some(&b) = friends.get(s.nft_id.as_ref()) {
-                s.score = (s.score + b).clamp(0.0, 1.0);
+    user_address: &str,
+    candidates: &[(CandidateNft, Option<NftFeatures>)],
+) -> Signals {
+    let tags: Vec<&str> = candidates
+        .iter()
+        .filter_map(|(_, features)| features.as_ref())
+        .flat_map(|f| f.tags.iter().map(|t| t.as_ref()))
+        .collect::<std::collections::HashSet<&str>>()
+        .into_iter()
+        .collect();
+    let (friends, topics, styles, genres, session) = tokio::join!(
+        cache.get_friend_scores(user_address),
+        cache.mget_topic_affinities(user_address, &tags),
+        cache.get_style_preferences(user_address),
+        async {
+            match graph {
+                Some(graph) => graph.get_genre_preferences(user_address).await,
+                None => Default::default(),
             }
-        }
-        nan_safe_sort_desc(scored);
-    }
-
-    // Topic affinity boost (+15% max) — board dwell signals written by Elixir.
-    // EFF-007: collect Vec<&str> instead of Vec<String> — no per-tag heap allocs.
-    let all_tags: Vec<&str> = {
-        let mut seen = std::collections::HashSet::new();
-        scored
-            .iter()
-            .flat_map(|s| s.tags.iter().map(|t| t.as_ref()))
-            .filter(|t| seen.insert(*t))
-            .collect()
-    };
-    if !all_tags.is_empty() {
-        let affinity_map = cache.mget_topic_affinities(user_address, &all_tags).await;
-        if !affinity_map.is_empty() {
-            for s in scored.iter_mut() {
-                let best = s
-                    .tags
-                    .iter()
-                    .filter_map(|t| affinity_map.get(t.as_ref()))
-                    .cloned()
-                    .fold(0.0f32, f32::max);
-                // Affinities are on a 0-10 scale; use > 0.0 so the signal fires for any
-                // dwell-derived affinity, not just power users.
-                if best > 0.0 {
-                    s.score = (s.score + (best / 10.0).min(1.0) * 0.15).clamp(0.0, 1.0);
-                }
-            }
-            nan_safe_sort_desc(scored);
-        }
-    }
-
-    // Companion style-preference boost — chat-derived signal (see
-    // graph_client::get_style_preferences), read-only here: this cache is
-    // populated by the background update cycle (updater.rs), never traversed
-    // live on the request path.
-    let style_prefs = cache.get_style_preferences(user_address).await;
-    if let Some(style_prefs) = style_prefs {
-        if !style_prefs.is_empty() {
-            let mut style_changed = false;
-            for s in scored.iter_mut() {
-                let best = s
-                    .tags
-                    .iter()
-                    .filter_map(|t| style_prefs.get(t.as_ref()))
-                    .cloned()
-                    .fold(0.0f32, f32::max);
-                if best > 0.0 {
-                    s.score = (s.score + best.min(1.0) * STYLE_PREF_WEIGHT).clamp(0.0, 1.0);
-                    style_changed = true;
-                }
-            }
-            if style_changed {
-                nan_safe_sort_desc(scored);
-            }
-        }
-    }
-
-    // Declared genre-preference boost (GENRE-01) — live Nebula read (self-cached
-    // internally via Redis, see `GraphClient::get_genre_preferences`), not a
-    // background pre-warm job: that is deliberately a separate, later pass.
-    // Matches genre_preference slugs against `ScoredNft::tags` exactly the way
-    // the style-preference block above matches style tags — genre now lives in
-    // the same tag-slug namespace (see `event_processor::elixir_db::
-    // process_enrichment` and `write_genre_preference_edges`), so no separate
-    // genre-specific scoring path is needed.
-    if let Some(graph) = graph {
-        let genre_prefs = graph.get_genre_preferences(user_address).await;
-        if !genre_prefs.is_empty() {
-            let mut genre_changed = false;
-            for s in scored.iter_mut() {
-                let best = s
-                    .tags
-                    .iter()
-                    .filter_map(|t| genre_prefs.get(t.as_ref()))
-                    .cloned()
-                    .fold(0.0f32, f32::max);
-                if best > 0.0 {
-                    s.score = (s.score + best.min(1.0) * GENRE_PREF_WEIGHT).clamp(0.0, 1.0);
-                    genre_changed = true;
-                }
-            }
-            if genre_changed {
-                nan_safe_sort_desc(scored);
-            }
-        }
+        },
+        cache.get_session_signals(user_address),
+    );
+    let (session_tags, session_creators) = compute_session_boost_maps(&session, chrono::Utc::now().timestamp());
+    Signals {
+        friends: friends.unwrap_or_default(),
+        topics,
+        styles: styles.unwrap_or_default(),
+        genres,
+        session_tags,
+        session_creators,
     }
 }
 
@@ -276,40 +193,24 @@ mod friend_boost_tests {
     use super::*;
     use crate::recommendation::graph_client::test_support::CannedTransport;
     use crate::recommendation::graph_client::GraphClient;
-    use crate::recommendation::scoring::RecommendationReason;
-    use crate::token_id::TokenId;
 
-    fn work(id: &str, score: f32) -> ScoredNft {
-        ScoredNft {
-            nft_id: id.into(),
-            token_id: TokenId::from(1u64),
-            contract_address: "0xc".into(),
-            score,
-            reason: RecommendationReason::Discovery,
-            contract_type: "art".into(),
-            creator_address: "0xa".into(),
-            tags: Box::new([]),
-        }
-    }
-
-    // Live (runs only with REDIS_URL): the whole way from the graph's answer, through the cache, to the
-    // feed. The graph says `post:<id>` and the feed `<id>`; when they do not meet, friends change nothing.
+    // Live (runs only with REDIS_URL): from the graph's answer, through the cache, to the signals a
+    // feed is ranked with. The graph says `post:<id>` and the feed `<id>`; when they do not meet,
+    // friends change nothing.
     #[tokio::test]
-    async fn a_work_a_friend_bought_rises_in_the_feed() {
+    async fn what_a_friend_bought_reaches_the_signals_under_the_id_the_feed_uses() {
         let Ok(redis_url) = std::env::var("REDIS_URL") else { return };
         let Some(cache) = RecCache::connect(&redis_url).await else { return };
         let addr = format!("0x{}{}", uuid::Uuid::new_v4().simple(), &uuid::Uuid::new_v4().simple().to_string()[..8]);
-        let (bought, other) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
+        let bought = uuid::Uuid::new_v4().to_string();
 
         let answer = format!("| friend | work | kind | at | secs |\n| \"user:0x1\" | \"post:{bought}\" | \"purchases\" | __NULL__ | __NULL__ |\n");
         let graph = GraphClient::with_transport(CannedTransport::new(&answer).0).with_cache(Some(cache.clone()));
         graph.refresh_friend_scores(&addr).await.unwrap();
-
-        let mut feed = vec![work(&other, 0.50), work(&bought, 0.45)];
-        apply_cache_boosts(&mut feed, &cache, &addr, None).await;
+        let signals = load_signals(&cache, None, &addr, &[]).await;
         cache.delete_friend_scores(&addr).await;
 
-        assert_eq!(feed[0].nft_id.as_ref(), bought, "the friend's purchase did not lift the work");
-        assert!((feed[0].score - 0.525).abs() < 1e-5 && feed[1].score == 0.50, "{} / {}", feed[0].score, feed[1].score);
+        assert_eq!(signals.friends.len(), 1);
+        assert!((signals.friends[bought.as_str()] - 0.075).abs() < 1e-6, "{:?}", signals.friends);
     }
 }
