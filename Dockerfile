@@ -72,7 +72,9 @@ COPY manifest/ ./manifest/
 # and commit .sqlx when a query changes.)
 
 # Real build: produce release binary and optional example
-RUN touch src/main.rs \
+# Both files are touched: the dummy crate above built a dummy src/lib.rs too, and a checkout older than that build looks unchanged to cargo,
+# which then links the real main.rs against the empty dummy library (E0432 on every import, 2026-12-31).
+RUN touch src/main.rs src/lib.rs \
   && ( cargo build --release --locked -j 1 2>&1 | tee /tmp/app-build.log \
        || { echo "=== release build FAILED: the first errors ==="; grep -nE '^error|error\[|error:|Killed|No space|fatal' /tmp/app-build.log | head -12; exit 1; } ) \
   && if [ -d examples ]; then cargo build --release --example consumer_nebula || true; fi \
