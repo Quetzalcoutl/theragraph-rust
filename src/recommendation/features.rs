@@ -1,7 +1,8 @@
 //! Re-export shim — keeps existing `super::features::X` call paths working.
 //!
-//! Pure logic lives in `feature_extractor`; Postgres persistence in `feature_store`.
-pub use super::feature_extractor::{extract_features, NftFeatures, ScoringFeatures};
+//! Types and the tag rule live in `feature_extractor`; Postgres persistence in `feature_store`.
+pub(crate) use super::feature_extractor::genre_slugs;
+pub use super::feature_extractor::{NftFeatures, ScoringFeatures};
 pub use super::feature_store::{
-    get_features_batch, save_features, update_engagement_scores, update_trending_scores,
+    fill_features, get_features_batch, update_engagement_scores, update_trending_scores,
 };

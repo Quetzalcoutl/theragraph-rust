@@ -189,11 +189,7 @@ pub async fn load_features(
             scoring_map.remove(id).map(|sf| NftFeatures {
                 nft_id:           id.to_string(),
                 contract_address: nft.contract_address.clone(),
-                // In practice this branch only runs when a `nft_features` row
-                // already exists for this NFT, which only happens once it's
-                // been through feature extraction (post-mint) — token_id is
-                // expected to always be Some(_) here. TokenId::draft() is a type-
-                // level safety net using the same draft sentinel as ScoredNft.
+                // A draft has features but no token yet.
                 token_id:         nft.token_id.clone().unwrap_or_else(TokenId::draft),
                 tags:             sf.tags.iter().map(|s| s.to_string()).collect(),
                 primary_color:    None,

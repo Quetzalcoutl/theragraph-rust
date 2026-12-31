@@ -282,8 +282,8 @@ impl<T: GraphTransport> GraphClient<T> {
     /// NASA-2: attach a Postgres pool for the Nebula write DLQ.
     /// When set, every permanently-failed Nebula write is recorded in
     /// `nebula_write_failures` with per-operation Prometheus counters.
-    pub fn with_dlq_pool(mut self, pool: sqlx::PgPool) -> Self {
-        self.dlq_pool = Some(pool);
+    pub fn with_dlq_pool(mut self, indexer_db: crate::database::IndexerDb) -> Self {
+        self.dlq_pool = Some(indexer_db.pool().clone());
         self
     }
 

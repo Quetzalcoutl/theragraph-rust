@@ -14,58 +14,92 @@ use std::str::FromStr;
 use std::time::Duration;
 use tracing::{debug, info, instrument};
 
-/// Database connection pool
-#[derive(Clone)]
-pub struct Database {
-    pool: PgPool,
-}
+/// The two databases are two types, so handing a function the wrong one does not compile. Each says which migrations
+/// belong on it. Both deref to the plain pool, for SQL and for code that only ever meets one of them.
+macro_rules! database {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug)]
+        pub struct $name(PgPool);
 
-impl Database {
-    /// Create a new database connection pool
-    #[instrument(skip(config))]
-    pub async fn new(config: &DatabaseConfig) -> Result<Self> {
-        let pool = create_pool(config).await?;
-        Ok(Self { pool })
-    }
+        impl $name {
+            /// Open a pool on this database.
+            pub async fn connect(config: &DatabaseConfig) -> Result<Self> {
+                Ok(Self(create_pool(config).await?))
+            }
 
-    /// Get reference to the underlying pool
-    pub fn pool(&self) -> &PgPool {
-        &self.pool
-    }
+            /// Say that `pool` is this database. For the place that opened it, and for tests.
+            pub fn from_pool(pool: PgPool) -> Self {
+                Self(pool)
+            }
 
-    /// Check if database is healthy
-    pub async fn health_check(&self) -> Result<()> {
-        sqlx::query("SELECT 1")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| Error::Database {
-                message: format!("Health check failed: {}", e).into(),
-                source: Some(e),
-            })?;
-        Ok(())
-    }
+            pub fn pool(&self) -> &PgPool {
+                &self.0
+            }
 
-    /// Get pool statistics
-    pub fn stats(&self) -> PoolStats {
-        PoolStats {
-            size: self.pool.size(),
-            idle: self.pool.num_idle(),
+            /// Close all connections gracefully.
+            pub async fn close(&self) {
+                self.0.close().await;
+            }
         }
+
+        impl std::ops::Deref for $name {
+            type Target = PgPool;
+            fn deref(&self) -> &PgPool {
+                &self.0
+            }
+        }
+    };
+}
+
+database! {
+    /// The ranker's own database (`DATABASE_URL`): chain and sale cursors, failed events.
+    RankerDb
+}
+
+database! {
+    /// The indexer's database (`ELIXIR_DATABASE_URL`): works, people, `user_interactions`, `user_preferences` and the
+    /// cached feeds, all the indexer's tables, plus the ranker's `nft_features` and `nebula_write_failures`. Everything
+    /// a feed reads is here.
+    IndexerDb
+}
+
+impl RankerDb {
+    /// The ranker's whole list. On a laptop `DATABASE_URL` may be the indexer's database too; there the indexer goes
+    /// first, because this list also creates tables that the indexer's migrations create without "if not exists".
+    #[instrument(skip_all)]
+    pub async fn migrate(&self, is_indexer_db_too: bool) -> Result<()> {
+        if is_indexer_db_too && !self.has_table("schema_migrations").await? {
+            return Err(Error::Migration(
+                "DATABASE_URL and ELIXIR_DATABASE_URL are one database and the indexer has not migrated it yet: run the indexer's migrations first".into(),
+            ));
+        }
+        sqlx::migrate!("./migrations").run(&self.0).await.map_err(|e| Error::Migration(e.to_string()))
     }
 
-    /// Close all connections gracefully
-    pub async fn close(&self) {
-        info!("Closing database connection pool...");
-        self.pool.close().await;
-        info!("Database connection pool closed");
+    async fn has_table(&self, table: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL").bind(table).fetch_one(&self.0).await?)
     }
 }
 
-/// Pool statistics
-#[derive(Debug, Clone)]
-pub struct PoolStats {
-    pub size: u32,
-    pub idle: usize,
+impl IndexerDb {
+    /// Only the ranker's tables that live here. They are recorded in a table of their own: `_sqlx_migrations` holds the
+    /// old list where that one ran on this database, and stays as it is.
+    #[instrument(skip_all)]
+    pub async fn migrate(&self) -> Result<()> {
+        let mut list = sqlx::migrate!("./migrations/indexer_db");
+        list.dangerous_set_table_name("_sqlx_migrations_ranker");
+        list.run(&self.0).await.map_err(|e| Error::Migration(e.to_string()))
+    }
+}
+
+/// Whether two URLs open the same database (server, port and name; the user does not matter).
+pub fn same_database(a: &DatabaseConfig, b: &DatabaseConfig) -> bool {
+    let place = |url: &str| {
+        let o = PgConnectOptions::from_str(url).ok()?;
+        Some((o.get_host().to_lowercase(), o.get_port(), o.get_database().unwrap_or(o.get_username()).to_string()))
+    };
+    matches!((place(&a.url), place(&b.url)), (Some(a), Some(b)) if a == b)
 }
 
 /// Create a connection pool with the given configuration
@@ -155,21 +189,6 @@ pub async fn create_pool(config: &DatabaseConfig) -> Result<PgPool> {
 
     Ok(pool)
 }
-
-/// Run database migrations
-#[instrument(skip(pool))]
-pub async fn run_migrations(pool: &PgPool) -> Result<()> {
-    info!("Running database migrations...");
-
-    sqlx::migrate!("./migrations")
-        .run(pool)
-        .await
-        .map_err(|e| Error::Migration(e.to_string()))?;
-
-    info!("Database migrations completed successfully");
-    Ok(())
-}
-
 
 #[cfg(test)]
 mod tests;

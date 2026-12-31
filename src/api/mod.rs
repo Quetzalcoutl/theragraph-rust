@@ -22,7 +22,7 @@ use axum::{
 };
 use axum::extract::Request;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use crate::database::IndexerDb;
 use std::sync::{atomic::{AtomicBool, Ordering as AtomicOrdering}, Arc, OnceLock};
 use std::time::Duration;
 use axum::http::HeaderValue;
@@ -84,7 +84,7 @@ use crate::recommendation::cache::RecCache;
 /// Shared application state
 #[allow(dead_code)]
 pub struct AppState {
-    pub pool: PgPool,
+    pub pool: IndexerDb,
     pub engine: RecommendationEngine,
     pub board_cache: Arc<BoardCacheState>,
     pub metrics_handle: PrometheusHandle,
@@ -382,7 +382,7 @@ async fn shutdown_signal() {
 /// RS-02: uses `axum::serve(...).with_graceful_shutdown(shutdown_signal())` so
 /// in-flight requests drain before the process exits.
 pub async fn start_server(
-    pool: PgPool,
+    pool: IndexerDb,
     api_config: ApiConfig,
     rec_cache: Option<RecCache>,
     graph_client: Option<Arc<dyn GraphTraversal>>,
@@ -401,7 +401,7 @@ pub async fn start_server(
         e
     };
 
-    let board_cache = Arc::new(BoardCacheState::with_cache(pool.clone(), rec_cache.clone()));
+    let board_cache = Arc::new(BoardCacheState::with_cache(pool.pool().clone(), rec_cache.clone()));
 
     let engine_arc = Arc::new(engine);
     let following_feed:    Arc<dyn FeedSource> = Arc::new(FollowingFeed(Arc::clone(&engine_arc)));
@@ -649,7 +649,7 @@ async fn health_check(
     State(state): State<Arc<AppState>>,
 ) -> impl axum::response::IntoResponse {
     let db_ok = sqlx::query("SELECT 1")
-        .execute(&state.pool)
+        .execute(state.pool.pool())
         .await
         .is_ok();
 

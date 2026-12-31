@@ -189,7 +189,7 @@ impl std::str::FromStr for InteractionType {
 /// underscore-prefixed, never-read parameter — a complete no-op end to end.
 /// Removed rather than wired up: genre now flows through `nft_tags` instead
 /// (NFT-side genre is folded into `tags` as slugs at ingestion — see
-/// `event_processor::elixir_db::process_enrichment`), and `nft_tags` already
+/// `recommendation::feature_store::fill_features`), and `nft_tags` already
 /// feeds both the persisted `tag_preferences` learning
 /// (`update_preferences_from_interaction`) and the session recency boost
 /// (`SessionSignal.tags` in `record_interaction`) — a strictly better-wired

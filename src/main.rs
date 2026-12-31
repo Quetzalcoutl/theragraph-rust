@@ -24,7 +24,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 // One declaration of the module tree: the lib crate owns it (lib.rs), this binary only wires it up.
-use theragraph::{api, database, event_processor, indexer, recommendation, AppState, Config, Database, KafkaProducer, Result};
+use theragraph::{api, database, event_processor, indexer, recommendation, AppState, Config, IndexerDb, KafkaProducer, RankerDb, Result};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -78,39 +78,37 @@ async fn main() -> Result<()> {
     let kafka_producer = KafkaProducer::new(&config.kafka)?;
     info!("✅ Kafka producer initialized");
 
-    // Initialize database connection pool
-    let db = Database::new(&config.database).await?;
+    // The ranker's own database
+    let ranker_db = RankerDb::connect(&config.database).await?;
     info!("✅ Database connection pool established");
 
-    // Run migrations on the main recommendation DB
     info!("📦 Running database migrations...");
-    database::run_migrations(db.pool()).await?;
+    ranker_db.migrate(database::same_database(&config.database, &config.elixir_database)).await?;
     info!("✅ Database migrations applied");
 
     // Dedicated small pool for the blockchain indexer so hourly recommendation
     // update bursts (10 concurrent tasks) cannot starve cursor writes.
     // INDEXER_POOL_SIZE defaults to 5 — enough for sequential block batches.
     let indexer_pool_size = config.indexer_pool_size;
-    let indexer_db_config = {
+    let cursor_db_config = {
         let mut c = config.database.clone();
         c.max_connections = indexer_pool_size;
         c.min_connections = 2;
         c
     };
-    let indexer_db = Database::new(&indexer_db_config).await?;
+    let cursor_db = RankerDb::connect(&cursor_db_config).await?;
     info!("✅ Indexer pool created (max={indexer_pool_size})");
 
     // Initialize Elixir database connection
     info!("🔗 Connecting to Elixir database...");
-    let elixir_db = Database::new(&config.elixir_database).await?;
+    let indexer_db = IndexerDb::connect(&config.elixir_database).await?;
     info!("✅ Connected to Elixir database");
 
-    // Ensure recommendation tables exist on the Elixir DB pool.
-    // The API server queries `nfts` (Elixir-owned), but the rec engine also needs
-    // its own tables (user_preferences, recommendation_cache, nft_features) on
-    // the same pool. In prod the two DBs differ — if this fails the engine still
-    // runs but recommendation features degrade silently.
-    ensure_recommendation_tables(elixir_db.pool()).await;
+    // The ranker's own tables beside the works. Not fatal: without them the feeds still answer, unranked.
+    match indexer_db.migrate().await {
+        Ok(()) => info!("✅ Ranker tables ready on the indexer's database"),
+        Err(e) => warn!("⚠️ Could not create the ranker's tables on the indexer's database: {:?}", e),
+    }
 
     // Initialize Redis cache for recommendation engine (graceful degradation)
     let rec_cache = if let Some(ref redis_url) = config.recommendation.redis_url {
@@ -138,20 +136,20 @@ async fn main() -> Result<()> {
         match recommendation::graph_client::GraphClient::pooled(config.nebula.clone()).await {
             Ok(gc) => {
                 info!("✅ Nebula connection pool ready");
-                Arc::new(gc.with_cache(rec_cache.clone()).with_dlq_pool(elixir_db.pool().clone()))
+                Arc::new(gc.with_cache(rec_cache.clone()).with_dlq_pool(indexer_db.clone()))
                     as Arc<dyn recommendation::graph_client::GraphTraversal>
             }
             Err(e) => {
                 warn!("⚠️ Nebula pool failed to start ({e}), falling back to subprocess transport");
                 Arc::new(recommendation::graph_client::GraphClient::new(config.nebula.clone())
-                    .with_cache(rec_cache.clone()).with_dlq_pool(elixir_db.pool().clone()))
+                    .with_cache(rec_cache.clone()).with_dlq_pool(indexer_db.clone()))
                     as Arc<dyn recommendation::graph_client::GraphTraversal>
             }
         }
     } else {
         warn!("⚠️ NEBULA_POOL=false — using subprocess transport (dev mode, not for production)");
         Arc::new(recommendation::graph_client::GraphClient::new(config.nebula.clone())
-            .with_cache(rec_cache.clone()).with_dlq_pool(elixir_db.pool().clone()))
+            .with_cache(rec_cache.clone()).with_dlq_pool(indexer_db.clone()))
             as Arc<dyn recommendation::graph_client::GraphTraversal>
     };
     info!("✅ Nebula graph client initialized");
@@ -175,21 +173,6 @@ async fn main() -> Result<()> {
         }
     }
 
-    // When Kafka is disabled wire up DirectHandlers so indexers can still write
-    // preference signals (follows, likes, purchases) into the rec DB directly.
-    let direct_handlers: Option<Arc<event_processor::DirectHandlers>> =
-        if !config.kafka.enabled {
-            info!("ℹ️ Kafka disabled — DirectHandlers wired for inline preference writes");
-            Some(Arc::new(event_processor::DirectHandlers::new(
-                db.pool().clone(),
-                elixir_db.pool().clone(),
-                rec_cache.clone(),
-                Arc::clone(&graph_client),
-            )))
-        } else {
-            None
-        };
-
     // RS-03: shared TaskTracker for fire-and-forget graph write tasks.
     // task_tracker.close() + task_tracker.wait() in shutdown_services drains
     // any in-flight writes before the process exits.
@@ -198,14 +181,13 @@ async fn main() -> Result<()> {
     // Create shared state
     let state = Arc::new(AppState {
         config: config.clone(),
-        db: db.clone(),
+        ranker_db: ranker_db.clone(),
+        cursor_db: cursor_db.clone(),
         indexer_db: indexer_db.clone(),
-        elixir_db: elixir_db.clone(),
         kafka: kafka_producer.clone(),
         shutdown: shutdown_tx.clone(),
         rec_cache,
         graph_client,
-        direct_handlers,
         task_tracker,
     });
 
@@ -278,7 +260,8 @@ async fn main() -> Result<()> {
 
     // Cleanup resources
     kafka_producer.flush(Duration::from_secs(5));
-    db.close().await;
+    ranker_db.close().await;
+    cursor_db.close().await;
     indexer_db.close().await;
 
     info!("👋 TheraGraph Engine stopped gracefully");
@@ -350,9 +333,12 @@ fn spawn_score_updater(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     let shutdown_rx = state.shutdown.subscribe();
     let interval = tokio::time::interval(state.config.recommendation.engagement_update_interval);
     tokio::spawn(async move {
-        // TAG-S26-02: select_active_users queries Elixir DB tables — use elixir_db pool.
+        // The timer below first fires after a whole interval: works without features should not wait for it.
+        if let Err(e) = recommendation::features::fill_features(&state.indexer_db, state.rec_cache.as_ref()).await {
+            error!("Failed to fill work features at startup: {:?}", e);
+        }
         run_periodic("Score updater", shutdown_rx, interval, || {
-            let pool = state.elixir_db.pool().clone();
+            let pool = state.indexer_db.clone();
             let gc   = state.graph_client.clone();
             let rc   = state.rec_cache.clone();
             async move { run_score_update_cycle(&pool, gc, rc).await }
@@ -376,7 +362,7 @@ fn spawn_nebula_reconciler(state: Arc<AppState>) -> tokio::task::JoinHandle<()> 
         let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         run_periodic("Nebula reconciler", shutdown_rx, interval, || {
-            let pool = state.elixir_db.pool().clone();
+            let pool = state.indexer_db.clone();
             let gc   = Arc::clone(&state.graph_client);
             async move {
                 info!("🔁 Running Nebula edge reconciliation (48h lookback)...");
@@ -415,11 +401,11 @@ fn spawn_purchase_signal_follower(state: Arc<AppState>) -> tokio::task::JoinHand
         let mut interval = tokio::time::interval(Duration::from_secs(poll_secs));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         run_periodic("Purchase signals", shutdown_rx, interval, || {
-            let rec_pool    = state.db.pool().clone();
-            let elixir_pool = state.elixir_db.pool().clone();
+            let ranker_db   = state.ranker_db.clone();
+            let indexer_db  = state.indexer_db.clone();
             let cache       = state.rec_cache.clone();
             async move {
-                match event_processor::purchase_signals::poll_once(&rec_pool, &elixir_pool, cache.as_ref(), backfill_hours).await {
+                match event_processor::purchase_signals::poll_once(&ranker_db, &indexer_db, cache.as_ref(), backfill_hours).await {
                     // Every poll reads the last minutes again: only new signals and failures are news.
                     Ok(s) if s.recorded + s.failed > 0 => info!(
                         "🛒 purchase signals: fetched={} recorded={} failed={}",
@@ -445,12 +431,12 @@ fn spawn_nebula_dlq_replayer(state: Arc<AppState>) -> tokio::task::JoinHandle<()
     let shutdown_rx = state.shutdown.subscribe();
     tokio::spawn(async move {
         // Run once at startup: DLQ may have rows from a recent Nebula outage.
-        run_dlq_replay(state.elixir_db.pool(), state.graph_client.as_ref(), true).await;
+        run_dlq_replay(&state.indexer_db, state.graph_client.as_ref(), true).await;
 
         let mut interval = tokio::time::interval(Duration::from_secs(15 * 60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         run_periodic("DLQ replayer", shutdown_rx, interval, || {
-            let pool = state.elixir_db.pool().clone();
+            let pool = state.indexer_db.clone();
             let gc   = Arc::clone(&state.graph_client);
             async move { run_dlq_replay(&pool, gc.as_ref(), false).await }
         }).await;
@@ -458,7 +444,7 @@ fn spawn_nebula_dlq_replayer(state: Arc<AppState>) -> tokio::task::JoinHandle<()
 }
 
 async fn run_dlq_replay(
-    pool: &sqlx::PgPool,
+    pool: &IndexerDb,
     graph_client: &dyn recommendation::graph_client::GraphTraversal,
     startup: bool,
 ) {
@@ -499,11 +485,16 @@ where
 
 /// One full score-update pass. Extracted so it can be tested and called independently.
 async fn run_score_update_cycle(
-    pool: &sqlx::PgPool,
+    pool: &IndexerDb,
     graph_client: Arc<dyn recommendation::graph_client::GraphTraversal>,
     rec_cache: Option<recommendation::cache::RecCache>,
 ) {
     info!("📊 Running scheduled score updates...");
+
+    // First, so a new work is scored in the same pass.
+    if let Err(e) = recommendation::features::fill_features(pool, rec_cache.as_ref()).await {
+        error!("Failed to fill work features: {:?}", e);
+    }
 
     // These three write to disjoint tables — run concurrently.
     let (eng_res, trend_res, decay_res) = tokio::join!(
@@ -527,25 +518,15 @@ async fn run_score_update_cycle(
     info!("✅ Score updates completed");
 }
 
-/// Ensure recommendation tables exist on the given pool.
-/// Non-fatal: logs a warning and continues if migrations fail (prod DB isolation).
-async fn ensure_recommendation_tables(pool: &sqlx::PgPool) {
-    info!("📦 Applying recommendation tables...");
-    match database::run_migrations(pool).await {
-        Ok(_) => info!("✅ Recommendation tables ensured"),
-        Err(e) => warn!("⚠️ Could not apply recommendation migrations (non-fatal): {:?}", e),
-    }
-}
-
 /// Spawn the API server
 fn spawn_api_server(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     let api_config   = state.config.api.clone();
-    let pool         = state.elixir_db.pool().clone();
+    let indexer_db   = state.indexer_db.clone();
     let rec_cache    = state.rec_cache.clone();
     let graph_client = Arc::clone(&state.graph_client);
     let task_tracker = Arc::clone(&state.task_tracker);
     tokio::spawn(async move {
-        if let Err(e) = api::start_server(pool, api_config, rec_cache, Some(graph_client), task_tracker).await {
+        if let Err(e) = api::start_server(indexer_db, api_config, rec_cache, Some(graph_client), task_tracker).await {
             error!("API server error: {:?}", e);
         }
     })

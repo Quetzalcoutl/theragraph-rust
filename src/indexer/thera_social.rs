@@ -25,7 +25,7 @@ pub async fn run_with_state(state: Arc<AppState>) -> Result<()> {
     );
 
     let start_block = get_last_indexed_block(
-        state.indexer_db.pool(),
+        &state.cursor_db,
         &format!("{:?}", contract_address),
         "friends",
     )
@@ -39,14 +39,13 @@ pub async fn run_with_state(state: Arc<AppState>) -> Result<()> {
         provider: Arc::new(provider),
         contract_address,
         kafka: state.kafka.clone(),
-        pool: state.indexer_db.pool().clone(),
+        pool: state.cursor_db.clone(),
         poll_interval: state.config.blockchain.poll_interval,
         batch_size: state.config.blockchain.batch_size,
         current_block: start_block,
         request_delay: Duration::from_millis(state.config.blockchain.request_delay_ms),
         max_retries: state.config.blockchain.max_retries,
         retry_delay: state.config.blockchain.retry_delay,
-        direct: state.direct_handlers.clone(),
     };
 
     let mut shutdown_rx = state.shutdown.subscribe();

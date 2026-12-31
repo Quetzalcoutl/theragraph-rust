@@ -5,6 +5,7 @@
 //! how handlers fail shows up here as a changed line.
 
 use super::*;
+use sqlx::PgPool;
 use crate::recommendation::scoring::{RecommendationReason, ScoredNft};
 use axum::body::Body;
 use tower::ServiceExt;
@@ -58,12 +59,12 @@ fn app_on(
     graph: Option<Arc<dyn GraphTraversal>>,
     task_tracker: Option<Arc<tokio_util::task::TaskTracker>>,
 ) -> Router {
-    let engine = RecommendationEngine::new(pool.clone());
+    let engine = RecommendationEngine::new(crate::database::IndexerDb::from_pool(pool.clone()));
     let metrics_handle = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder().handle();
     let stub: Arc<dyn FeedSource> = Arc::new(StubFeed(Ok(0)));
     let state = Arc::new(AppState {
         board_cache: Arc::new(BoardCacheState::with_cache(pool.clone(), None)),
-        pool,
+        pool: crate::database::IndexerDb::from_pool(pool),
         engine,
         metrics_handle,
         metrics_secret: None,

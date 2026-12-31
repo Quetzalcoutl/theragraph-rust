@@ -34,7 +34,7 @@
 --                         (GENRE-01, 2026-09-07: destination VID is now a
 --                         kebab-case slug — the same slug namespace NFT
 --                         content tags use, folded in at ingestion by
---                         event_processor::elixir_db::process_enrichment.
+--                         recommendation::feature_store::fill_features.
 --                         This replaced the old opaque numeric `genre:{id}`
 --                         format, which had no id→name mapping reachable from
 --                         this crate and so was written but never read back.

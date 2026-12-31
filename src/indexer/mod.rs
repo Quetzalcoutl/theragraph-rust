@@ -25,7 +25,7 @@ use alloy::primitives::Address;
 use alloy::network::Ethereum;
 use alloy::providers::{Provider, RootProvider};
 use alloy::rpc::types::Filter;
-use sqlx::PgPool;
+use crate::database::RankerDb;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -59,15 +59,13 @@ pub struct GenericIndexer<C: ContractType> {
     pub provider: Arc<HttpProvider>,
     pub contract_address: Address,
     pub kafka: KafkaProducer,
-    pub pool: PgPool,
+    pub pool: RankerDb,
     pub poll_interval: Duration,
     pub batch_size: u64,
     pub current_block: u64,
     pub request_delay: Duration,
     pub max_retries: u32,
     pub retry_delay: Duration,
-    /// Direct preference-signal handler used when Kafka is disabled.
-    pub direct: Option<Arc<crate::event_processor::DirectHandlers>>,
 }
 
 impl<C: ContractType> GenericIndexer<C> {
@@ -167,16 +165,14 @@ impl<C: ContractType> GenericIndexer<C> {
                 .collect();
             let kafka = self.kafka.clone();
             let indexer_name = self.contract.display_name();
-            let direct = self.direct.clone();
 
             let futs: Vec<_> = parsed_events
                 .into_iter()
                 .map(|parsed_result| {
                     let kafka = kafka.clone();
-                    let direct = direct.clone();
                     async move {
                         match parsed_result {
-                            Ok(parsed) => Self::dispatch_parsed_event(parsed, &kafka, direct.as_ref()).await,
+                            Ok(parsed) => Self::dispatch_parsed_event(parsed, &kafka).await,
                             Err(e) => Err(e),
                         }
                     }
@@ -204,40 +200,18 @@ impl<C: ContractType> GenericIndexer<C> {
         Ok(())
     }
 
-    /// Send one already-parsed event to Kafka (or the direct-handler path when
-    /// Kafka is disabled).
+    /// Send one already-parsed event to Kafka (a no-op when Kafka is disabled).
     async fn dispatch_parsed_event(
         parsed: crate::events::ParsedEvent,
         kafka: &KafkaProducer,
-        direct: Option<&Arc<crate::event_processor::DirectHandlers>>,
     ) -> Result<()> {
-        if let Some(handlers) = direct {
-            // Kafka disabled — write preference signals directly into the rec DB.
-            // Convert ParsedEvent → BlockchainEvent via JSON so the handlers can
-            // use the same field-access patterns as the Kafka EventProcessor path.
-            let data = parsed.data.as_ref().and_then(|d| serde_json::to_value(d).ok());
-            let bc_event = crate::kafka::BlockchainEvent {
-                event_type: parsed.event_type.clone(),
-                contract_address: parsed.contract_address.clone(),
-                contract_type: parsed.contract_type.clone(),
-                block_number: parsed.block_number,
-                transaction_hash: parsed.transaction_hash.clone(),
-                log_index: parsed.log_index,
-                timestamp: parsed.timestamp,
-                data,
-            };
-            return handlers.dispatch(&bc_event).await.map_err(|e| {
-                crate::error::Error::Internal { source: Some(e.into()) }
-            });
-        }
-
         let kafka_key = crate::events::event_kafka_key(&parsed);
         kafka.send_event(parsed.kafka_topic, &kafka_key, &parsed).await
     }
 }
 
 pub async fn get_last_indexed_block(
-    pool: &PgPool,
+    pool: &RankerDb,
     contract_address: &str,
     contract_type: &str,
 ) -> Result<Option<u64>> {
@@ -247,7 +221,7 @@ pub async fn get_last_indexed_block(
     )
     .bind(addr_lower)
     .bind(contract_type)
-    .fetch_optional(pool)
+    .fetch_optional(pool.pool())
     .await?;
 
     Ok(result.map(|b| {
@@ -264,7 +238,7 @@ pub async fn get_last_indexed_block(
 /// sharing a contract address each maintain their own cursor row without collision.
 #[instrument(skip(pool))]
 pub async fn save_last_indexed_block(
-    pool: &PgPool,
+    pool: &RankerDb,
     contract_address: &str,
     contract_type: &str,
     block: u64,
@@ -288,7 +262,7 @@ pub async fn save_last_indexed_block(
         contract_type,
         block as i64
     )
-    .execute(pool)
+    .execute(pool.pool())
     .await?;
 
     Ok(())

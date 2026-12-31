@@ -30,7 +30,7 @@ async fn an_old_work_friends_chose_enters_the_feed_and_the_wrong_ones_do_not() {
         .await
         .expect("seen");
 
-    let engine = RecommendationEngine::new(pool.clone()).with_cache(Some(cache.clone()));
+    let engine = RecommendationEngine::new(crate::database::IndexerDb::from_pool(pool.clone())).with_cache(Some(cache.clone()));
     let feed = async |content_type| -> Vec<String> {
         let ranked = engine.get_enhanced_feed(&viewer, 20, 0, content_type).await.expect("feed");
         ranked.iter().map(|w| w.nft_id.to_string()).collect()

@@ -181,8 +181,8 @@ impl<T: GraphTransport> GraphClient<T> {
     /// GENRE-01: previously unreadable — the old numeric `genre:{id}` VID
     /// format had no id→name mapping reachable from this crate (see the
     /// removed comment on `get_style_preferences`). Now that NFT-side genre
-    /// (folded into `tags` at ingestion — `event_processor::elixir_db::
-    /// process_enrichment`) and listener-side genre preference both live in
+    /// (folded into `tags` at ingestion — `recommendation::feature_store::
+    /// fill_features`) and listener-side genre preference both live in
     /// the same kebab-case slug namespace, matching them is a direct
     /// tag-string comparison — exactly how `load_signals` already
     /// matches `style_preference` tags against `ScoredNft::tags`.

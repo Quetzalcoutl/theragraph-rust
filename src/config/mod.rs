@@ -148,25 +148,6 @@ impl PurchaseSignalsConfig {
     }
 }
 
-/// Where the inline (Kafka-less) handlers notify Elixir, and the key they present.
-#[derive(Clone)]
-pub struct ElixirNotifyConfig {
-    /// `ELIXIR_NOTIFY_URL`, else `{ELIXIR_API_URL}/internal/notify`; `None` when neither is set.
-    pub notify_url: Option<String>,
-    /// `INTERNAL_API_KEY` (empty when unset). Never printed.
-    pub api_key: String,
-}
-
-impl ElixirNotifyConfig {
-    pub fn from_env() -> Self {
-        let notify_url = env_text("ELIXIR_NOTIFY_URL").or_else(|| {
-            // Derive from ELIXIR_API_URL if present: http://host:4000 → http://host:4000/internal/notify
-            env_text("ELIXIR_API_URL").map(|base| format!("{}/internal/notify", base.trim_end_matches('/')))
-        });
-        Self { notify_url, api_key: env_text("INTERNAL_API_KEY").unwrap_or_default() }
-    }
-}
-
 /// Blockchain RPC configuration
 #[derive(Debug, Clone)]
 pub struct BlockchainConfig {

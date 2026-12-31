@@ -2,82 +2,12 @@
 // All cross-DB SQL for the event processor lives here; callers receive domain types.
 
 use crate::error::{Error, Result};
-use crate::recommendation::cache::RecCache;
-use crate::recommendation::features::{extract_features, save_features};
-use crate::recommendation::schema_consts::sanitize_genre_slug;
+use crate::recommendation::features::genre_slugs;
 use crate::token_id::TokenId;
+use crate::database::IndexerDb;
 use sqlx::PgPool;
-use tracing::{info, warn};
+use tracing::info;
 use uuid::Uuid;
-
-use super::{EnrichmentTask, EventDispatcher};
-
-/// Normalize an NFT's `genre`/`genres` columns (free-text, creator-supplied
-/// hashtags) into deduplicated kebab-case slugs — the canonical tag
-/// identifier shared by `tag_preferences` (learning, via `nft_metadata`/
-/// `lookup_nft_with_metadata`) and `nft_features.tags` (candidate-retrieval
-/// matching, via `process_enrichment`). Both sides of the `&&` array-overlap
-/// match in `candidate_repository` must agree on the same string form, or a
-/// genre-derived tag silently never matches despite representing the same
-/// genre — normalize once, here, for every caller.
-fn genre_slugs(genre: Option<&str>, genres: &[String]) -> Vec<String> {
-    let mut slugs: Vec<String> = Vec::new();
-    for raw in genre.into_iter().chain(genres.iter().map(String::as_str)) {
-        if let Some(slug) = sanitize_genre_slug(raw) {
-            if !slugs.contains(&slug) {
-                slugs.push(slug);
-            }
-        }
-    }
-    slugs
-}
-
-impl EventDispatcher {
-    /// Return the actual UUID for a contract/token pair, or None when not yet indexed.
-    #[allow(dead_code)]
-    pub(super) async fn lookup_nft_uuid(
-        &self,
-        contract_address: &str,
-        token_id: &str,
-    ) -> Result<Option<Uuid>> {
-        // Ticket 037: a marketplace id is a uint256 (copy ids are past i64), held as a
-        // validated canonical decimal and compared as numeric(78,0). An id that is
-        // not a canonical decimal can never match a row: return Ok(None) so the
-        // caller treats the NFT as "not yet indexed" and falls through to the
-        // enrichment path, rather than propagating a permanent Error::InvalidFormat
-        // that commits the Kafka offset and loses the event (the POOL-002 rule).
-        let token_id = match TokenId::parse(token_id) {
-            Ok(id) => id,
-            Err(e) => {
-                warn!("lookup_nft_uuid: not a canonical token id ({e}), treating as not-found");
-                return Ok(None);
-            }
-        };
-
-        let result: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT id FROM nfts WHERE contract_address = $1 AND token_id = $2::numeric LIMIT 1",
-        )
-        .bind(contract_address.to_lowercase())
-        .bind(&token_id)
-        .fetch_optional(&self.elixir_pool)
-        .await
-        .map_err(|e| Error::Database {
-            message: "Failed to lookup NFT".into(),
-            source: Some(e),
-        })?;
-
-        Ok(result.map(|(id,)| id))
-    }
-
-    /// Deterministic v5 UUID from contract address + token ID.
-    /// Kept for legacy-event handlers that have no DB lookup path.
-    #[allow(dead_code)]
-    pub(super) fn generate_nft_uuid(contract_address: &str, token_id: &str) -> Uuid {
-
-        let combined = format!("{}:{}", contract_address.to_lowercase(), token_id);
-        Uuid::new_v5(&Uuid::NAMESPACE_OID, combined.as_bytes())
-    }
-}
 
 /// POOL-005: Single combined query — contract/token lookup + metadata in one round-trip.
 ///
@@ -133,7 +63,7 @@ pub(crate) async fn lookup_nft_with_metadata(
 }
 
 /// Fetch creator, contract_type, and tags for an NFT UUID.
-/// Single entry point — used by DirectHandlers and any caller with only a &PgPool.
+/// Single entry point — for any caller with only a &PgPool.
 #[derive(sqlx::FromRow)]
 struct NftMetadataQueryRow {
     contract_type: String,
@@ -171,84 +101,6 @@ pub(crate) async fn nft_metadata(
     }))
 }
 
-/// Pull real genres from Elixir `nfts` and write to rec-DB `nft_features`.
-/// Called by the enrichment worker — never blocks the Kafka consumer loop.
-/// Race condition (NFT not yet visible in Elixir) is non-fatal; score updater retries.
-///
-/// GENRE-01 / BUG-TAGS-01: this previously also selected a `tags` column that
-/// never existed on `nfts` (the query errored on every call — see
-/// `genre_slugs` doc comment above) and fed that phantom, always-empty value
-/// into `extract_features` as a second, redundant "legacy tags" source
-/// alongside the genre slugs computed below. `genre`/`genres` were always the
-/// only real signal here; this now folds them into `nft_features.tags` as
-/// kebab-case slugs — the crate's canonical genre identifier, shared with the
-/// `genre_preference` Nebula edges (see `graph_client::edges::
-/// write_genre_preference_edges`) and the frontend's genre taxonomy — with no
-/// separate genre-specific scoring code needed.
-pub(super) async fn process_enrichment(
-    task: EnrichmentTask,
-    pool: &PgPool,
-    elixir_pool: &PgPool,
-    cache: Option<&RecCache>,
-) {
-    #[derive(sqlx::FromRow)]
-    struct NftRow {
-        contract_type: String,
-        creator_address: String,
-        genre: Option<String>,
-        genres: Option<Vec<String>>,
-    }
-
-    let row = sqlx::query_as::<_, NftRow>(
-        "SELECT contract_type::text, creator_address, genre, \
-         COALESCE(genres, '{}') AS genres \
-         FROM nfts WHERE id = $1",
-    )
-    .bind(task.nft_uuid)
-    .fetch_optional(elixir_pool)
-    .await;
-
-    let (contract_type, _creator_address, genre, genres) = match row {
-        Ok(Some(r)) => (
-            r.contract_type,
-            r.creator_address,
-            r.genre,
-            r.genres.unwrap_or_default(),
-        ),
-        Ok(None) => return, // race — NFT not yet indexed; a future interaction re-enqueues
-        Err(e) => {
-            warn!("process_enrichment: Elixir DB query failed: {}", e);
-            return;
-        }
-    };
-
-    let slugs = genre_slugs(genre.as_deref(), &genres);
-
-    let metadata = serde_json::json!({});
-    let mut features = extract_features(
-        &task.nft_uuid.to_string(),
-        &task.contract_address,
-        task.token_id,
-        &contract_type,
-        &metadata,
-        0.5,
-    );
-    const MAX_TAGS: usize = 10;
-    for tag in &slugs {
-        if features.tags.len() >= MAX_TAGS { break; }
-        if !features.tags.contains(tag) {
-            features.tags.push(tag.clone());
-        }
-    }
-    features.tags.sort();
-
-    if let Err(e) = save_features(pool, &features).await {
-        warn!("process_enrichment: save_features failed: {}", e);
-    } else if let Some(cache) = cache {
-        cache.delete_nft_features(&task.nft_uuid.to_string()).await;
-    }
-}
-
 /// Counts from one `backfill_historical_nft_tags` pass.
 pub(crate) struct BackfillStats {
     pub(crate) nfts_considered: u64,
@@ -271,8 +123,7 @@ struct BackfillNftRow {
 
 /// One-time backfill: for `user_interactions` rows whose `nft_tags` is
 /// empty — the historical damage from BUG-TAGS-01 (the `nfts.tags` column
-/// that never existed, fixed above in `nft_metadata`/`lookup_nft_with_metadata`/
-/// `process_enrichment`) — look up each referenced NFT's *current*
+/// that never existed, fixed above in `nft_metadata`/`lookup_nft_with_metadata`) — look up each referenced NFT's *current*
 /// genre/genres and fill `nft_tags` in with the same normalized slugs the
 /// live path now produces. Best-effort: an NFT's genres may have changed
 /// since the interaction happened, but this recovers real signal instead of
@@ -288,13 +139,12 @@ struct BackfillNftRow {
 /// `tag_preferences`/`creator_preferences` get regenerated from the
 /// newly-populated history.
 pub(crate) async fn backfill_historical_nft_tags(
-    rec_pool: &PgPool,
-    elixir_pool: &PgPool,
+    indexer_db: &IndexerDb,
 ) -> Result<BackfillStats> {
     let empty_nft_ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT nft_id FROM user_interactions WHERE cardinality(nft_tags) = 0",
     )
-    .fetch_all(rec_pool)
+    .fetch_all(indexer_db.pool())
     .await
     .map_err(|e| Error::Database {
         message: "backfill_historical_nft_tags: failed to list empty-tag nft_ids".into(),
@@ -314,7 +164,7 @@ pub(crate) async fn backfill_historical_nft_tags(
              FROM nfts WHERE id = ANY($1)",
         )
         .bind(chunk)
-        .fetch_all(elixir_pool)
+        .fetch_all(indexer_db.pool())
         .await
         .map_err(|e| Error::Database {
             message: "backfill_historical_nft_tags: batched genre lookup failed".into(),
@@ -348,7 +198,7 @@ pub(crate) async fn backfill_historical_nft_tags(
                AND cardinality(ui.nft_tags) = 0",
         )
         .bind(serde_json::Value::Array(payload))
-        .execute(rec_pool)
+        .execute(indexer_db.pool())
         .await
         .map_err(|e| Error::Database {
             message: "backfill_historical_nft_tags: batched update failed".into(),
@@ -368,9 +218,6 @@ pub(crate) async fn backfill_historical_nft_tags(
 }
 
 #[cfg(test)]
-mod tests;
-
-#[cfg(test)]
 mod backfill_live {
     //! One-time, hand-run recovery script — not part of the normal test
     //! suite's signal. `cargo test` never runs this (ignored by default);
@@ -383,18 +230,12 @@ mod backfill_live {
     #[tokio::test]
     #[ignore = "one-time historical data recovery — run manually against a real DB, not part of CI"]
     async fn run_backfill_historical_nft_tags() {
-        let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let elixir_database_url =
-            std::env::var("ELIXIR_DATABASE_URL").unwrap_or_else(|_| database_url.clone());
+        let url = std::env::var("ELIXIR_DATABASE_URL")
+            .or_else(|_| std::env::var("DATABASE_URL"))
+            .expect("ELIXIR_DATABASE_URL or DATABASE_URL must be set");
+        let indexer_db = IndexerDb::from_pool(PgPool::connect(&url).await.expect("connect"));
 
-        let rec_pool = PgPool::connect(&database_url).await.expect("connect rec_pool");
-        let elixir_pool = if elixir_database_url == database_url {
-            rec_pool.clone()
-        } else {
-            PgPool::connect(&elixir_database_url).await.expect("connect elixir_pool")
-        };
-
-        let stats = backfill_historical_nft_tags(&rec_pool, &elixir_pool)
+        let stats = backfill_historical_nft_tags(&indexer_db)
             .await
             .expect("backfill_historical_nft_tags failed");
 
@@ -449,7 +290,7 @@ mod backfill_live {
         .await
         .expect("seed interaction failed");
 
-        let stats = backfill_historical_nft_tags(&pool, &pool)
+        let stats = backfill_historical_nft_tags(&IndexerDb::from_pool(pool.clone()))
             .await
             .expect("backfill_historical_nft_tags failed");
 
@@ -498,7 +339,7 @@ mod token_id_live {
     use crate::recommendation::candidate_repository::{
         get_nfts_from_creators, list_affinity_candidates, list_candidates,
     };
-    use crate::recommendation::features::{get_features_batch, save_features};
+    use crate::recommendation::features::{fill_features, get_features_batch};
     use sqlx::postgres::PgPoolOptions;
 
     const CONTRACT: &str = "0x037037037037037037037037037037037037037a";
@@ -523,7 +364,8 @@ mod token_id_live {
                contract_type text NOT NULL DEFAULT 'art', creator_address text NOT NULL DEFAULT '0xcreator', \
                genre text, genres text[], is_deleted boolean NOT NULL DEFAULT false, \
                is_original boolean NOT NULL DEFAULT true, is_blocked boolean NOT NULL DEFAULT false, \
-               creation_time timestamp, inserted_at timestamp NOT NULL DEFAULT NOW())",
+               creation_time timestamp, inserted_at timestamp NOT NULL DEFAULT NOW(), \
+               updated_at timestamp NOT NULL DEFAULT NOW(), ai_weight double precision NOT NULL DEFAULT 1.0)",
         )
         .execute(pool)
         .await
@@ -585,20 +427,9 @@ mod token_id_live {
         // A draft (lazy-mint listing with no on-chain token yet): token_id NULL.
         let draft_uuid = insert_nft(&pool, None).await;
 
-        // ── feature store: write with $n::numeric, read with token_id::text ──
-        for (uuid, id) in uuids.iter().zip([ID_2_POW_70, ID_COPY_7_3, ID_UINT256_MAX]) {
-            let features = extract_features(
-                &uuid.to_string(),
-                CONTRACT,
-                TokenId::parse(id).unwrap(),
-                "art",
-                &serde_json::json!({ "tags": ["abstract"] }),
-                0.5,
-            );
-            save_features(&pool, &features).await.expect("save_features");
-            // Saving again is an upsert on nft_id, not a duplicate.
-            save_features(&pool, &features).await.expect("save_features (upsert)");
-        }
+        // ── feature store: write with ::numeric, read with token_id::text ────
+        assert_eq!(fill_features(&pool, None).await.expect("fill_features"), 4);
+        assert_eq!(fill_features(&pool, None).await.expect("fill_features again"), 0, "nothing left to write");
         let rows = get_features_batch(&pool, &uuids).await.expect("get_features_batch");
         assert_eq!(rows.len(), 3);
         for (uuid, id) in uuids.iter().zip([ID_2_POW_70, ID_COPY_7_3, ID_UINT256_MAX]) {
@@ -615,11 +446,10 @@ mod token_id_live {
         expected.sort();
         assert_eq!(ids, expected);
 
-        let affinity = list_affinity_candidates(&pool, &["abstract".to_string()], &[], None, 50)
+        let affinity = list_affinity_candidates(&pool, &["minimalism".to_string()], &[], None, 50)
             .await
             .expect("list_affinity_candidates");
-        assert_eq!(affinity.len(), 3, "the draft has no nft_features row");
-        assert!(affinity.iter().all(|c| c.token_id.is_some()));
+        assert_eq!(affinity.len(), 4, "3 minted + 1 draft");
 
         let by_creator = get_nfts_from_creators(&pool, &["0xcreator".to_string()], None, 50, 0)
             .await

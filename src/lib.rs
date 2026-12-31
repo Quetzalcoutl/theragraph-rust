@@ -24,6 +24,6 @@ pub mod nif;
 pub use recommendation::*;
 pub use kafka::KafkaProducer;
 pub use config::Config;
-pub use database::Database;
+pub use database::{IndexerDb, RankerDb};
 pub use state::AppState;
 pub use error::Result;

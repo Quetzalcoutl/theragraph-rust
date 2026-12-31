@@ -155,7 +155,7 @@ pub async fn seed_from_genesis_eureka(
 /// Common freeform-conversation variants of the controlled NFT tag vocabulary
 /// (see `feature_extractor`'s ART_STYLES/MOOD_KEYWORDS/NATURE_TAGS/
 /// COLOR_KEYWORDS, plus the genre slug vocabulary folded into `tags` at
-/// ingestion — see `event_processor::elixir_db::process_enrichment`) mapped
+/// ingestion — see `recommendation::feature_store::fill_features`) mapped
 /// to the canonical tag scoring matches
 /// against. AiFriendz topic strings come from free-text conversation
 /// extraction; NFT tags come from that fixed, curated vocabulary — without

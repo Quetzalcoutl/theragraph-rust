@@ -26,6 +26,7 @@ mod request;
 use candidate_store::CandidateStore;
 
 use anyhow::Result;
+use crate::database::IndexerDb;
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,8 +66,8 @@ pub struct RecommendationEngine {
 }
 
 impl RecommendationEngine {
-    pub fn new(pool: PgPool) -> Self {
-        Self::with_weights(pool, ScoringWeights::default())
+    pub fn new(indexer_db: IndexerDb) -> Self {
+        Self::with_weights(indexer_db, ScoringWeights::default())
     }
 
     /// Attach a Redis cache layer to the engine.
@@ -96,7 +97,7 @@ impl RecommendationEngine {
     // under a flash crowd while keeping rayon fully saturated.
     // Override at runtime with REC_SCORING_CONCURRENCY.
     #[allow(dead_code)]
-    pub fn with_weights(pool: PgPool, weights: ScoringWeights) -> Self {
+    pub fn with_weights(indexer_db: IndexerDb, weights: ScoringWeights) -> Self {
         let auto = (rayon::current_num_threads() * 2).max(4);
         // `Config::from_env` read the same variable at boot and refused a malformed one.
         let scoring_capacity = crate::config::env_number::<usize>("REC_SCORING_CONCURRENCY", 0)
@@ -104,7 +105,7 @@ impl RecommendationEngine {
             .filter(|&n| n > 0)
             .unwrap_or(auto);
         Self {
-            store: CandidateStore::new(pool),
+            store: CandidateStore::new(indexer_db.pool().clone()),
             weights: std::sync::Arc::new(std::sync::RwLock::new(weights)),
             graph_client: None,
             coalescer: super::coalescer::StampedeCoalescer::new(scoring_capacity),

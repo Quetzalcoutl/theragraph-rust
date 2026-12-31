@@ -22,6 +22,7 @@ pub use rebuild::*;
 pub use seeding::*;
 
 use anyhow::Result;
+use crate::database::IndexerDb;
 use sqlx::PgPool;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -356,24 +357,27 @@ pub async fn get_or_create_preferences(
 /// Pass `cache` to invalidate the stale prefs key immediately after the DB write —
 /// the next recommendation query will then load fresh weights on the first request.
 pub async fn record_interaction(
-    pool: &PgPool,
+    pool: &IndexerDb,
     event: InteractionEvent,
     cache: Option<&RecCache>,
 ) -> Result<bool> {
-    // 1. Insert interaction record
-    let inserted = insert_interaction(pool, &event).await?;
-
-    // A repeat that does not count was already applied; applying preference and
-    // cache effects again would count it every time the same button is pressed.
-    // The client still gets a normal success response (see api/interaction.rs).
-    if !inserted {
+    // 1. The row and the taste it teaches, together or not at all: a row without its taste update would make every
+    //    retry look like a repeat. The row goes first: it decides whether anything counts, and a repeat then never
+    //    waits for the person's taste row. `rebuild_one` and the decay lock only the taste row, so no two of them can
+    //    hold what the other needs.
+    let mut tx = pool.begin().await?;
+    if !insert_interaction(&mut tx, &event).await? {
+        // A repeat that does not count was already applied; applying preference and
+        // cache effects again would count it every time the same button is pressed.
+        // The client still gets a normal success response (see api/interaction.rs).
+        // Rolled back here, not on drop, so the play's lock is free when we answer.
+        tx.rollback().await?;
         return Ok(false);
     }
+    update_preferences_from_interaction(&mut tx, &event).await?;
+    tx.commit().await?;
 
-    // 2. Update user preferences based on interaction
-    update_preferences_from_interaction(pool, &event).await?;
-
-    // 3. The cached feed is now stale. DIRTY-PLUS-DEBOUNCE (cache/dirty.rs): mark it dirty (one SET NX) and let the
+    // 2. The cached feed is now stale. DIRTY-PLUS-DEBOUNCE (cache/dirty.rs): mark it dirty (one SET NX) and let the
     //    next feed read purge and recompute once the mark is `rec_dirty_debounce_secs()` old, so a burst of
     //    interactions costs one recompute instead of one per event. Without Redis (nowhere to keep the mark), or with
     //    the debounce set to 0, purge now: the previous delete-on-every-event behaviour, both tiers together.
@@ -440,7 +444,7 @@ pub(crate) async fn purge_user_recommendation_caches(pool: &PgPool, cache: Optio
 
 /// Returns `true` if a row was inserted, `false` if this repeat does not count:
 /// the caller then skips the interaction's effects (see `record_interaction`).
-async fn insert_interaction(pool: &PgPool, event: &InteractionEvent) -> Result<bool> {
+async fn insert_interaction(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, event: &InteractionEvent) -> Result<bool> {
     let nft_uuid = Uuid::parse_str(&event.nft_id)
         .map_err(|_| anyhow::anyhow!("Invalid UUID in nft_id: {}", event.nft_id))?;
     let user = event.user_address.to_lowercase();
@@ -453,13 +457,11 @@ async fn insert_interaction(pool: &PgPool, event: &InteractionEvent) -> Result<b
         .clone()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    let mut tx = pool.begin().await?;
-
     if let Repeat::After(secs) = repeat_of(event.interaction_type) {
         // Two sends of one play arrive together: the lock makes the second see the first.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!("{user}:{nft_uuid}:{kind}"))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         let recent: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM user_interactions \
@@ -470,7 +472,7 @@ async fn insert_interaction(pool: &PgPool, event: &InteractionEvent) -> Result<b
         .bind(nft_uuid)
         .bind(&kind)
         .bind(f64::from(secs))
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         if recent {
             return Ok(false);
@@ -499,33 +501,28 @@ async fn insert_interaction(pool: &PgPool, event: &InteractionEvent) -> Result<b
     .bind(&event.nft_creator_address)
     .bind(&event.nft_tags)
     .bind(event.pct_played)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
 
     Ok(result.rows_affected() > 0)
 }
 
 async fn update_preferences_from_interaction(
-    pool: &PgPool,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     event: &InteractionEvent,
 ) -> Result<()> {
     let normalized = event.user_address.to_lowercase();
-    let mut tx = pool.begin().await?;
 
     // FIX new-user-prefs-update-race: use the helper that re-SELECTs after
     // INSERT so the FOR UPDATE lock is always held on the committed row,
     // regardless of which concurrent transaction won the insert race.
-    let mut prefs = load_or_insert_prefs_for_update(&mut tx, &normalized).await?;
+    let mut prefs = load_or_insert_prefs_for_update(tx, &normalized).await?;
 
     apply_interaction_to_prefs(&mut prefs, event, EvictionPolicy::default());
 
     // FIX update-prefs-sql-duplication: delegate to the shared helper so the
     // UPDATE query text lives in exactly one place.
-    save_preferences(&mut *tx, &prefs).await?;
-
-    tx.commit().await?;
-    Ok(())
+    save_preferences(&mut **tx, &prefs).await
 }
 
 #[cfg(test)]
@@ -576,10 +573,10 @@ mod tests {
             event_id: None,
         };
 
-        let first = record_interaction(&pool, make_event(), None).await;
+        let first = record_interaction(&IndexerDb::from_pool(pool.clone()), make_event(), None).await;
         assert!(first.is_ok(), "first like should succeed: {:?}", first);
 
-        let second = record_interaction(&pool, make_event(), None).await;
+        let second = record_interaction(&IndexerDb::from_pool(pool.clone()), make_event(), None).await;
         assert!(
             second.is_ok(),
             "a repeat like must no-op, not error: {:?}",
@@ -651,21 +648,24 @@ mod tests {
         Some((pool, user, work))
     }
 
-    async fn play(pool: &PgPool, user: &str, work: Uuid, kind: InteractionType) {
-        let event = InteractionEvent {
+    fn event(user: &str, work: Uuid, kind: InteractionType) -> InteractionEvent {
+        InteractionEvent {
             user_address: user.to_string(),
             nft_id: work.to_string(),
             interaction_type: kind,
             view_duration_ms: Some(40_000),
             pct_played: Some(0.5),
             source: None,
-            nft_contract_type: None,
+            nft_contract_type: Some("music".to_string()),
             nft_creator_address: None,
             nft_tags: vec![],
             tag_enrichment: Default::default(),
             event_id: None,
-        };
-        record_interaction(pool, event, None).await.expect("record");
+        }
+    }
+
+    async fn play(pool: &PgPool, user: &str, work: Uuid, kind: InteractionType) {
+        record_interaction(&IndexerDb::from_pool(pool.clone()), event(user, work, kind), None).await.expect("record");
     }
 
     async fn rows(pool: &PgPool, user: &str) -> i64 {
@@ -702,6 +702,57 @@ mod tests {
             assert_eq!(rows(&pool, &user).await, 2, "{kind}: a play on another day");
             clean(&pool, &user, work).await;
         }
+    }
+
+    /// The taste update fails after the row went in: nothing may stay behind, or the retry looks like a repeat.
+    #[tokio::test]
+    async fn a_failed_taste_update_leaves_nothing_so_the_retry_counts() {
+        for kind in [InteractionType::Like, InteractionType::Listen] {
+            let Some((pool, user, work)) = live().await else { return };
+            let taste = |json: &'static str| {
+                sqlx::query(
+                    "INSERT INTO user_preferences (user_address, tag_preferences) VALUES ($1, $2::jsonb) \
+                     ON CONFLICT (user_address) DO UPDATE SET tag_preferences = EXCLUDED.tag_preferences",
+                )
+                .bind(user.clone())
+                .bind(json)
+                .execute(&pool)
+            };
+            taste("[1]").await.expect("unreadable taste");
+            assert!(record_interaction(&IndexerDb::from_pool(pool.clone()), event(&user, work, kind), None).await.is_err());
+            assert_eq!(rows(&pool, &user).await, 0, "{kind}: the row outlived the failed taste update");
+
+            taste("{}").await.expect("readable again");
+            assert!(record_interaction(&IndexerDb::from_pool(pool.clone()), event(&user, work, kind), None).await.expect("retry"), "{kind}: the retry must count");
+            assert_eq!(rows(&pool, &user).await, 1);
+            let affinity: f32 = sqlx::query_scalar("SELECT music_affinity FROM user_preferences WHERE user_address = $1")
+                .bind(&user)
+                .fetch_one(&pool)
+                .await
+                .expect("taste");
+            assert!(affinity > 0.5, "{kind}: the taste was not learned ({affinity})");
+            clean(&pool, &user, work).await;
+        }
+    }
+
+    /// A repeat that does not count must let go of the lock: a pool of one connection would wait on itself.
+    #[tokio::test]
+    async fn a_repeat_that_does_not_count_frees_its_lock() {
+        let Some((pool, user, work)) = live().await else { return };
+        play(&pool, &user, work, InteractionType::Listen).await;
+        let one = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&std::env::var("DATABASE_URL").unwrap())
+            .await
+            .expect("connect");
+        assert!(!record_interaction(&IndexerDb::from_pool(one.clone()), event(&user, work, InteractionType::Listen), None).await.expect("repeat"));
+        let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("{user}:{work}:listen"))
+            .fetch_one(&pool)
+            .await
+            .expect("try lock");
+        assert!(free, "the repeat still holds the play's lock");
+        clean(&pool, &user, work).await;
     }
 
     #[tokio::test]

@@ -646,12 +646,7 @@ pub(super) async fn rebuild_all_preferences(
 
 /// One-time backfill for `user_interactions` rows BUG-TAGS-01 left with
 /// permanently empty `nft_tags` — looks up each referenced NFT's current
-/// genre/genres and fills them in. `state.pool` doubles as the Elixir pool
-/// here: `spawn_api_server` (main.rs) already wires this same pool in as
-/// `elixir_db.pool()`, which is why `get_user_preferences` et al. can read
-/// `nfts` rows through it despite `AppState` having no separate elixir-pool
-/// field — this handler relies on that same existing assumption rather than
-/// introducing a new one.
+/// genre/genres and fills them in.
 ///
 /// Run `rebuild_all_preferences` afterward so the newly-populated history
 /// actually reaches `tag_preferences`/`creator_preferences`.
@@ -665,7 +660,7 @@ pub(super) struct BackfillNftTagsResponse {
 pub(super) async fn backfill_nft_tags(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<BackfillNftTagsResponse>, ApiError> {
-    let stats = crate::event_processor::elixir_db::backfill_historical_nft_tags(&state.pool, &state.pool)
+    let stats = crate::event_processor::elixir_db::backfill_historical_nft_tags(&state.pool)
         .await
         .map_err(|e| ApiError::failed("backfill nft tags", e))?;
     Ok(Json(BackfillNftTagsResponse {

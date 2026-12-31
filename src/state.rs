@@ -9,8 +9,7 @@ use tokio::sync::broadcast;
 
 use crate::{
     config::Config,
-    database::Database,
-    event_processor::DirectHandlers,
+    database::{IndexerDb, RankerDb},
     kafka::KafkaProducer,
     recommendation,
 };
@@ -18,19 +17,18 @@ use crate::{
 /// Shared application state passed to every service via `Arc<AppState>`.
 pub struct AppState {
     pub config: Arc<Config>,
-    /// Recommendation engine pool — large, throughput-optimised.
-    pub db: Database,
-    /// Dedicated small pool for the blockchain indexer.
+    /// The ranker's own database.
+    pub ranker_db: RankerDb,
+    /// Dedicated small pool on the same database for the chain follower.
     /// Keeps cursor writes latency-bound regardless of recommendation update bursts.
     /// Size controlled by INDEXER_POOL_SIZE (default 5).
-    pub indexer_db: Database,
-    pub elixir_db: Database,
+    pub cursor_db: RankerDb,
+    /// The indexer's database: every feed read and every signal write.
+    pub indexer_db: IndexerDb,
     pub kafka: KafkaProducer,
     pub shutdown: broadcast::Sender<()>,
     pub rec_cache: Option<recommendation::cache::RecCache>,
     pub graph_client: Arc<dyn recommendation::graph_client::GraphTraversal>,
-    /// Set when KAFKA_ENABLED=false so indexers can write preference signals directly.
-    pub direct_handlers: Option<Arc<DirectHandlers>>,
     /// RS-03: TaskTracker for fire-and-forget graph write tasks.
     pub task_tracker: Arc<tokio_util::task::TaskTracker>,
 }

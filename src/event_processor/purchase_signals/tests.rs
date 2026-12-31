@@ -1,4 +1,5 @@
 use super::*;
+use sqlx::PgPool;
 
 fn row(log_index: Option<i32>) -> PurchaseRow {
     PurchaseRow {
@@ -57,7 +58,7 @@ fn initial_cursor_starts_backfill_hours_ago() {
 #[tokio::test]
 async fn fetch_page_reads_purchases_after_the_cursor_in_order() {
     let Ok(url) = std::env::var("DATABASE_URL") else { return };
-    let pool = PgPool::connect(&url).await.expect("connect");
+    let pool = IndexerDb::from_pool(PgPool::connect(&url).await.expect("connect"));
 
     let creator = format!("0x{}", Uuid::new_v4().simple());
     let nft_id = Uuid::new_v4();
@@ -67,7 +68,7 @@ async fn fetch_page_reads_purchases_after_the_cursor_in_order() {
     )
     .bind(nft_id)
     .bind(&creator)
-    .execute(&pool)
+    .execute(pool.pool())
     .await
     .expect("insert nft");
 
@@ -83,7 +84,7 @@ async fn fetch_page_reads_purchases_after_the_cursor_in_order() {
         .bind(format!("0x{}", Uuid::new_v4().simple()))
         .bind(nft_id)
         .bind(t0 + ChronoDuration::seconds(secs))
-        .execute(&pool)
+        .execute(pool.pool())
         .await
         .expect("insert purchase");
     }
@@ -98,15 +99,15 @@ async fn fetch_page_reads_purchases_after_the_cursor_in_order() {
     let page = fetch_page(&pool, after_first).await.expect("fetch");
     assert!(page.iter().filter(|r| r.nft_uuid == nft_id).all(|r| r.id == second));
 
-    sqlx::query("DELETE FROM nfts WHERE id = $1").bind(nft_id).execute(&pool).await.ok();
+    sqlx::query("DELETE FROM nfts WHERE id = $1").bind(nft_id).execute(pool.pool()).await.ok();
 }
 
 /// A creator's work in the Elixir DB and the follower's cursor put back to where it was afterwards. Runs `poll_once`, which
 /// moves the singleton cursor: only against a scratch database (PURCHASE_FOLLOWER_LIVE=1, DATABASE_URL, and ELIXIR_DATABASE_URL
 /// when the two are not one).
 struct Follower {
-    rec: PgPool,
-    elixir: PgPool,
+    rec: RankerDb,
+    elixir: IndexerDb,
     work: Uuid,
 }
 
@@ -115,8 +116,8 @@ impl Follower {
         std::env::var("PURCHASE_FOLLOWER_LIVE").ok()?;
         let rec_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
         let elixir_url = std::env::var("ELIXIR_DATABASE_URL").unwrap_or_else(|_| rec_url.clone());
-        let rec = PgPool::connect(&rec_url).await.expect("connect rec");
-        let elixir = PgPool::connect(&elixir_url).await.expect("connect elixir");
+        let rec = RankerDb::from_pool(PgPool::connect(&rec_url).await.expect("connect rec"));
+        let elixir = IndexerDb::from_pool(PgPool::connect(&elixir_url).await.expect("connect elixir"));
         let creator = format!("0x{}", Uuid::new_v4().simple());
         let work = Uuid::new_v4();
         sqlx::query(
@@ -125,7 +126,7 @@ impl Follower {
         )
         .bind(work)
         .bind(&creator)
-        .execute(&elixir)
+        .execute(elixir.pool())
         .await
         .expect("insert work");
         Some(Self { rec, elixir, work })
@@ -142,7 +143,7 @@ impl Follower {
         .bind(format!("0x{}", Uuid::new_v4().simple()))
         .bind(self.work)
         .bind(at)
-        .execute(&self.elixir)
+        .execute(self.elixir.pool())
         .await
         .expect("insert sale");
         buyer
@@ -152,7 +153,7 @@ impl Follower {
     async fn signals(&self, buyer: &str) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM user_interactions WHERE user_address = $1 AND interaction_type = 'purchase'")
             .bind(buyer)
-            .fetch_one(&self.elixir)
+            .fetch_one(self.elixir.pool())
             .await
             .expect("count")
     }
@@ -160,11 +161,11 @@ impl Follower {
     async fn clean(&self, buyers: &[String]) {
         for buyer in buyers {
             for sql in ["DELETE FROM user_interactions WHERE user_address = $1", "DELETE FROM user_preferences WHERE user_address = $1"] {
-                sqlx::query(sql).bind(buyer).execute(&self.elixir).await.ok();
+                sqlx::query(sql).bind(buyer).execute(self.elixir.pool()).await.ok();
             }
         }
-        sqlx::query("DELETE FROM nfts WHERE id = $1").bind(self.work).execute(&self.elixir).await.ok();
-        sqlx::query("DELETE FROM purchase_signal_cursor").execute(&self.rec).await.ok();
+        sqlx::query("DELETE FROM nfts WHERE id = $1").bind(self.work).execute(self.elixir.pool()).await.ok();
+        sqlx::query("DELETE FROM purchase_signal_cursor").execute(self.rec.pool()).await.ok();
     }
 }
 
@@ -172,7 +173,7 @@ impl Follower {
 #[tokio::test]
 async fn a_sale_reaches_the_feed_and_a_late_row_is_not_skipped() {
     let Some(f) = Follower::live().await else { return };
-    sqlx::query("DELETE FROM purchase_signal_cursor").execute(&f.rec).await.expect("reset cursor");
+    sqlx::query("DELETE FROM purchase_signal_cursor").execute(f.rec.pool()).await.expect("reset cursor");
     let now = Utc::now().naive_utc();
     let second = now - ChronoDuration::nanoseconds(i64::from(now.and_utc().timestamp_subsec_nanos()));
 

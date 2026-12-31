@@ -161,7 +161,7 @@ pub(super) async fn record_user_interaction(
     if let Some(graph) = state.graph.as_ref().filter(|_| !repeat_play) {
         let write_fut = dispatch_graph_interaction(
             Arc::clone(graph),
-            state.pool.clone(),
+            state.pool.pool().clone(),
             interaction_type,
             req.user_address.clone(),
             req.nft_id.clone(),

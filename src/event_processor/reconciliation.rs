@@ -15,7 +15,7 @@
 
 use chrono::{Duration as ChronoDuration, Utc};
 use futures::StreamExt as _;
-use sqlx::PgPool;
+use crate::database::IndexerDb;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -110,9 +110,9 @@ struct CommentRow {
 /// only interactions in the window are touched, and all sync_* calls are idempotent.
 ///
 /// Call from a periodic timer (recommended: every 6 hours with lookback_hours = 48).
-#[instrument(skip(elixir_pool, graph_sync), fields(lookback_hours))]
+#[instrument(skip(indexer_db, graph_sync), fields(lookback_hours))]
 pub async fn reconcile_nebula_edges<T: GraphTransport>(
-    elixir_pool: &PgPool,
+    indexer_db: &IndexerDb,
     graph_sync: &GraphSync<T>,
     lookback_hours: u64,
 ) -> anyhow::Result<ReconcileStats> {
@@ -138,7 +138,7 @@ pub async fn reconcile_nebula_edges<T: GraphTransport>(
     )
     .bind(cutoff)
     .bind(RECONCILE_PAGE_SIZE)
-    .fetch_all(elixir_pool)
+    .fetch_all(indexer_db.pool())
     .await
     .map_err(|e| anyhow::anyhow!("reconcile: likes query failed: {e}"))?;
 
@@ -165,7 +165,7 @@ pub async fn reconcile_nebula_edges<T: GraphTransport>(
     )
     .bind(cutoff)
     .bind(RECONCILE_PAGE_SIZE)
-    .fetch_all(elixir_pool)
+    .fetch_all(indexer_db.pool())
     .await
     .map_err(|e| anyhow::anyhow!("reconcile: purchases query failed: {e}"))?;
 
@@ -192,7 +192,7 @@ pub async fn reconcile_nebula_edges<T: GraphTransport>(
     )
     .bind(cutoff)
     .bind(RECONCILE_PAGE_SIZE)
-    .fetch_all(elixir_pool)
+    .fetch_all(indexer_db.pool())
     .await
     .map_err(|e| anyhow::anyhow!("reconcile: comments query failed: {e}"))?;
 
@@ -226,7 +226,7 @@ pub async fn reconcile_nebula_edges<T: GraphTransport>(
     )
     .bind(cutoff)
     .bind(RECONCILE_PAGE_SIZE)
-    .fetch_all(elixir_pool)
+    .fetch_all(indexer_db.pool())
     .await
     .map_err(|e| anyhow::anyhow!("reconcile: bookmarks query failed: {e}"))?;
 

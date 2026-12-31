@@ -1,12 +1,8 @@
 //! Purchase signals from Elixir Postgres — the recommendation feed's source of
 //! truth for "who collected what" (Handoff v10, wayfinder v10-app-migration step 4).
 //!
-//! The chain-log purchase handlers (`DirectHandlers::handle_purchase`, the Kafka
-//! `ContentCopyMinted` arm) never produced a signal: they read camelCase keys
-//! from snake_case payloads, and they decode only TheraFriendz v1 topics from
-//! the v1 address. Elixir already projects every purchase — v1 and v2 (fast
-//! lane `CopyPurchased`) — into `purchases`, so this follower tails that table
-//! instead of re-decoding the chain.
+//! The indexer projects every purchase, from v1 and from the v2 fast lane, into `purchases`; this follower tails that
+//! table instead of decoding the chain a second time. It is the only way a sale becomes a signal.
 //!
 //! - Signals are recorded in the Elixir DB, where feeds read them.
 //! - Cursor: `(inserted_at, id)` in the rec DB (`purchase_signal_cursor`), so a
@@ -21,10 +17,10 @@
 //! - First run starts `backfill_hours` back instead of replaying all history.
 
 use chrono::{Duration as ChronoDuration, NaiveDateTime, Utc};
-use sqlx::PgPool;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::database::{IndexerDb, RankerDb};
 use crate::kafka::BlockchainEvent;
 use crate::recommendation::cache::RecCache;
 use crate::recommendation::preferences::InteractionType;
@@ -97,16 +93,16 @@ fn overlapping(saved: Cursor) -> Cursor {
     Cursor { inserted_at: saved.inserted_at - ChronoDuration::seconds(OVERLAP_SECS), id: Uuid::nil() }
 }
 
-pub async fn load_cursor(rec_pool: &PgPool) -> anyhow::Result<Option<Cursor>> {
+pub async fn load_cursor(ranker_db: &RankerDb) -> anyhow::Result<Option<Cursor>> {
     let row: Option<(NaiveDateTime, Uuid)> = sqlx::query_as(
         "SELECT last_inserted_at, last_purchase_id FROM purchase_signal_cursor WHERE id = 1",
     )
-    .fetch_optional(rec_pool)
+    .fetch_optional(ranker_db.pool())
     .await?;
     Ok(row.map(|(inserted_at, id)| Cursor { inserted_at, id }))
 }
 
-pub async fn save_cursor(rec_pool: &PgPool, c: Cursor) -> anyhow::Result<()> {
+pub async fn save_cursor(ranker_db: &RankerDb, c: Cursor) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO purchase_signal_cursor (id, last_inserted_at, last_purchase_id, updated_at) \
          VALUES (1, $1, $2, NOW()) \
@@ -115,19 +111,19 @@ pub async fn save_cursor(rec_pool: &PgPool, c: Cursor) -> anyhow::Result<()> {
     )
     .bind(c.inserted_at)
     .bind(c.id)
-    .execute(rec_pool)
+    .execute(ranker_db.pool())
     .await?;
     Ok(())
 }
 
 /// `purchases.log_index` arrives with Elixir migration 20260926000001 (v2 fast
 /// lane). Until that migration has run, read it as NULL instead of failing.
-async fn has_log_index(elixir_pool: &PgPool) -> anyhow::Result<bool> {
+async fn has_log_index(indexer_db: &IndexerDb) -> anyhow::Result<bool> {
     let (exists,): (bool,) = sqlx::query_as(
         "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
          WHERE table_schema = current_schema() AND table_name = 'purchases' AND column_name = 'log_index')",
     )
-    .fetch_one(elixir_pool)
+    .fetch_one(indexer_db.pool())
     .await?;
     Ok(exists)
 }
@@ -149,13 +145,13 @@ macro_rules! page_sql {
 const PAGE_SQL: &str = page_sql!("p.log_index");
 const PAGE_SQL_PRE_V2: &str = page_sql!("NULL::int AS log_index");
 
-pub(crate) async fn fetch_page(elixir_pool: &PgPool, after: Cursor) -> anyhow::Result<Vec<PurchaseRow>> {
-    let sql = if has_log_index(elixir_pool).await? { PAGE_SQL } else { PAGE_SQL_PRE_V2 };
+pub(crate) async fn fetch_page(indexer_db: &IndexerDb, after: Cursor) -> anyhow::Result<Vec<PurchaseRow>> {
+    let sql = if has_log_index(indexer_db).await? { PAGE_SQL } else { PAGE_SQL_PRE_V2 };
     let rows = sqlx::query_as::<_, PurchaseRow>(sql)
         .bind(after.inserted_at)
         .bind(after.id)
         .bind(PAGE_SIZE)
-        .fetch_all(elixir_pool)
+        .fetch_all(indexer_db.pool())
         .await?;
     Ok(rows)
 }
@@ -165,12 +161,12 @@ pub(crate) async fn fetch_page(elixir_pool: &PgPool, after: Cursor) -> anyhow::R
 /// while it is inside the overlap; a failed page fetch stops the poll without
 /// moving the cursor. `recorded` counts new signals only.
 pub async fn poll_once(
-    rec_pool: &PgPool,
-    elixir_pool: &PgPool,
+    ranker_db: &RankerDb,
+    indexer_db: &IndexerDb,
     cache: Option<&RecCache>,
     backfill_hours: u64,
 ) -> anyhow::Result<PollStats> {
-    let mut saved = match load_cursor(rec_pool).await? {
+    let mut saved = match load_cursor(ranker_db).await? {
         Some(c) => c,
         None => initial_cursor(backfill_hours),
     };
@@ -178,7 +174,7 @@ pub async fn poll_once(
     let mut stats = PollStats::default();
 
     loop {
-        let page = fetch_page(elixir_pool, cursor).await?;
+        let page = fetch_page(indexer_db, cursor).await?;
         if page.is_empty() {
             break;
         }
@@ -190,10 +186,9 @@ pub async fn poll_once(
             }
             let event = event_for(row);
             match enrich_and_record_signal(
-                elixir_pool,
+                indexer_db,
                 cache,
                 &row.nft_uuid,
-                None,
                 &buyer,
                 InteractionType::Purchase,
                 "marketplace",
@@ -212,7 +207,7 @@ pub async fn poll_once(
         let last = page.last().expect("non-empty page");
         cursor = Cursor { inserted_at: last.inserted_at, id: last.id };
         saved = saved.max(cursor);
-        save_cursor(rec_pool, saved).await?;
+        save_cursor(ranker_db, saved).await?;
         if (page.len() as i64) < PAGE_SIZE {
             break;
         }

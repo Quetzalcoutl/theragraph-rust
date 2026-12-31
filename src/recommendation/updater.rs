@@ -106,7 +106,7 @@ async fn update_user(
 ///
 /// Callers construct and pass both:
 /// ```ignore
-/// let engine = Arc::new(RecommendationEngine::new(pool.clone())
+/// let engine = Arc::new(RecommendationEngine::new(indexer_db.clone())
 ///     .with_cache(cache.clone())
 ///     .with_graph_client(gc.clone()));
 /// update_all_recommendations(engine, gc).await?;
@@ -488,7 +488,7 @@ mod friend_signal_tests {
         let Ok(db) = std::env::var("DATABASE_URL") else { return };
         let Some((cache, _)) = live_cache().await else { return };
         let pool = PgPool::connect(&db).await.expect("connect");
-        let engine = RecommendationEngine::new(pool.clone()).with_cache(Some(cache.clone()));
+        let engine = RecommendationEngine::new(crate::database::IndexerDb::from_pool(pool.clone())).with_cache(Some(cache.clone()));
         let who = someone();
 
         let nobody = GraphClient::with_transport(CannedTransport::new("").0).with_cache(Some(cache.clone()));

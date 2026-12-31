@@ -239,7 +239,7 @@ impl<T: GraphTransport> GraphClient<T> {
     /// using the old opaque numeric `genre:{id}` VID format. This is the wide
     /// (≤30), user-declared preference path using the canonical kebab-case
     /// slug VID format `genre:{slug}` — the same slug namespace NFT content
-    /// tags use (see `event_processor::elixir_db::process_enrichment`).
+    /// tags use (see `recommendation::feature_store::fill_features`).
     ///
     /// Same UPSERT + EMA-confidence semantics as `write_companion_preference_edges`
     /// (`new = old * 0.7 + 1.0 * 0.3`, source = "declared") so re-submitting an

@@ -161,40 +161,11 @@ use super::*;
         assert!(!e.is_transient());
     }
 
-    // ── content_ops: sync_content_minted / sync_listing_updated (migration 26) ─
+    // ── content_ops: sync_listing_updated (migration 26) ─
 
     // Postgres-UUID-shaped, matching the real VID-FIX convention (nfts.id, not
     // the raw on-chain token id) every graph_sync caller actually passes.
     const POST_UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn sync_content_minted_succeeds_on_first_try() {
-        let transport = MockTransport::always_ok(1);
-        let call_count = transport.call_count.clone();
-
-        let sync = make_sync(transport);
-        let result = sync.sync_content_minted(POST_UUID, 2.5).await;
-
-        assert!(result.is_ok(), "expected Ok on first try, got: {:?}", result);
-        assert_eq!(call_count.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn sync_content_minted_invalid_token_id_not_retried() {
-        let transport = MockTransport::always_ok(10);
-        let call_count = transport.call_count.clone();
-
-        let sync = make_sync(transport);
-        // ':' is rejected by is_safe_post_vid_id (VID separator character).
-        let result = sync.sync_content_minted("post:550e8400", 2.5).await;
-
-        assert!(matches!(result, Err(GraphSyncError::InvalidInput { .. })));
-        assert_eq!(
-            call_count.load(Ordering::Relaxed),
-            0,
-            "transport must not be called for InvalidInput"
-        );
-    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn sync_listing_updated_succeeds_on_first_try() {
@@ -337,11 +308,7 @@ use super::*;
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn golden_sync_content_minted_and_listing_updated() {
-        let (s, c) = capture_sync();
-        s.sync_content_minted(POST_UUID, 2.5).await.unwrap();
-        assert_eq!(c.only(), format!(
-            "USE theragraph;\n{}\nUPDATE VERTEX ON post \"post:{POST_UUID}\" SET price = 2.5;", g_pv(POST_UUID)));
+    async fn golden_sync_listing_updated() {
         let (s, c) = capture_sync();
         s.sync_listing_updated(POST_UUID, 5.0, 100).await.unwrap();
         assert_eq!(c.only(), format!(
@@ -363,7 +330,6 @@ use super::*;
         assert!(s.sync_bookmark(bad_post, FOLLOWER, TX).await.is_err());
         assert!(s.sync_unbookmark(POST_UUID, bad_addr).await.is_err());
         assert!(s.sync_share(POST_UUID, FOLLOWER, bad_post).await.is_err());
-        assert!(s.sync_content_minted(bad_post, 1.0).await.is_err());
         assert!(s.sync_listing_updated(bad_post, 1.0, 1).await.is_err());
         assert!(c.0.lock().unwrap().is_empty());
     }

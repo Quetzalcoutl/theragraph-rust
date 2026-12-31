@@ -47,7 +47,7 @@ async fn each_content_type_gets_its_own_list() {
     .await
     .expect("taste");
 
-    let engine = RecommendationEngine::new(pool.clone()).with_cache(cache.clone());
+    let engine = RecommendationEngine::new(crate::database::IndexerDb::from_pool(pool.clone())).with_cache(cache.clone());
     for content_type in ["art", "music", "art"] {
         let other = if content_type == "art" { "music" } else { "art" };
 

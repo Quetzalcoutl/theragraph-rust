@@ -28,7 +28,8 @@ pub(crate) async fn insert(pool: &PgPool, contract_type: &str, creator: &str, ge
     .expect("insert work");
     let tags: Vec<String> = sanitize_genre_slug(genre).into_iter().collect();
     sqlx::query(
-        "INSERT INTO nft_features (nft_id, contract_address, token_id, tags) VALUES ($1, $2, 0, $3)",
+        "INSERT INTO nft_features (nft_id, contract_address, token_id, tags) VALUES ($1, $2, 0, $3) \
+         ON CONFLICT (nft_id) DO UPDATE SET tags = EXCLUDED.tags",
     )
     .bind(id)
     .bind(CONTRACT)
