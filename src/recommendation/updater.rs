@@ -70,13 +70,16 @@ async fn update_user(
     anyhow::Result<()>,
     anyhow::Result<()>,
 ) {
-    // Each read writes its answer to Redis. GraphTraversal impls are infallible (errors are
-    // logged inside), so a graph that is down only means ranking without fresh signals.
+    // Each read writes its answer to Redis; one that fails only means ranking without fresh signals.
     let (friends, style) = tokio::join!(
-        graph.refresh_friend_scores(user_address),
+        crate::recommendation::friends::sync(engine.pool(), graph, user_address),
         // Companion chat signal: like the friend scores, ranking only reads its cached copy.
         graph.get_style_preferences(user_address),
     );
+    let friends = friends.unwrap_or_else(|e| {
+        warn!("friends of {user_address} not refreshed: {e}");
+        Vec::new()
+    });
     tracing::debug!(
         works_from_friends = friends.len(),
         style_prefs_count = style.len(),
@@ -274,7 +277,7 @@ fn cutoff_secs(older_than_days: u32) -> u64 {
         .saturating_sub(older_than_days as u64 * 86_400)
 }
 
-/// Phase 1 LOOKUP, parse, phase 2 DELETE in 100-edge batches (keeps statement size bounded).
+/// Phase 1 LOOKUP, parse, phase 2 DELETE in statements the console can take.
 async fn prune_comments(
     graph_client: &dyn GraphTraversal,
     older_than_days: u32,
@@ -294,12 +297,10 @@ async fn prune_comments(
 
     info!(older_than_days, cutoff, count = edges.len(), "{op}: deleting stale edges");
 
-    for chunk in edges.chunks(100) {
-        if let Some(delete) = nql::delete_comments(chunk) {
-            if let Err(e) = graph_client.write_stmt(&delete).await {
-                error!("{op}: batch delete failed: {e}");
-                return Err(e);
-            }
+    for delete in nql::delete_comments(&edges) {
+        if let Err(e) = graph_client.write_stmt(&delete).await {
+            error!("{op}: batch delete failed: {e}");
+            return Err(e);
         }
     }
 
@@ -374,17 +375,16 @@ mod prune_statement_tests {
     }
 
     #[tokio::test]
-    async fn golden_delete_batches_are_100_edges() {
+    async fn golden_delete_batches_fit_the_console_and_lose_no_edge() {
         let rows: Vec<_> = (0..250).map(|i| (q(USER_A), q(&format!("post:p{i}")), 0)).collect();
         let (t, log) = CannedTransport::new(&table(&rows));
         let gc = GraphClient::with_transport(t);
         prune_stale_comments_on(&gc, 90).await.unwrap();
         let log = log.lock().unwrap().clone();
-        assert_eq!(log.len(), 4, "1 lookup + 3 delete batches");
-        assert_eq!(log[1].matches(" -> ").count(), 100);
-        assert_eq!(log[2].matches(" -> ").count(), 100);
-        assert_eq!(log[3].matches(" -> ").count(), 50);
-        assert!(log[3].ends_with("\"post:p249\" @ 0;"), "{}", log[3]);
+        assert!(log.len() > 3, "{}", log.len());
+        assert!(log.iter().all(|q| q.len() <= crate::recommendation::graph_transport::LINE_MAX_CHARS));
+        assert_eq!(log[1..].iter().map(|q| q.matches(" -> ").count()).sum::<usize>(), 250);
+        assert!(log.last().unwrap().ends_with("\"post:p249\" @ 0;"));
     }
 
     #[tokio::test]

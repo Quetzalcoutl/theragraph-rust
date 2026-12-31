@@ -15,7 +15,7 @@ use crate::recommendation::schema_consts::{
 ///
 /// Every traversal method needs this exact 3-step preamble (S30-09 fix).
 /// Returns the validated address on success, bails with a contextual message on failure.
-fn checked_address(raw: &str, fn_name: &str) -> anyhow::Result<ValidAddr> {
+pub(super) fn checked_address(raw: &str, fn_name: &str) -> anyhow::Result<ValidAddr> {
     ValidAddr::normalizing(raw).ok_or_else(|| {
         anyhow::anyhow!("{fn_name}: invalid address: {}", raw)
     })
@@ -52,8 +52,8 @@ impl<T: GraphTransport> GraphClient<T> {
     /// Ask the graph what this person's friends did, and store what it adds to each work's score in
     /// the slot the feeds read.
     ///
-    /// It never answers from that slot. Its one caller is the hourly update job, and the slot
-    /// outlives the hour, so reading it first would hand the job its own previous answer and the
+    /// It never answers from that slot. The hourly update job calls it (through `sync_friends`) and
+    /// the slot outlives the hour, so reading it first would hand the job its own previous answer and the
     /// friend signals would then expire without a refresh. A failed read stores nothing: the last
     /// good answer stays until it expires.
     pub async fn refresh_friend_scores(&self, user_address: &str) -> Result<Vec<(String, f32)>> {
@@ -87,7 +87,7 @@ impl<T: GraphTransport> GraphClient<T> {
         let safe_limit = limit.min(follow_suggestions::MAX_RESULTS);
 
         // NEBULA-005: uncached, so the exclusion set reflects the current follow graph.
-        let following_out = self.execute_query(&nql_read::follows_of(&viewer)).await?;
+        let following_out = self.execute_query(&nql_read::follows_of(&viewer, 2000)).await?;
         let already_following: HashSet<String> = follow_suggestions::parse_vid_column(&following_out);
 
         let q_fof = nql_read::suggest_followed_by_follows(&viewer);

@@ -1,7 +1,7 @@
 //! Exact statement text of the erasure builders.
 use super::*;
 use crate::recommendation::graph_client::{nql, nql_read::{self, TasteEdge}};
-use crate::recommendation::graph_dlq::DLQ_STORED_CHARS;
+use crate::recommendation::graph_transport::LINE_MAX_CHARS;
 use crate::recommendation::schema_consts::{EdgeKey, GraphVid, ValidAddr};
 
 const ADDR_A: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -52,12 +52,12 @@ fn golden_delete_short_list_is_one_statement() {
 }
 
 #[test]
-fn golden_delete_long_list_is_chunked_under_the_dlq_limit_and_loses_no_edge() {
+fn golden_delete_long_list_is_split_to_fit_the_console_and_loses_no_edge() {
     let rows: Vec<EdgeKey> = (0..900).map(|i| key(&format!("style:tag-{i}"), 0)).collect();
     let got = nql::delete_taste_edges(TasteEdge::Style, &rows);
     assert!(got.len() > 1, "{} statements", got.len());
     for q in &got {
-        assert!(q.len() <= DLQ_STORED_CHARS, "{} chars", q.len());
+        assert!(q.len() <= LINE_MAX_CHARS, "{} chars", q.len());
         assert!(q.starts_with("USE theragraph;\nDELETE EDGE style_preference \"user:"));
         assert!(q.ends_with(';'));
         assert!(Stmt::from_dlq_row(q.as_str()).is_ok());

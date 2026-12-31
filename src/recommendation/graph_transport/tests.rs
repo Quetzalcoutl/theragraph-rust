@@ -209,3 +209,10 @@ async fn pool_transport_keeps_every_answer_with_its_own_query() {
         assert!(!d.contains("__EOQ_"), "round {round} marker visible: {d}");
     }
 }
+
+#[test]
+fn a_line_the_console_would_cut_is_refused_and_many_short_lines_are_not() {
+    let short = "x".repeat(LINE_MAX_CHARS);
+    assert!(check_lines(&format!("{short}\n{short}\n{short}")).is_ok());
+    assert!(check_lines(&format!("USE theragraph;\n{short}x")).is_err());
+}

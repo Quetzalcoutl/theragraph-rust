@@ -507,6 +507,8 @@ fn build_router(state: Arc<AppState>, cors: CorsLayer) -> Router {
         // Cold-start preference seeding
         .route("/api/v1/preferences/seed", post(profile::seed_onboarding_preferences))
         .route("/api/v1/users/{addr}/genesis_seed", post(profile::seed_genesis_preferences))
+        // After a follow, unfollow or block (Elixir only)
+        .route("/api/v1/users/{addr}/friends/sync", post(profile::sync_friends))
         // Account deletion: forget the user's vertex and edges (Elixir only)
         .route("/api/v1/users/{user_address}", delete(profile::forget_user))
         .route("/api/v1/preferences/tags", post(profile::write_tag_preferences))

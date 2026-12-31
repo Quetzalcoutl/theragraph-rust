@@ -17,6 +17,7 @@ mod circuit_breaker;
 use circuit_breaker::{CircuitBreaker, run_circuit_breaker};
 
 mod edges;
+mod follows_sync;
 mod taste_erasure;
 pub(crate) mod nql;
 pub(crate) mod nql_read;
@@ -37,9 +38,10 @@ pub use stmt::Stmt;
 /// Uses `async_trait` (already a workspace dependency) for object safety.
 #[async_trait::async_trait]
 pub trait GraphTraversal: Send + Sync {
-    /// Read what this person's friends did and store what it adds to each work's score (see
-    /// `friends`), so the feeds find it. Returns the same list, strongest first.
-    async fn refresh_friend_scores(&self, user_address: &str) -> Vec<(String, f32)>;
+    /// Make the graph follow exactly `follows` for this person, then read what those friends did and
+    /// store what it adds to each work's score (see `friends`), so the feeds find it. Returns the
+    /// same list, strongest first. An error means the graph may still hold an old follow: try again.
+    async fn sync_friends(&self, user_address: &str, follows: &[String]) -> Result<Vec<(String, f32)>>;
     /// Return this user's style_preference edges (companion chat signal) as
     /// tag → confidence. Pre-warmed into Redis by the same background update
     /// cycle as the friend scores; `load_signals` reads the Redis cache
@@ -383,11 +385,8 @@ impl<T: GraphTransport> GraphClient<T> {
 /// callers don't have to handle `Result`.
 #[async_trait::async_trait]
 impl<T: GraphTransport + 'static> GraphTraversal for GraphClient<T> {
-    async fn refresh_friend_scores(&self, user_address: &str) -> Vec<(String, f32)> {
-        match GraphClient::refresh_friend_scores(self, user_address).await {
-            Ok(v) => v,
-            Err(e) => { warn!("GraphTraversal::refresh_friend_scores failed: {e}"); Vec::new() }
-        }
+    async fn sync_friends(&self, user_address: &str, follows: &[String]) -> Result<Vec<(String, f32)>> {
+        GraphClient::sync_friends(self, user_address, follows).await
     }
 
     async fn get_style_preferences(&self, user_address: &str) -> HashMap<Box<str>, f32> {

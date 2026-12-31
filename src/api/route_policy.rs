@@ -71,6 +71,7 @@ pub const ROUTES: &[Route] = &[
     internal("GET", "/metrics", Auth::OwnSecret),
     internal("POST", "/api/v1/preferences/seed", Auth::NeedsKey),
     internal("POST", "/api/v1/users/{addr}/genesis_seed", Auth::NeedsKey),
+    internal("POST", "/api/v1/users/{addr}/friends/sync", Auth::NeedsKey),
     internal("DELETE", "/api/v1/users/{user_address}", Auth::NeedsKey),
     internal("POST", "/api/v1/preferences/tags", Auth::NeedsKey),
     internal("POST", "/admin/phase-shadow", Auth::OwnSecret),

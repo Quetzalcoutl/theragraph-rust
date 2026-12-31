@@ -1,7 +1,7 @@
 //! Erasure behaviour against a stand-in graph: what is deleted, what survives, what is refused.
 use super::*;
 use super::test_support::FailingTransport;
-use crate::recommendation::graph_dlq::DLQ_STORED_CHARS;
+use crate::recommendation::graph_transport::LINE_MAX_CHARS;
 
 
 const ADDR_A: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -174,7 +174,7 @@ async fn companion_erase_splits_a_long_list_into_statements_each_under_the_limit
     assert_eq!(gc.erase_companion_taste(ADDR_A).await.unwrap(), 700);
     let d = deletes(&g);
     assert!(d.len() > 1);
-    assert!(d.iter().all(|q| q.len() <= DLQ_STORED_CHARS));
+    assert!(d.iter().all(|q| q.len() <= LINE_MAX_CHARS));
     assert_eq!(g.count(), 0);
 }
 

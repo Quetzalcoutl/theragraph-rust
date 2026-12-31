@@ -2,10 +2,11 @@
 //!
 //! One read brings the raw actions (who, which work, what, when); every weight and every fade
 //! lives in `SIGNALS` below. `GraphClient::refresh_friend_scores` runs the read and stores the
-//! result, the feeds only read the stored copy.
+//! result, the feeds only read the stored copy. `sync` first makes the graph follow whom they follow.
 
 use std::collections::HashMap;
 
+use crate::recommendation::graph_client::GraphTraversal;
 use crate::recommendation::schema_consts::{
     EDGE_BOOKMARKED, EDGE_COMMENTS_ON, EDGE_LIKES, EDGE_MUSIC_LISTEN, EDGE_PURCHASES, EDGE_SHARED, EDGE_VID_WATCH,
     EDGE_VIEW_EVENT, PROP_BOOKMARKED_AT, PROP_COMMENTED_AT, PROP_EVENT_TIME, PROP_LIKED_AT, PROP_LISTENED_AT,
@@ -93,6 +94,17 @@ pub(crate) fn friend_scores(answer: &str, now_unix: i64) -> Vec<(String, f32)> {
     scores
 }
 
+/// Bring one person's friends up to date in the graph and in what the feeds read: Postgres says who
+/// they follow, the graph is made to match, and the friend scores are read again from it.
+///
+/// It looks at the state, not at one event, so it can run after any follow, unfollow or block, in
+/// any order and any number of times, and the hourly run repairs whatever was missed.
+pub(crate) async fn sync(pool: &sqlx::PgPool, graph: &dyn GraphTraversal, user: &str) -> anyhow::Result<Vec<(String, f32)>> {
+    // A failed read must stay an error: taken as "follows nobody" it would empty the graph.
+    let follows = crate::recommendation::candidate_repository::get_everyone_followed(pool, user).await?;
+    graph.sync_friends(user, &follows).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +173,29 @@ mod tests {
         rows.extend((0..300).map(|i| row("a", &format!("w{i}"), "likes", 0, "__NULL__")));
         assert_eq!(friend_scores(&table(&rows), NOW).len(), WORKS_KEPT);
         assert!(friend_scores("", NOW).is_empty());
+    }
+
+    // Live (runs only with DATABASE_URL): who counts as a friend is what Postgres says right now.
+    #[tokio::test]
+    async fn everyone_followed_leaves_out_the_unfollowed_and_the_banned() {
+        let Ok(db) = std::env::var("DATABASE_URL") else { return };
+        let pool = sqlx::PgPool::connect(&db).await.expect("connect");
+        let tag = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+        let who: Vec<String> = (0..4).map(|n| format!("0x{:040x}", tag as u128 * 10 + n)).collect();
+        for (n, a) in who.iter().enumerate() {
+            sqlx::query("INSERT INTO social_users (id, address, is_blocked, inserted_at, updated_at) VALUES (gen_random_uuid(), $1, $2, now(), now())")
+                .bind(a).bind(n == 3).execute(&pool).await.unwrap();
+        }
+        for (n, active) in [(1, true), (2, false), (3, true)] {
+            sqlx::query(
+                "INSERT INTO follows (id, follower_id, followee_id, is_active, block_number, block_timestamp, amount_paid, inserted_at, updated_at) \
+                 SELECT gen_random_uuid(), a.id, b.id, $3, 0, now(), 0, now(), now() FROM social_users a, social_users b WHERE a.address = $1 AND b.address = $2",
+            )
+            .bind(&who[0]).bind(&who[n]).bind(active).execute(&pool).await.unwrap();
+        }
+        let got = crate::recommendation::candidate_repository::get_everyone_followed(&pool, &who[0].to_uppercase().replace("0X", "0x")).await;
+        sqlx::query("DELETE FROM follows WHERE follower_id IN (SELECT id FROM social_users WHERE address = ANY($1))").bind(&who).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM social_users WHERE address = ANY($1)").bind(&who).execute(&pool).await.unwrap();
+        assert_eq!(got.unwrap(), [who[1].clone()]);
     }
 }

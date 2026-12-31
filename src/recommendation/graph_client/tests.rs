@@ -6,9 +6,9 @@ use crate::recommendation::graph_transport::parse_nebula_table;
 use crate::recommendation::schema_consts::{
     vid_user, vid_post, comment_rank,
     SPACE_THERAGRAPH,
-    EDGE_FOLLOWS, EDGE_LIKES, EDGE_PURCHASES,
+    EDGE_LIKES, EDGE_PURCHASES,
     EDGE_COMMENTS_ON, EDGE_BOOKMARKED,
-    PROP_WEIGHT, PROP_EVENT_ID, PROP_FOLLOWED_AT, PROP_LIKED_AT, PROP_PURCHASED_AT,
+    PROP_WEIGHT, PROP_EVENT_ID, PROP_LIKED_AT, PROP_PURCHASED_AT,
     PROP_COMMENTED_AT, PROP_BOOKMARKED_AT, PROP_REACTION_TYPE, PROP_COMMENT_TEXT,
     ensure_user_vertex_nql, ensure_post_vertex_nql,
 };
@@ -25,42 +25,6 @@ const ADDR_A: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const ADDR_B: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const POST_ID: &str = "post-uuid-1234";
 const EVENT_ID: &str = "0xdeadbeef";
-
-#[tokio::test]
-async fn golden_write_follows_edge() {
-    let gc = GraphClient::with_transport(CapturingTransport::new());
-    let transport = Arc::clone(&gc.transport);
-    gc.write_follows_edge(ADDR_A, ADDR_B, EVENT_ID).await;
-    let expected = format!(
-        "USE {space};\n{upsert_fwr}\n{upsert_fwe}\nINSERT EDGE IF NOT EXISTS {e_follows}({p_eid}, {p_followed_at}, {p_weight}) VALUES \"{fwr_vid}\" -> \"{fwe_vid}\":(\"{eid}\", now(), 1.0);",
-        space = SPACE_THERAGRAPH,
-        upsert_fwr = ensure_user_vertex_nql(&vid_user(ADDR_A), ADDR_A),
-        upsert_fwe = ensure_user_vertex_nql(&vid_user(ADDR_B), ADDR_B),
-        e_follows = EDGE_FOLLOWS,
-        p_eid = PROP_EVENT_ID,
-        p_followed_at = PROP_FOLLOWED_AT,
-        p_weight = PROP_WEIGHT,
-        fwr_vid = vid_user(ADDR_A),
-        fwe_vid = vid_user(ADDR_B),
-        eid = EVENT_ID,
-    );
-    assert_eq!(transport.last_query(), expected);
-}
-
-#[tokio::test]
-async fn golden_delete_follows_edge() {
-    let gc = GraphClient::with_transport(CapturingTransport::new());
-    let transport = Arc::clone(&gc.transport);
-    gc.delete_follows_edge(ADDR_A, ADDR_B).await;
-    let expected = format!(
-        "USE {space};\nDELETE EDGE {e_follows} \"{fwr_vid}\" -> \"{fwe_vid}\";",
-        space = SPACE_THERAGRAPH,
-        e_follows = EDGE_FOLLOWS,
-        fwr_vid = vid_user(ADDR_A),
-        fwe_vid = vid_user(ADDR_B),
-    );
-    assert_eq!(transport.last_query(), expected);
-}
 
 #[tokio::test]
 async fn golden_write_comments_on() {

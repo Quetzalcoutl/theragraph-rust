@@ -134,8 +134,7 @@ pub fn record_failure(
 /// (migration 010), and only FAILED writes are stored, so the cap is generous: the longest
 /// statement any `execute_write_or_dlq` producer can build is under 1000 characters (see
 /// `stmt::tests::the_longest_statement_of_every_dlq_recorded_producer_is_stored_whole`, which also
-/// demands 2x headroom). Builders of a variable-length list (`delete_declared_genres`) still chunk
-/// to fit it.
+/// demands 2x headroom). A list is split far below it (`graph_transport::LINE_MAX_CHARS`).
 pub(crate) const DLQ_STORED_CHARS: usize = 16_000;
 
 async fn insert_record(

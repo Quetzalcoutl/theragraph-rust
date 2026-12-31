@@ -693,19 +693,19 @@ use super::*;
 
     /// `TheraGraph.Cache.CacheKey.rust_social_keys/1` (theragraph-indexer/lib/theragraph/cache/cache_key.ex) builds
     /// EXACTLY these strings, in this order, to clear a person's recommendation caches when their follow graph changes
-    /// (Rust's own follow path clears the same set via `delete_following`, `delete_recommendations`, `delete_friend_scores`).
+    /// and when a work of theirs changes. The friend scores are NOT among them: `friends::sync` replaces them after a follow
+    /// change, and clearing them here left a person without friend signals until the next hourly run.
     /// Elixir used to delete the pre-v2 `rec:fof:<addr>` instead, a key nothing here reads, so a new follow stayed
     /// invisible until the TTLs (300 s / 600 s) ran out. If a prefix or version is bumped in keys.rs,
     /// this test fails: update the Elixir list and its pinned test (cache_key_test.exs) with it.
     #[test]
     fn keys_elixir_clears_on_follow_are_pinned() {
         let a = "0xABC";
-        let mut keys = vec![CacheKey::friends(a), CacheKey::following(a)];
+        let mut keys = vec![CacheKey::following(a)];
         keys.extend(CacheKey::all_recs(a));
         assert_eq!(
             keys,
             vec![
-                "rec:fof:v3:0xabc",
                 "rec:following:v2:0xabc",
                 "rec:results:v2:0xabc:personalized",
                 "rec:results:v2:0xabc:personalized:snap",

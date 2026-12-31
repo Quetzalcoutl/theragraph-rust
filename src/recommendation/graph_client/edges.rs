@@ -9,68 +9,6 @@ use crate::recommendation::schema_consts::{
 // (`schema_consts::typed`). This file no longer hand-builds nGQL for the writers.
 
 impl<T: GraphTransport> GraphClient<T> {
-    /// Upsert user vertices and insert a `follows` edge.
-    ///
-    /// Best-effort: logs on failure, never propagates — caller must persist
-    /// the canonical follow record in PostgreSQL for durability.
-    #[allow(dead_code)] // NEBULA-003: graph_sync bypasses this via execute_write for retry reliability
-    pub async fn write_follows_edge(&self, follower: &str, followee: &str, event_id: &str) {
-        // VID-CASE-001: normalise before validating so EIP-55 checksummed addresses
-        // (mixed-case hex) are accepted instead of silently dropping the edge write.
-        let (Some(follower), Some(followee), Some(event)) =
-            (ValidAddr::normalizing(follower), ValidAddr::normalizing(followee), EventId::parse(event_id))
-        else {
-            warn!("write_follows_edge: invalid input");
-            return;
-        };
-        // UPSERT-HOT-001: INSERT VERTEX IF NOT EXISTS (a pure conditional insert, no read
-        // when the vertex exists) instead of UPSERT VERTEX; also stops the silent reset of
-        // counter properties (followers_count etc.) on every repeat event.
-        // SCHEMA-FOLLOWS-TYPE: no follows.type column — the literal "follow" is always
-        // deducible from the edge type name and was never read by any query.
-        let fwr_vid = follower.vid();
-        let fwe_vid = followee.vid();
-        // BLOOM-001: skip vertex upsert NQL for vertices already confirmed in Nebula.
-        let (fwr_seen, fwe_seen) = self.vertex_bloom_check(&fwr_vid, &fwe_vid).await;
-        let query = nql::follows((&follower, fwr_seen), (&followee, fwe_seen), &event);
-        self.execute_write_or_dlq("follows_edge", &fwr_vid, &fwe_vid, &query).await;
-        // Invalidate all follow-related caches so the next feed open reflects the new
-        // edge rather than stale data served for the full TTL (300s for following/prefs,
-        // 600s for recs).  Mirrors the five invalidations in the Kafka-path handle_follow
-        // (social.rs) so both write paths are complete and permanently in sync.
-        if let Some(ref cache) = self.cache {
-            cache.delete_following(follower.as_str()).await;
-            cache.delete_user_prefs(follower.as_str()).await;
-            cache.delete_recommendations(follower.as_str()).await;
-            cache.delete_friend_scores(follower.as_str()).await;
-            cache.delete_user_suggestions(follower.as_str(), followee.as_str()).await;
-        }
-        self.mark_vertices_seen(fwr_vid, fwe_vid);
-    }
-
-    /// Delete the `follows` edge on unfollow.
-    #[allow(dead_code)] // NEBULA-003: same bypass as write_follows_edge; available for future HTTP API
-    pub async fn delete_follows_edge(&self, follower: &str, followee: &str) {
-        // VID-CASE-001: normalise before validating (EIP-55 checksummed → accepted).
-        let (Some(follower), Some(followee)) =
-            (ValidAddr::normalizing(follower), ValidAddr::normalizing(followee))
-        else {
-            warn!("delete_follows_edge: invalid input");
-            return;
-        };
-        let query = nql::delete_follows(&follower, &followee);
-        self.execute_write_or_dlq("delete_follows_edge", &follower.vid(), &followee.vid(), &query).await;
-        // Mirrors the five invalidations in write_follows_edge — unfollow changes
-        // the same graph topology, so all five caches must be cleared here too.
-        if let Some(ref cache) = self.cache {
-            cache.delete_following(follower.as_str()).await;
-            cache.delete_user_prefs(follower.as_str()).await;
-            cache.delete_recommendations(follower.as_str()).await;
-            cache.delete_friend_scores(follower.as_str()).await;
-            cache.delete_user_suggestions(follower.as_str(), followee.as_str()).await;
-        }
-    }
-
     /// Upsert a `view_event` edge — accumulates dwell time across repeated views.
     ///
     /// Uses UPSERT (rank 0) so each (viewer, post) pair has exactly one edge.

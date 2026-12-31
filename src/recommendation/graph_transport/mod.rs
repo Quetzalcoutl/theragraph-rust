@@ -43,6 +43,20 @@ pub trait GraphTransport: Send + Sync {
 
 // ── NebulaConsoleTransport ────────────────────────────────────────────────────
 
+/// `nebula-console` reads its input through a 4,096 byte buffer and takes a longer line for two: the
+/// first part fails or, worse, runs without its end. So no line may be longer than this.
+pub(crate) const LINE_MAX_CHARS: usize = 4_000;
+
+/// Refuse a statement the console would cut, before any of it is sent.
+fn check_lines(query: &str) -> Result<()> {
+    match query.lines().map(str::len).max() {
+        Some(longest) if longest > LINE_MAX_CHARS => {
+            anyhow::bail!("statement line of {longest} bytes: nebula-console would cut it (limit {LINE_MAX_CHARS})")
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Production transport: spawns `nebula-console` via stdin piping.
 ///
 /// Bounded by `NEBULA_SEMAPHORE` to prevent fork storms.
@@ -63,6 +77,7 @@ impl GraphTransport for NebulaConsoleTransport {
         let config = self.config.clone();
         let query  = query.to_string();
         async move {
+            check_lines(&query)?;
             // TAG-S28-05: unbounded acquire() can queue tasks indefinitely when all
             // 8 nebula-console slots are busy. 5s timeout converts queue-pile-up into
             // fast transient errors so callers can degrade gracefully and retry later.
@@ -399,6 +414,7 @@ impl GraphTransport for NebulaPoolTransport {
         let config    = self.config.clone();
         let query     = query.to_string();
         async move {
+            check_lines(&query)?;
             // Wait for a free session. Many callers can await here simultaneously —
             // no mutex held during the wait. Tokio wakes the next waiter as soon as
             // `add_permits(1)` is called on session return.

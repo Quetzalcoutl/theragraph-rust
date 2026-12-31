@@ -22,6 +22,7 @@
 
 use super::nql_read::TasteEdge;
 use super::stmt::Stmt;
+use crate::recommendation::graph_transport::LINE_MAX_CHARS;
 use crate::recommendation::schema_consts::{
     comment_rank, ensure_post_vertex_nql, ensure_user_vertex_nql, CommentPreview, EdgeKey, EventId,
     GenreSlug, PostId, ReactionType, StyleTag, TimeContext, ValidAddr, EDGE_BOOKMARKED,
@@ -239,6 +240,25 @@ pub(crate) fn follows(follower: UserRef<'_>, followee: UserRef<'_>, event: &Even
     )
 }
 
+/// People `follow_all` takes at once: the edges are one line, which must stay under `LINE_MAX_CHARS`.
+pub(crate) const FOLLOWS_PER_STATEMENT: usize = 30;
+
+/// `follows` from one person to at most `FOLLOWS_PER_STATEMENT` others, insert-if-absent.
+/// `followees` must not be empty.
+pub(crate) fn follow_all(follower: &ValidAddr, followees: &[ValidAddr]) -> Stmt {
+    let mut text = format!("USE {SPACE_THERAGRAPH};\n");
+    for person in std::iter::once(follower).chain(followees) {
+        text.push_str(&ensure_user_vertex_nql(&person.vid(), person.as_str()));
+        text.push('\n');
+    }
+    let edges: Vec<String> = followees
+        .iter()
+        .map(|to| format!("\"{}\" -> \"{}\":(\"sync\", now(), 1.0)", follower.vid(), to.vid()))
+        .collect();
+    text.push_str(&format!("INSERT EDGE IF NOT EXISTS {EDGE_FOLLOWS}({FOLLOWS_EDGE_PROPS}) VALUES {};", edges.join(", ")));
+    Stmt::built(text)
+}
+
 /// `likes` (user -> post) with the caller-supplied reaction and weight.
 pub(crate) fn likes(user: UserRef<'_>, post: PostRef<'_>, event: &EventId, reaction: &ReactionType, weight: f64) -> Stmt {
     insert_edge(
@@ -336,6 +356,14 @@ pub(crate) fn delete_follows(follower: &ValidAddr, followee: &ValidAddr) -> Stmt
     delete_edge(EDGE_FOLLOWS, &follower.vid(), &followee.vid())
 }
 
+/// Remove the `follows` edges from one person to many.
+pub(crate) fn unfollow_all(follower: &ValidAddr, followees: &[ValidAddr]) -> Vec<Stmt> {
+    list_statements(
+        &format!("USE {SPACE_THERAGRAPH};\nDELETE EDGE {EDGE_FOLLOWS} "),
+        followees.iter().map(|to| format!("\"{}\" -> \"{}\"", follower.vid(), to.vid())),
+    )
+}
+
 /// Remove the `likes` edge.
 pub(crate) fn delete_likes(user: &ValidAddr, post: &PostId) -> Stmt {
     delete_edge(EDGE_LIKES, &user.vid(), &post.vid())
@@ -414,57 +442,41 @@ pub(crate) fn declared_genre_preference(user: UserRef<'_>, slug: &GenreSlug) -> 
     ))
 }
 
-/// `DELETE EDGE` statements for the named declared genres of a user (empty when `slugs` is
-/// empty). The edges are split greedily so each whole statement fits what the DLQ stores
-/// (`DLQ_STORED_CHARS`): a failed delete then replays instead of being stored cut off. A short
-/// list is ONE statement, byte-identical to the unchunked form.
-pub(crate) fn delete_declared_genres(user: &ValidAddr, slugs: &[GenreSlug]) -> Vec<Stmt> {
-    let usr_vid = user.vid();
-    let edges: Vec<String> = slugs.iter().map(|s| format!("\"{usr_vid}\" -> \"{}\"", s.vid())).collect();
-    let head_len = in_space(&format!("DELETE EDGE {EDGE_GENRE_PREFERENCE} ;")).len();
+/// `{head}{item}, {item}, ...;` as few statements as `LINE_MAX_CHARS` allows; none for no items.
+/// Every delete of a list goes through here. A list that fits is ONE statement.
+fn list_statements(head: &str, items: impl IntoIterator<Item = String>) -> Vec<Stmt> {
     let mut out = Vec::new();
-    let mut chunk: Vec<&str> = Vec::new();
-    let mut len = head_len;
-    for e in &edges {
-        let add = e.len() + if chunk.is_empty() { 0 } else { 2 };
-        if !chunk.is_empty() && len + add > crate::recommendation::graph_dlq::DLQ_STORED_CHARS {
-            out.push(in_space(&format!("DELETE EDGE {EDGE_GENRE_PREFERENCE} {};", chunk.join(", "))));
-            chunk.clear();
-            len = head_len;
+    let mut text = String::new();
+    for item in items {
+        if !text.is_empty() && text.len() + 2 + item.len() + 1 > LINE_MAX_CHARS {
+            out.push(Stmt::built(std::mem::take(&mut text) + ";"));
         }
-        len += e.len() + if chunk.is_empty() { 0 } else { 2 };
-        chunk.push(e);
+        text.push_str(if text.is_empty() { head } else { ", " });
+        text.push_str(&item);
     }
-    if !chunk.is_empty() {
-        out.push(in_space(&format!("DELETE EDGE {EDGE_GENRE_PREFERENCE} {};", chunk.join(", "))));
+    if !text.is_empty() {
+        out.push(Stmt::built(text + ";"));
     }
     out
 }
 
-/// `DELETE EDGE` statements for the taste edges a read returned (empty when `rows` is empty).
-/// Split greedily so every whole statement fits `DLQ_STORED_CHARS`; a short list is ONE statement.
-/// Endpoints are `GraphVid`s validated when the rows were parsed.
+fn named_edge(r: &EdgeKey) -> String {
+    format!("\"{}\" -> \"{}\" @ {}", r.src.as_str(), r.dst.as_str(), r.rank)
+}
+
+/// `DELETE EDGE` statements for the named declared genres of a user.
+pub(crate) fn delete_declared_genres(user: &ValidAddr, slugs: &[GenreSlug]) -> Vec<Stmt> {
+    let usr_vid = user.vid();
+    list_statements(
+        &format!("USE {SPACE_THERAGRAPH};\nDELETE EDGE {EDGE_GENRE_PREFERENCE} "),
+        slugs.iter().map(|s| format!("\"{usr_vid}\" -> \"{}\"", s.vid())),
+    )
+}
+
+/// `DELETE EDGE` statements for the taste edges a read returned. Endpoints are `GraphVid`s
+/// validated when the rows were parsed.
 pub(crate) fn delete_taste_edges(which: TasteEdge, rows: &[EdgeKey]) -> Vec<Stmt> {
-    let head = format!("USE {SPACE_THERAGRAPH};\nDELETE EDGE {} ", which.edge());
-    let limit = crate::recommendation::graph_dlq::DLQ_STORED_CHARS;
-    let mut out = Vec::new();
-    let mut chunk: Vec<String> = Vec::new();
-    let mut len = head.len() + 1; // the closing `;`
-    for r in rows {
-        let e = format!("\"{}\" -> \"{}\" @ {}", r.src.as_str(), r.dst.as_str(), r.rank);
-        let add = e.len() + if chunk.is_empty() { 0 } else { 2 };
-        if !chunk.is_empty() && len + add > limit {
-            out.push(Stmt::built(format!("{head}{};", chunk.join(", "))));
-            chunk.clear();
-            len = head.len() + 1;
-        }
-        len += e.len() + if chunk.is_empty() { 0 } else { 2 };
-        chunk.push(e);
-    }
-    if !chunk.is_empty() {
-        out.push(Stmt::built(format!("{head}{};", chunk.join(", "))));
-    }
-    out
+    list_statements(&format!("USE {SPACE_THERAGRAPH};\nDELETE EDGE {} ", which.edge()), rows.iter().map(named_edge))
 }
 
 /// Forget a user: the vertex AND every edge touching it, in both directions. Idempotent in
@@ -481,17 +493,10 @@ pub(crate) fn ensure_user_vertex(user: &ValidAddr) -> Stmt {
     Stmt::built(format!("USE {SPACE_THERAGRAPH}; {}", ensure_user_vertex_nql(&user.vid(), user.as_str())))
 }
 
-/// `USE {space}; DELETE EDGE comments_on "src" -> "dst" @ rank, ...;` for edges a LOOKUP returned,
-/// or None when `rows` is empty. Endpoints are `GraphVid`s validated when the rows were parsed.
-pub(crate) fn delete_comments(rows: &[EdgeKey]) -> Option<Stmt> {
-    if rows.is_empty() {
-        return None;
-    }
-    let list: Vec<String> = rows
-        .iter()
-        .map(|r| format!("\"{}\" -> \"{}\" @ {}", r.src.as_str(), r.dst.as_str(), r.rank))
-        .collect();
-    Some(Stmt::built(format!("USE {SPACE_THERAGRAPH}; DELETE EDGE {EDGE_COMMENTS_ON} {};", list.join(", "))))
+/// `USE {space}; DELETE EDGE comments_on "src" -> "dst" @ rank, ...;` for edges a LOOKUP returned.
+/// Endpoints are `GraphVid`s validated when the rows were parsed.
+pub(crate) fn delete_comments(rows: &[EdgeKey]) -> Vec<Stmt> {
+    list_statements(&format!("USE {SPACE_THERAGRAPH}; DELETE EDGE {EDGE_COMMENTS_ON} "), rows.iter().map(named_edge))
 }
 
 #[cfg(test)]

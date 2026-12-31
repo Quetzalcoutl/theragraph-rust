@@ -110,6 +110,48 @@ async fn one_read_finds_everything_friends_did() {
 
 #[tokio::test]
 #[ignore]
+async fn a_friends_works_come_with_the_follow_and_go_with_the_unfollow() {
+    let (gc, id) = (live().await, Ids::new());
+    let (me, f1, f2) = (id.addr(1), id.addr(2), id.addr(3));
+    let (w1, w2) = (id.post(1), id.post(2));
+    let e = EventId::parse("e").unwrap();
+    for (who, work) in [(&f1, &w1), (&f2, &w2)] {
+        run(&gc, &nql::purchases((&user(who), false), (&PostId::parse(work).unwrap(), false), &e)).await;
+    }
+    let works = async |follows: &[&String]| {
+        let follows: Vec<String> = follows.iter().map(|a| a.to_string()).collect();
+        let mut got: Vec<String> = gc.sync_friends(&me, &follows).await.unwrap().into_iter().map(|s| s.0).collect();
+        got.sort();
+        got
+    };
+    assert_eq!(works(&[&f1]).await, [w1.clone()]);
+    assert_eq!(works(&[&f1, &f2]).await, [w1.clone(), w2.clone()]);
+    assert_eq!(works(&[&f2]).await, [w2.clone()], "the unfollowed person must stop counting");
+    assert!(works(&[]).await.is_empty());
+    // a full statement of new follows, and of removed ones, is accepted by the server
+    let many: Vec<String> = (100..195).map(|n| id.addr(n)).collect();
+    assert_eq!(works(&many.iter().chain([&f1]).collect::<Vec<_>>()).await, [w1]);
+    let left = run(&gc, &nql_read::follows_of(&user(&me), 1000)).await;
+    assert_eq!(crate::recommendation::follow_suggestions::parse_vid_column(&left).len(), 96);
+    assert!(works(&[]).await.is_empty());
+}
+
+/// The console cuts a line over 4,096 bytes, which no mock does: a long list must still be erased.
+#[tokio::test]
+#[ignore]
+async fn a_long_taste_list_is_erased_whole() {
+    let (gc, id) = (live().await, Ids::new());
+    let me = id.addr(1);
+    let tags: Vec<String> = (0..90).map(|n| format!("a-long-style-name-{:x}-{n}", id.0 & 0xffff)).collect();
+    for some in tags.chunks(10) {
+        gc.write_companion_preference_edges(&me, some, &[], 0.8, "night").await;
+    }
+    assert_eq!(gc.erase_companion_taste(&me).await.unwrap(), 90);
+    assert_eq!(gc.erase_companion_taste(&me).await.unwrap(), 0, "a second erase must find nothing");
+}
+
+#[tokio::test]
+#[ignore]
 async fn follow_suggestions_read_every_signal() {
     let (gc, id) = (live().await, Ids::new());
     let (me, f1, f2) = (id.addr(1), id.addr(2), id.addr(3));

@@ -461,6 +461,31 @@ pub(super) async fn erase_companion_signal(
     Ok(Json(erased_response(outcome)?))
 }
 
+/// POST /api/v1/users/{addr}/friends/sync: this person's follows changed. Makes the graph match
+/// Postgres, reads what their friends did again, and drops the feeds ranked with the old answer.
+/// Called by Elixir after a follow, an unfollow and a block. Auth: internal API key. Idempotent.
+/// Graph or database unreachable: 503 (the caller retries). No graph configured: 204.
+pub(super) async fn sync_friends(
+    State(state): State<Arc<AppState>>,
+    Path(addr): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let user = erasure_target(&addr)?;
+    let synced = match state.graph {
+        Some(ref graph) => crate::recommendation::friends::sync(&state.pool, graph.as_ref(), user.as_str()).await.map(|_| ()),
+        None => Ok(()),
+    };
+    // Last, so no feed ranked with the old friends survives; also when the graph is down, because
+    // who they follow has changed either way.
+    if let Some(cache) = state.engine.cache() {
+        cache.delete_following(user.as_str()).await;
+    }
+    crate::recommendation::recorder::purge_user_recommendation_caches(&state.pool, state.engine.cache(), user.as_str()).await;
+    synced.map(|()| StatusCode::NO_CONTENT).map_err(|e| {
+        tracing::warn!("friends sync failed: {e}");
+        StatusCode::SERVICE_UNAVAILABLE.into()
+    })
+}
+
 /// DELETE /api/v1/users/{user_address}: forget a user in the graph (the vertex and every edge, both
 /// directions) and in every cache derived from it. Called by Elixir when an account is deleted.
 /// Auth: internal API key. Idempotent: an unknown or already forgotten user is a 204.

@@ -5,6 +5,9 @@
 //! lookback window, and re-fires sync_* for each — closing the gap where a Nebula
 //! outage leaves the social graph incomplete.
 //!
+//! Follows are not here: `recommendation::friends::sync` makes the graph match Postgres after every
+//! follow, unfollow and block, and again every hour, removals included.
+//!
 //! All three sync_* calls are idempotent:
 //!   - sync_like:     INSERT EDGE rank 0 — duplicate upserts the edge in-place.
 //!   - sync_purchase: INSERT EDGE IF NOT EXISTS — duplicate is a no-op.
@@ -62,8 +65,6 @@ pub struct ReconcileStats {
     pub likes_attempted: u64,
     pub purchases_attempted: u64,
     pub comments_attempted: u64,
-    /// TAG-S29-03: follow reconciliation was missing; added here.
-    pub follows_attempted: u64,
     /// S30-04: bookmark reconciliation added; no `shares` table exists so only bookmarks.
     pub bookmarks_attempted: u64,
     pub total_failed: u64,
@@ -94,15 +95,6 @@ struct BookmarkRow {
     nft_uuid: Uuid,
 }
 
-/// TAG-S29-03: follow rows from the Elixir Postgres DB.
-/// follower_id and followee_id join to social_users.address.
-#[derive(sqlx::FromRow)]
-struct FollowRow {
-    follower_address: String,
-    followee_address: String,
-    tx_hash: Option<String>,
-}
-
 #[derive(sqlx::FromRow)]
 struct CommentRow {
     commenter_address: String,
@@ -129,7 +121,6 @@ pub async fn reconcile_nebula_edges<T: GraphTransport>(
         likes_attempted: 0,
         purchases_attempted: 0,
         comments_attempted: 0,
-        follows_attempted: 0,
         bookmarks_attempted: 0,
         total_failed: 0,
     };
@@ -218,38 +209,6 @@ pub async fn reconcile_nebula_edges<T: GraphTransport>(
     }).collect();
     stats.total_failed += run_section("comments", comments_futures).await;
 
-    // ── Follows ───────────────────────────────────────────────────────────────
-    // TAG-S29-03: follow edges were permanently absent from reconciliation.
-    // A Nebula outage during any UserFollowed event left the social graph
-    // incomplete with no automatic recovery — FoF traversal quality degrades
-    // silently. JOIN social_users twice to get addresses from UUID FKs.
-    let follows: Vec<FollowRow> = sqlx::query_as(
-        "SELECT su1.address AS follower_address, su2.address AS followee_address, f.tx_hash \
-         FROM follows f \
-         JOIN social_users su1 ON su1.id = f.follower_id \
-         JOIN social_users su2 ON su2.id = f.followee_id \
-         WHERE f.inserted_at > $1 \
-           AND f.is_active = true \
-         ORDER BY f.inserted_at DESC \
-         LIMIT $2",
-    )
-    .bind(cutoff)
-    .bind(RECONCILE_PAGE_SIZE)
-    .fetch_all(elixir_pool)
-    .await
-    .map_err(|e| anyhow::anyhow!("reconcile: follows query failed: {e}"))?;
-
-    stats.follows_attempted = follows.len() as u64;
-    let follows_futures: Vec<RecFuture<'_>> = follows.iter().map(|row| -> RecFuture<'_> {
-        let tx_hash = row.tx_hash.clone().unwrap_or_default();
-        let follower = row.follower_address.to_lowercase();
-        let followee = row.followee_address.to_lowercase();
-        Box::pin(async move {
-            graph_sync.sync_follow(&follower, &followee, &tx_hash).await
-        })
-    }).collect();
-    stats.total_failed += run_section("follows", follows_futures).await;
-
     // ── Bookmarks ─────────────────────────────────────────────────────────────
     // S30-04: bookmark edges were absent from reconciliation — a Nebula outage
     // during any ContentBookmarked event left `bookmarked` edges permanently
@@ -286,7 +245,6 @@ pub async fn reconcile_nebula_edges<T: GraphTransport>(
         likes = stats.likes_attempted,
         purchases = stats.purchases_attempted,
         comments = stats.comments_attempted,
-        follows = stats.follows_attempted,
         bookmarks = stats.bookmarks_attempted,
         failed = stats.total_failed,
         lookback_hours,

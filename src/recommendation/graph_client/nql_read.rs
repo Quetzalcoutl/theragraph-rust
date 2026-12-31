@@ -49,14 +49,14 @@ GO 1 STEPS FROM "{addr_vid}" OVER {e_follows}
         ))
 }
 
-/// Pass 1 of the viewer suggestions: the VIDs `viewer` already follows.
-pub(crate) fn follows_of(viewer: &ValidAddr) -> Stmt {
+/// The VIDs `viewer` already follows, `limit` at most.
+pub(crate) fn follows_of(viewer: &ValidAddr, limit: usize) -> Stmt {
     let viewer_vid = viewer.vid();
     Stmt::built(format!(
             r#"USE {space};
 GO 1 STEPS FROM "{viewer_vid}" OVER {e_follows}
   YIELD dst(edge) AS fid
-| LIMIT 2000;"#,
+| LIMIT {limit};"#,
             space = SPACE_THERAGRAPH,
             viewer_vid = viewer_vid,
             e_follows = EDGE_FOLLOWS,

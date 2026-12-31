@@ -464,6 +464,23 @@ pub async fn get_following_addresses(pool: &PgPool, user_address: &str) -> Resul
     Ok(rows)
 }
 
+/// Everyone this person follows now, except people who were banned. No limit: the graph is made to
+/// match this list, so a person left out of it is a follow deleted.
+pub async fn get_everyone_followed(pool: &PgPool, user_address: &str) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT LOWER(u.address)
+        FROM follows f
+        JOIN social_users u ON u.id = f.followee_id
+        JOIN social_users follower ON follower.id = f.follower_id
+        WHERE follower.address = $1 AND f.is_active = true AND u.is_blocked = false
+        "#,
+    )
+    .bind(user_address.to_lowercase())
+    .fetch_all(pool)
+    .await?)
+}
+
 // ── Not-interested filter ─────────────────────────────────────────────────────
 
 /// Bulk-load NFT IDs the user has explicitly marked "not interested".

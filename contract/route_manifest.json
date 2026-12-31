@@ -124,6 +124,11 @@
     },
     {
       "method": "POST",
+      "path": "/api/v1/users/{addr}/friends/sync",
+      "policy": "internal_only"
+    },
+    {
+      "method": "POST",
       "path": "/api/v1/users/{addr}/genesis_seed",
       "policy": "internal_only"
     },
