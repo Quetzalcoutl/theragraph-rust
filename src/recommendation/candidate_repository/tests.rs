@@ -147,3 +147,55 @@ async fn candidate_dates_give_real_newness_scores() {
     }
     println!("{} works checked", rows.len());
 }
+
+// Live (runs only with DATABASE_URL).
+#[tokio::test]
+async fn a_work_turned_away_or_hidden_is_left_out_for_that_person_only() {
+    let Ok(url) = std::env::var("DATABASE_URL") else { return };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+    let me = format!("0x{}", &uuid::Uuid::new_v4().simple().to_string());
+    let maker = "0xdddddddddddddddddddddddddddddddddddddddd";
+    let mut works = Vec::new();
+    for _ in 0..3 {
+        works.push(crate::recommendation::test_works::insert(&pool, "art", maker, "moss", 0).await);
+    }
+    sqlx::query("INSERT INTO hidden_works (id, viewer_address, nft_id, inserted_at) VALUES (gen_random_uuid(), $1, $2, NOW())")
+        .bind(&me)
+        .bind(works[0])
+        .execute(&pool)
+        .await
+        .expect("hide");
+    sqlx::query(
+        "INSERT INTO user_interactions (event_id, user_address, nft_id, interaction_type) \
+         VALUES (gen_random_uuid()::text, $1, $2, 'not_interested')",
+    )
+    .bind(&me)
+    .bind(works[1])
+    .execute(&pool)
+    .await
+    .expect("turn away");
+    let candidates: Vec<_> = works
+        .iter()
+        .map(|id| {
+            let work = CandidateNft {
+                id: Some(id.to_string()),
+                token_id: None,
+                contract_address: String::new(),
+                contract_type: None,
+                creator_address: maker.to_string(),
+                created_at: None,
+                ai_factor: 1.0,
+            };
+            (work, None)
+        })
+        .collect();
+
+    let mine = super::get_not_interested_nft_ids(&pool, &me.to_uppercase().replace("0X", "0x"), &candidates).await.expect("mine");
+    let theirs = super::get_not_interested_nft_ids(&pool, maker, &candidates).await.expect("theirs");
+
+    // `hidden_works` and `user_interactions` rows go with the works.
+    crate::recommendation::test_works::remove(&pool, &works).await;
+    let expected: std::collections::HashSet<Box<str>> = works[..2].iter().map(|id| id.to_string().into_boxed_str()).collect();
+    assert_eq!(mine, expected);
+    assert!(theirs.is_empty());
+}

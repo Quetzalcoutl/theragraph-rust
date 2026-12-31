@@ -479,7 +479,11 @@ pub async fn get_everyone_followed(pool: &PgPool, user_address: &str) -> Result<
 
 // ── Not-interested filter ─────────────────────────────────────────────────────
 
-/// Bulk-load NFT IDs the user has explicitly marked "not interested".
+/// Bulk-load the candidates the user turned away: marked "not interested", or put in
+/// `hidden_works` ("Don't show me this again", written by the indexer).
+///
+/// `hidden_works` only keeps a work out: nothing here or elsewhere learns from it, so it
+/// lowers no tag and no creator.
 ///
 /// Unlike `get_seen_nft_ids` (which is gated on `exclude_seen`), this set is
 /// applied unconditionally — a user who taps "Not Interested" never wants to
@@ -499,11 +503,16 @@ pub async fn get_not_interested_nft_ids(
 
     let ids: Vec<Uuid> = sqlx::query_scalar(
         r#"
-        SELECT DISTINCT nft_id
+        SELECT nft_id
         FROM user_interactions
         WHERE user_address = $1
           AND nft_id = ANY($2)
           AND interaction_type = 'not_interested'
+        UNION
+        SELECT nft_id
+        FROM hidden_works
+        WHERE viewer_address = $1
+          AND nft_id = ANY($2)
         "#,
     )
     .bind(user_address.to_lowercase())
