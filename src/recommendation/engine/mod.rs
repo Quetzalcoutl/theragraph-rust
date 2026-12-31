@@ -19,6 +19,8 @@ mod candidate_store;
 #[cfg(test)]
 mod content_type_tests;
 mod feeds;
+#[cfg(test)]
+mod friend_works_tests;
 mod request;
 
 use candidate_store::CandidateStore;

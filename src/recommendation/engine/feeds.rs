@@ -15,13 +15,14 @@
 //! All scoring goes through `self.score_candidates` (RS-15 semaphore + rayon).
 //! What lifts a work for this person is loaded by `self.load_signals` and weighed in the same pass.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::Result;
 use futures::future::BoxFuture;
 use tracing::{debug, instrument, warn};
+use uuid::Uuid;
 
 use crate::recommendation::cache::RecCache as _RecCache;
 use crate::recommendation::candidate_repository as repo;
@@ -55,6 +56,17 @@ const GENRE_ONDEMAND_TTL_MINS: i64 = 12;
 /// the pre-warmed entry instead of scoring live.
 const GENRE_PREWARM_TTL_MINS: i64 = 70;
 
+/// How many works friends can add to one request.
+const FRIEND_WORKS: usize = 50;
+
+/// The ids friends chose most that are not `here` yet, strongest first, at most `most`.
+pub(super) fn strongest_missing(scores: &HashMap<Box<str>, f32>, here: &HashSet<&str>, most: usize) -> Vec<Uuid> {
+    let mut missing: Vec<(&str, f32)> =
+        scores.iter().map(|(id, s)| (id.as_ref(), *s)).filter(|(id, _)| !here.contains(id)).collect();
+    missing.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    missing.into_iter().filter_map(|(id, _)| Uuid::parse_str(id).ok()).take(most).collect()
+}
+
 /// A content type's affinity starts here; above it the person has leaned to that type.
 const NEUTRAL_AFFINITY: f32 = 0.5;
 
@@ -86,7 +98,7 @@ impl RecommendationEngine {
         let fetch_multiplier = if limit < 20 { 5 } else { 3 };
         let request = FeedRequest::enhanced(contract_type_filter)?;
         let candidates = self
-            .candidate_pool(&request, &prefs, limit * fetch_multiplier, offset)
+            .candidate_pool(user_address, &request, &prefs, limit * fetch_multiplier, offset)
             .await?;
 
         let not_interested_ids = self
@@ -162,7 +174,7 @@ impl RecommendationEngine {
         )
         .await?;
 
-        let candidates = self.candidate_pool(&request, &prefs, limit * 4, 0).await?;
+        let candidates = self.candidate_pool(user_address, &request, &prefs, limit * 4, 0).await?;
 
         // Bulk-load seen NFT IDs to avoid N+1 per-candidate queries.
         let seen_nft_ids: HashSet<Box<str>> = if exclude_seen {
@@ -296,10 +308,11 @@ impl RecommendationEngine {
         Ok(result)
     }
 
-    /// What a request ranks: recent work, plus older work the viewer's taste reaches, plus (when genres were asked
-    /// for) that genre's work. Every source is held to the request's content type.
+    /// What a request ranks: recent work, plus older work the viewer's taste reaches, plus either what friends chose
+    /// or, when genres were asked for, that genre's work. Every source is held to the request's content type.
     async fn candidate_pool(
         &self,
+        user_address: &str,
         request: &FeedRequest<'_>,
         prefs: &UserPreferences,
         window: usize,
@@ -308,7 +321,8 @@ impl RecommendationEngine {
         let recent = self.get_candidates(request.contract_type(), window, offset).await?;
         let candidates = self.union_affinity_candidates(recent, prefs, request.contract_type()).await;
         if request.genres.is_empty() {
-            return Ok(candidates);
+            let from_friends = self.friend_works(user_address, &candidates, request.contract_type()).await;
+            return Ok(merge_candidates_dedup(candidates, from_friends));
         }
 
         // GENRE-02: pull in candidates matching the requested genres from outside the 30-day recency window too — not
@@ -338,6 +352,35 @@ impl RecommendationEngine {
             }
         };
         Ok(merge_candidates_dedup(candidates, genre_work))
+    }
+
+    /// The works this person's friends chose most (see `friends`) that `candidates` does not hold yet, of any age.
+    /// Works they saw or made themselves stay out. Being here only puts a work in the running: what friends add to
+    /// its score is weighed with everything else. Any failure means no works from friends, never no feed.
+    async fn friend_works(
+        &self,
+        user_address: &str,
+        candidates: &[(CandidateNft, Option<NftFeatures>)],
+        contract_type: Option<&str>,
+    ) -> Vec<(CandidateNft, Option<NftFeatures>)> {
+        let Some(cache) = self.store.cache_ref() else { return Vec::new() };
+        let Some(scores) = cache.get_friend_scores(user_address).await else { return Vec::new() };
+        let here: HashSet<&str> = candidates.iter().filter_map(|(nft, _)| nft.id.as_deref()).collect();
+        let ids = strongest_missing(&scores, &here, FRIEND_WORKS);
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let found = async {
+            let works = repo::list_works_for(self.store.pool(), user_address, &ids, contract_type).await?;
+            let mut works = repo::load_features(self.store.pool(), Some(cache), works).await?;
+            let seen = self.get_seen_nft_ids(user_address, &works).await?;
+            works.retain(|(nft, _)| nft.id.as_deref().is_some_and(|id| !seen.contains(id)));
+            anyhow::Ok(works)
+        };
+        found.await.unwrap_or_else(|e| {
+            warn!("works from friends failed — continuing without them: {e}");
+            Vec::new()
+        })
     }
 
     /// Union `get_affinity_candidates` into a recency-based candidate list,

@@ -264,6 +264,35 @@ pub async fn list_affinity_candidates(
     .await?)
 }
 
+/// These works, whatever their age, minus the viewer's own: friends liking your work is no reason to
+/// show it to you. Held to the same rules as every other source (not deleted, not blocked, original).
+pub async fn list_works_for(
+    pool: &PgPool,
+    viewer: &str,
+    ids: &[Uuid],
+    contract_type: Option<&str>,
+) -> Result<Vec<CandidateNft>> {
+    Ok(sqlx::query_as::<_, CandidateNft>(
+        r#"
+        SELECT n.id::text, n.token_id::text AS token_id, n.contract_address, n.contract_type::text,
+               LOWER(n.creator_address) AS creator_address,
+               EXTRACT(EPOCH FROM COALESCE(n.creation_time, n.inserted_at))::bigint AS created_at,
+               (n.ai_weight * COALESCE(su.ai_creator_factor, 1.0))::real AS ai_factor
+        FROM nfts n
+        LEFT JOIN social_users su ON su.address = LOWER(n.creator_address)
+        WHERE n.id = ANY($1)
+          AND n.is_deleted = false AND n.is_original = true AND n.is_blocked = false
+          AND LOWER(n.creator_address) <> LOWER($2)
+          AND ($3::text IS NULL OR n.contract_type::text = $3)
+        "#,
+    )
+    .bind(ids)
+    .bind(viewer)
+    .bind(contract_type)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Combined fetch: [`list_affinity_candidates`] then load features in one call.
 pub async fn get_affinity_candidates(
     pool: &PgPool,
