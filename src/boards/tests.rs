@@ -42,3 +42,14 @@
         };
         assert!(!entry.is_expired());
     }
+
+    /// These routes answer anyone, so every query over the board tables must leave the Guardian boards out.
+    #[test]
+    fn every_board_query_leaves_out_guardian_boards() {
+        let src = include_str!("mod.rs");
+        let queries: Vec<&str> = src.split("r#\"").skip(1).filter_map(|s| s.split("\"#").next()).filter(|q| q.contains("FROM board_")).collect();
+        assert_eq!(queries.len(), 4);
+        for q in queries {
+            assert!(q.contains("slug NOT LIKE 'guardians-%'"), "serves Guardian boards to the public: {q}");
+        }
+    }

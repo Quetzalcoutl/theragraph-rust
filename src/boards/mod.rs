@@ -3,6 +3,9 @@
 //! Provides high-performance read cache for the boards feature.
 //! Reads from the shared PostgreSQL database (Elixir's tables) and caches
 //! hot topics and recent posts in memory for sub-millisecond responses.
+//!
+//! These routes are PUBLIC and know no reader, so they never serve a Guardian board: every query here leaves out the
+//! `guardians-` slugs (the indexer's `TheraGraph.BoardAudience` is the owner of that rule and serves them to Guardians).
 
 use axum::{
     extract::{Path, Query, State},
@@ -218,7 +221,7 @@ async fn get_topics(
         r#"
         SELECT id::text, slug, name, description, icon, post_count, last_post_at
         FROM board_topics
-        WHERE is_active = true
+        WHERE is_active = true AND slug NOT LIKE 'guardians-%'
         ORDER BY sort_order ASC, name ASC
         "#,
     )
@@ -282,7 +285,7 @@ async fn get_topic_posts(
                p.reply_count, p.last_reply_at, p.inserted_at
         FROM board_posts p
         JOIN board_topics t ON t.id = p.topic_id
-        WHERE t.slug = $1 AND p.is_blocked = false
+        WHERE t.slug = $1 AND t.slug NOT LIKE 'guardians-%' AND p.is_blocked = false
         ORDER BY p.is_pinned DESC, p.inserted_at DESC
         LIMIT $2 OFFSET $3
         "#,
@@ -342,11 +345,12 @@ async fn get_post_detail(
 ) -> Result<Json<BoardPostCached>, StatusCode> {
     let post: BoardPostCached = sqlx::query_as::<_, BoardPostRow>(
         r#"
-        SELECT id::text, topic_id::text, author_address, is_incognito,
-               title, body, media_ipfs_hash, media_type, is_pinned,
-               reply_count, last_reply_at, inserted_at
-        FROM board_posts
-        WHERE id = $1::uuid AND is_blocked = false
+        SELECT p.id::text, p.topic_id::text, p.author_address, p.is_incognito,
+               p.title, p.body, p.media_ipfs_hash, p.media_type, p.is_pinned,
+               p.reply_count, p.last_reply_at, p.inserted_at
+        FROM board_posts p
+        JOIN board_topics t ON t.id = p.topic_id
+        WHERE p.id = $1::uuid AND p.is_blocked = false AND t.slug NOT LIKE 'guardians-%'
         "#,
     )
     .bind(&id)
@@ -378,12 +382,14 @@ async fn get_post_replies(
 
     let replies: Vec<BoardReplyCached> = sqlx::query_as(
         r#"
-        SELECT id::text, post_id::text, parent_reply_id::text,
-               author_address, is_incognito, body,
-               media_ipfs_hash, media_type, inserted_at
-        FROM board_replies
-        WHERE post_id = $1::uuid AND is_blocked = false
-        ORDER BY inserted_at ASC
+        SELECT r.id::text, r.post_id::text, r.parent_reply_id::text,
+               r.author_address, r.is_incognito, r.body,
+               r.media_ipfs_hash, r.media_type, r.inserted_at
+        FROM board_replies r
+        JOIN board_posts p ON p.id = r.post_id
+        JOIN board_topics t ON t.id = p.topic_id
+        WHERE r.post_id = $1::uuid AND r.is_blocked = false AND t.slug NOT LIKE 'guardians-%'
+        ORDER BY r.inserted_at ASC
         LIMIT $2 OFFSET $3
         "#,
     )
